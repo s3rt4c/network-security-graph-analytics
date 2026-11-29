@@ -84,7 +84,7 @@ src/api/routes/
   ├── alerts.py        (GET /api/v1/alerts/* [V1 AlertFact])
   ├── correlations.py  (GET /api/v1/correlations/traffic-alerts [V1], /alert-flows* [V2])
   ├── observations.py  (GET /api/v1/alert-events [V2 triage], /alert-events/{event_id}, /flow-observations/{observation_id})
-  └── graph.py         (GET /api/v1/graph/*)
+  └── graph.py         (GET /api/v1/graph/* [V1 topology], /v2/alert-events/{event_id} [V2 alert-centered graph])
                             ▲
                             │ REST / JSON (Vite Dev Proxy)
                             │
@@ -92,17 +92,18 @@ src/api/routes/
 frontend/src/
   ├── pages/
   │   ├── OverviewPage.tsx         (Global metrics, mode banners, distribution grids, endpoint rankings)
-  │   ├── NetworkExplorerPage.tsx  (Cytoscape graph canvas, parallel edge rendering, edge & IP inspectors)
+  │   ├── NetworkExplorerPage.tsx  (V1 IP/L2 Cytoscape graph canvas, parallel edge rendering, edge & IP inspectors)
   │   ├── AlertExplorerPage.tsx    (Accessible tabs separating Legacy V1 AlertFacts & V2 Suricata AlertEvents)
   │   ├── CorrelationsPage.tsx     (Accessible tabs separating Legacy V1 co-occurrence & V2 alert–flow explorer)
   │   ├── PathFinderPage.tsx       (Directional L3 communication hop chain visualizer)
   │   └── ImportDataPage.tsx       (Browser data import, dual-file validation & workspace replacement)
   └── components/
       ├── alerts/
-      │   ├── LegacyAlertFactsView.tsx  (Preserved V1 AlertFact table & fact modal)
-      │   ├── SuricataEventsView.tsx    (Read-only V2 AlertEvent triage list, filters, pagination & neutral link badges)
-      │   ├── AlertEventDetailModal.tsx (Independent modal reusing Phase 4F.1 AlertEventDetailPanel)
-      │   └── SuricataSeverityBadge.tsx (Non-color-only exact recorded Suricata severity badge)
+      │   ├── LegacyAlertFactsView.tsx        (Preserved V1 AlertFact table & fact modal)
+      │   ├── SuricataEventsView.tsx          (Read-only V2 AlertEvent triage list, Investigate Graph & Inspect actions)
+      │   ├── AlertEventDetailModal.tsx       (Independent modal reusing Phase 4F.1 AlertEventDetailPanel)
+      │   ├── AlertInvestigationGraphModal.tsx (Phase 4G.1 bounded alert-centered V2 graph workspace & inspector)
+      │   └── SuricataSeverityBadge.tsx       (Non-color-only exact recorded Suricata severity badge)
       ├── correlations/
       │   ├── AlertFlowCorrelationsView.tsx (V2 verified-first read-only table, filters, pagination & quick inspect actions)
       │   ├── CorrelationEvidenceModal.tsx  (Accessible lazy three-tab inspector: Evidence / AlertEvent / FlowObservation)
@@ -111,8 +112,11 @@ frontend/src/
       │   ├── EvidenceFieldRow.tsx          (Shared neutral field renderer & retryable error/loading shell)
       │   └── VerificationStatusBadge.tsx   (Non-color-only verified vs unverified_incomplete badge)
       ├── graph/
-      │   ├── CytoscapeCanvas.tsx  (Interactive canvas lifecycle, parallel edge layout & selection)
-      │   └── cytoscapeStyle.ts    (Dark cybersecurity theme stylesheet)
+      │   ├── CytoscapeCanvas.tsx               (V1 IP/L2 topology canvas & selection handlers)
+      │   ├── cytoscapeStyle.ts                 (V1 topology stylesheet)
+      │   ├── V2InvestigationGraphCanvas.tsx    (Dedicated Phase 4G.1 alert-centered Cytoscape canvas)
+      │   ├── transformV2InvestigationGraph.ts  (Lossless V2 node/edge & parallel CORRELATED_WITH mapper)
+      │   └── v2InvestigationGraphStyle.ts      (Dedicated V2 node-type & solid/dashed correlation styling)
       └── network/
           ├── CommunicationEdgePanel.tsx (Edge inspector drawer for directional aggregate metrics)
           └── IPDetailPanel.tsx          (IP context drawer with topology and volume metrics)
@@ -168,7 +172,12 @@ frontend/src/
     - If `domain` and `address` are supplied, resolves deterministically via `scoped_ip_id(domain, address)`.
     - If only `address` is supplied and exactly one IP node exists across all domains, returns it seamlessly (preserving 100% single-domain backwards compatibility).
     - If only `address` is supplied and multiple IP nodes exist with that address across different routing domains, raises `AmbiguousEndpointError`.
-- Provides aggregated analytics summaries, paginated endpoint volume rankings, filtered communication queries, bounded graph neighborhood traversals, directional shortest-path computations, discrete `FlowObservation` lookup/paginated reads (`get_flow_observation`, `list_flow_observations`), and discrete `AlertEvent` lookup/paginated reads (`get_alert_event`, `list_alert_events`, `list_alert_events_for_triage`).
+- Provides aggregated analytics summaries, paginated endpoint volume rankings, filtered communication queries, bounded graph neighborhood traversals, directional shortest-path computations, discrete `FlowObservation` lookup/paginated reads (`get_flow_observation`, `list_flow_observations`), discrete `AlertEvent` lookup/paginated reads (`get_alert_event`, `list_alert_events`, `list_alert_events_for_triage`), and strictly bounded Phase 4G.1 alert-centered investigation subgraphs (`get_alert_event_investigation_graph`).
+- **Phase 4G.1 Alert-Centered V2 Graph Boundary & Consistency:**
+  - `get_alert_event_investigation_graph()` traverses strictly inside one `session.execute_read()` transaction starting from one Suricata `AlertEvent` (`source_type = 'suricata'`) along persisted outgoing structural edges (`(:AlertEvent)-[:HAS_SOURCE|HAS_DESTINATION]->(:IPAddress)`, optional `(:AlertEvent)-[:TRIGGERED_RULE]->(:AlertDefinition)`) and bounded same-domain `(:AlertEvent)-[:CORRELATED_WITH]->(:FlowObservation)` edges (`source_type = 'zeek'`) plus their persisted `HAS_ORIGINATOR` / `HAS_RESPONDER` endpoints.
+  - Shared `IPAddress` nodes are **never** expanded back outward into unrelated alerts or uncorrelated flows, preventing multi-hop graph explosion and cross-domain contamination.
+  - Only persisted relationships are returned (`verified` by default; `unverified_incomplete` only when `include_unverified=True`), both labeled as last stored evaluation states rather than real-time revalidation; unlinked `AlertEvent` nodes render neutrally without fabricated edges or negative verdicts (`REJECTED`, `AMBIGUOUS`, `INSUFFICIENT`, `UNEVALUATED`, `BENIGN`).
+  - Under Neo4j Read Committed isolation, separate count and bounded row queries within the single `execute_read` transaction agree on an unchanged dataset, but concurrent writes can observe Read Committed skew; `routing_domain_id` scoping is a data isolation filter, not authentication or RBAC.
 
 ### 4. REST API Backend (`src/api/`)
 - Built with **FastAPI** and **Pydantic v2**.
@@ -192,6 +201,7 @@ frontend/src/
 - **Graph Engine:** Cytoscape.js with custom dark cybersecurity styling, bezier curve multi-edge routing for parallel flows, and node/edge interaction handlers.
 - **Slide Drawers:** Contextual inspectors (`CommunicationEdgePanel`, `IPDetailPanel`, `Layer2DetailPanel`) for deep entity analysis without navigating away from the canvas.
 - **V2 Alert–Flow Correlations Explorer (`CorrelationsPage`, `AlertFlowCorrelationsView`):** Accessible sub-tabbed view preserving the default **Legacy Correlations** (V1 endpoint co-occurrence) tab separately from read-only persisted **Alert–Flow Correlations** (`GET /api/v1/correlations/alert-flows` and `/alert-flows/{event_id}`), with safe `include_unverified=false` default, fail-closed `RoutingDomain`/SHA-256 validation (`utils/correlationHelpers.ts`), server pagination, row quick-inspect actions (**Alert** / **Flow**), and a single accessible three-tab `CorrelationEvidenceModal` (**Correlation Evidence** default | **Suricata AlertEvent** | **Zeek FlowObservation**) that lazily fetches `GET /api/v1/alert-events/{event_id}` and `GET /api/v1/flow-observations/{observation_id}` scoped to the row's `routing_domain_id` with `AbortController` race guards, exact `Decimal` strings, and neutral `Not recorded` fields without triggering live correlation runs or cross-linking into V1 pages.
+- **V2 Suricata Triage & Alert-Centered Investigation Graph (`AlertExplorerPage`, `SuricataEventsView`, `AlertInvestigationGraphModal`, `V2InvestigationGraphCanvas`):** Completely separated from V1 `NetworkExplorerPage` / `CytoscapeCanvas` and V1 `LegacyAlertFactsView`; lets analysts launch a read-only single-alert V2 investigation graph (`GET /api/v1/graph/v2/alert-events/{event_id}`) with distinct solid (`verified`) vs dashed (`unverified_incomplete`) correlation edges, keyboard-accessible node/edge selection lists, zoom/fit/reset controls, neutral unlinked banners, and a visible inspector reusing `AlertEventDetailPanel` and `FlowObservationDetailPanel` with `AbortController` + request-ID race protection.
 
 ---
 

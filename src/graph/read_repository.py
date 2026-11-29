@@ -2503,3 +2503,584 @@ class Neo4jReadRepository:
 
         with self.driver.session() as session:
             return session.execute_read(_work)
+
+    @classmethod
+    def _validate_node_endpoints_and_times(
+        cls,
+        *,
+        entity_label: str,
+        entity_id: str,
+        node_domain: Any,
+        src_ip: Any,
+        dst_ip: Any,
+        src_scoped_id: Any,
+        dst_scoped_id: Any,
+        epoch_pairs: Tuple[Tuple[str, Any, str, Any], ...],
+    ) -> Tuple[str, str, str, str, str]:
+        """Validate self-consistent domain, canonical IPs, scoped IDs, and nanosecond indices."""
+        if (
+            not isinstance(node_domain, str)
+            or not node_domain.strip()
+            or node_domain != node_domain.strip()
+            or "#" in node_domain
+        ):
+            raise ValueError(f"Malformed {entity_label} routing_domain_id {node_domain!r} for '{entity_id}'")
+        norm_domain = node_domain.lower()
+
+        if (
+            not isinstance(src_ip, str)
+            or not src_ip.strip()
+            or src_ip != src_ip.strip()
+            or not isinstance(dst_ip, str)
+            or not dst_ip.strip()
+            or dst_ip != dst_ip.strip()
+        ):
+            raise ValueError(f"Malformed {entity_label} IP properties for '{entity_id}'")
+
+        try:
+            src_ip_obj = ipaddress.ip_address(src_ip)
+            dst_ip_obj = ipaddress.ip_address(dst_ip)
+        except ValueError as exc:
+            raise ValueError(f"Invalid persisted {entity_label} IP address for '{entity_id}'") from exc
+
+        if src_ip_obj.version != dst_ip_obj.version:
+            raise ValueError(
+                f"Mismatched {entity_label} IP address families (IPv{src_ip_obj.version} vs "
+                f"IPv{dst_ip_obj.version}) for '{entity_id}'"
+            )
+
+        canon_src_ip = str(src_ip_obj)
+        canon_dst_ip = str(dst_ip_obj)
+        expected_src_scoped = scoped_ip_id(norm_domain, canon_src_ip)
+        expected_dst_scoped = scoped_ip_id(norm_domain, canon_dst_ip)
+        if not isinstance(src_scoped_id, str) or src_scoped_id != expected_src_scoped:
+            raise ValueError(
+                f"Contradictory {entity_label} src_scoped_id {src_scoped_id!r} vs "
+                f"{expected_src_scoped!r} for '{entity_id}'"
+            )
+        if not isinstance(dst_scoped_id, str) or dst_scoped_id != expected_dst_scoped:
+            raise ValueError(
+                f"Contradictory {entity_label} dst_scoped_id {dst_scoped_id!r} vs "
+                f"{expected_dst_scoped!r} for '{entity_id}'"
+            )
+
+        for ns_field, raw_ns, dec_field, raw_dec in epoch_pairs:
+            if raw_ns is not None:
+                if (
+                    isinstance(raw_ns, bool)
+                    or not isinstance(raw_ns, int)
+                    or not (_INT64_MIN <= raw_ns <= _INT64_MAX)
+                ):
+                    raise ValueError(
+                        f"Corrupt {entity_label} {ns_field} {raw_ns!r} for '{entity_id}'"
+                    )
+            expected_ns = cls._expected_int64_epoch_ns(raw_dec)
+            if raw_ns != expected_ns:
+                raise ValueError(
+                    f"Contradictory {entity_label} {ns_field} {raw_ns!r} vs "
+                    f"{dec_field} {raw_dec!r} for '{entity_id}'"
+                )
+
+        return norm_domain, canon_src_ip, canon_dst_ip, expected_src_scoped, expected_dst_scoped
+
+    def get_alert_event_investigation_graph(
+        self,
+        event_id: str,
+        *,
+        routing_domain_id: Optional[str] = None,
+        include_unverified: bool = False,
+        max_correlations: int = 25,
+    ) -> Optional[Dict[str, Any]]:
+        """Retrieve a strictly bounded, read-only investigation graph centered on one Suricata AlertEvent.
+
+        Scope & integrity guarantees:
+        - Centered on a single `AlertEvent` (`source_type = 'suricata'`) identified by `event_id`
+          (and optional `routing_domain_id` filter).
+        - Includes only persisted `HAS_SOURCE`, `HAS_DESTINATION`, optional `TRIGGERED_RULE`,
+          and bounded in-domain `CORRELATED_WITH` relationships to Zeek `FlowObservation` nodes
+          (`source_type = 'zeek'`) plus their persisted `HAS_ORIGINATOR` / `HAS_RESPONDER` endpoints.
+        - Does NOT expand outward from shared `IPAddress` nodes to unrelated alerts or flows.
+        - Defaults to `include_unverified=False` (`verification_status` null coalesced to `'verified'`),
+          hiding `unverified_incomplete` edges unless `include_unverified=True` is explicitly set.
+        - Fails closed (`ValueError` -> sanitized HTTP 500) on unknown/corrupt `verification_status`,
+          duplicate/cross-domain endpoint links, contradictory `AlertDefinition` metadata, or
+          inconsistent endpoint/epoch properties.
+
+        Note on isolation: Queries execute inside one `execute_read` transaction. Under Neo4j
+        Read Committed isolation, edge counts and bounded rows agree on an unchanged dataset,
+        while concurrent ingestion writes between statements can cause Read Committed skew.
+        """
+        if self.driver is None:
+            raise ConnectionError("Database driver unavailable")
+
+        if not isinstance(event_id, str) or not event_id.strip():
+            return None
+
+        cleaned_id = event_id.strip()
+        norm_domain = self._normalize_optional_filter_domain(routing_domain_id)
+        if not isinstance(include_unverified, bool):
+            raise ValueError(f"include_unverified must be a boolean, got {include_unverified!r}")
+        if isinstance(max_correlations, bool) or not isinstance(max_correlations, int) or not (1 <= max_correlations <= 50):
+            raise ValueError(f"max_correlations must be an integer in 1..50, got {max_correlations!r}")
+
+        allowed_statuses = (
+            ["verified", "unverified_incomplete"] if include_unverified else ["verified"]
+        )
+
+        alert_cypher = """
+        MATCH (ae:AlertEvent {event_id: $event_id})
+        WHERE ae.source_type = 'suricata'
+          AND ae.routing_domain_id IS NOT NULL
+          AND trim(ae.routing_domain_id) <> ''
+          AND NOT ae.routing_domain_id CONTAINS '#'
+          AND ($routing_domain_id IS NULL OR toLower(trim(ae.routing_domain_id)) = $routing_domain_id)
+        RETURN ae.event_id AS event_id,
+               ae.alert_definition_id AS alert_definition_id,
+               ae.sensor_id AS sensor_id,
+               ae.ruleset_namespace AS ruleset_namespace,
+               ae.routing_domain_id AS routing_domain_id,
+               ae.src_scoped_id AS src_scoped_id,
+               ae.dst_scoped_id AS dst_scoped_id,
+               ae.src_ip AS src_ip,
+               ae.dst_ip AS dst_ip,
+               ae.timestamp_source AS timestamp_source,
+               ae.timestamp_epoch_decimal AS timestamp_epoch_decimal,
+               ae.timestamp_epoch_ns AS timestamp_epoch_ns,
+               ae.protocol AS protocol,
+               ae.src_port AS src_port,
+               ae.dst_port AS dst_port,
+               ae.gid AS gid,
+               ae.sid AS sid,
+               ae.signature AS signature,
+               ae.category AS category,
+               ae.severity AS severity,
+               ae.source_type AS source_type,
+               [(ae)-[:HAS_SOURCE]->(src_ip:IPAddress) | {
+                   scoped_id: src_ip.scoped_id,
+                   address: src_ip.address,
+                   routing_domain_id: src_ip.routing_domain_id
+               }] AS src_endpoints,
+               [(ae)-[:HAS_DESTINATION]->(dst_ip:IPAddress) | {
+                   scoped_id: dst_ip.scoped_id,
+                   address: dst_ip.address,
+                   routing_domain_id: dst_ip.routing_domain_id
+               }] AS dst_endpoints,
+               [(ae)-[:TRIGGERED_RULE]->(ad:AlertDefinition) | {
+                   definition_id: ad.definition_id,
+                   engine: ad.engine,
+                   ruleset_namespace: ad.ruleset_namespace,
+                   gid: ad.gid,
+                   sid: ad.sid
+               }] AS alert_definitions
+        """
+
+        count_correlations_cypher = """
+        MATCH (ae:AlertEvent {event_id: $event_id})-[r:CORRELATED_WITH]->(fo:FlowObservation)
+        WHERE ae.source_type = 'suricata'
+          AND ae.routing_domain_id = $ae_domain
+          AND fo.source_type = 'zeek'
+          AND fo.routing_domain_id = ae.routing_domain_id
+          AND (r.routing_domain_id IS NULL OR r.routing_domain_id = ae.routing_domain_id)
+        RETURN sum(
+                   CASE
+                       WHEN r.verification_status IS NOT NULL
+                        AND NOT r.verification_status IN ['verified', 'unverified_incomplete']
+                       THEN 1 ELSE 0
+                   END
+               ) AS invalid_status_count,
+               sum(
+                   CASE
+                       WHEN coalesce(r.verification_status, 'verified') = 'verified'
+                       THEN 1 ELSE 0
+                   END
+               ) AS verified_count,
+               sum(
+                   CASE
+                       WHEN r.verification_status = 'unverified_incomplete'
+                       THEN 1 ELSE 0
+                   END
+               ) AS unverified_count
+        """
+
+        fetch_correlations_cypher = """
+        MATCH (ae:AlertEvent {event_id: $event_id})-[r:CORRELATED_WITH]->(fo:FlowObservation)
+        WHERE ae.source_type = 'suricata'
+          AND ae.routing_domain_id = $ae_domain
+          AND fo.source_type = 'zeek'
+          AND fo.routing_domain_id = ae.routing_domain_id
+          AND (r.routing_domain_id IS NULL OR r.routing_domain_id = ae.routing_domain_id)
+          AND coalesce(r.verification_status, 'verified') IN $allowed_statuses
+        ORDER BY CASE WHEN coalesce(r.verification_status, 'verified') = 'verified' THEN 0 ELSE 1 END ASC,
+                 CASE WHEN fo.start_epoch_ns IS NULL THEN 1 ELSE 0 END ASC,
+                 fo.start_epoch_ns ASC,
+                 fo.observation_id ASC,
+                 CASE WHEN r.evidence_digest IS NULL THEN 1 ELSE 0 END ASC,
+                 r.evidence_digest ASC,
+                 CASE WHEN r.policy_fingerprint IS NULL THEN 1 ELSE 0 END ASC,
+                 r.policy_fingerprint ASC,
+                 CASE WHEN r.decided_at_utc IS NULL THEN 1 ELSE 0 END ASC,
+                 r.decided_at_utc ASC
+        LIMIT $fetch_limit
+        RETURN fo.observation_id AS observation_id,
+               fo.zeek_uid AS zeek_uid,
+               fo.routing_domain_id AS fo_routing_domain_id,
+               fo.source_type AS fo_source_type,
+               fo.sensor_id AS fo_sensor_id,
+               fo.src_scoped_id AS fo_src_scoped_id,
+               fo.dst_scoped_id AS fo_dst_scoped_id,
+               fo.src_ip AS fo_src_ip,
+               fo.dst_ip AS fo_dst_ip,
+               fo.src_port AS fo_src_port,
+               fo.dst_port AS fo_dst_port,
+               fo.protocol AS fo_protocol,
+               fo.service AS fo_service,
+               fo.conn_state AS fo_conn_state,
+               fo.start_ts AS fo_start_ts,
+               fo.start_epoch_decimal AS fo_start_epoch_decimal,
+               fo.end_epoch_decimal AS fo_end_epoch_decimal,
+               fo.duration_decimal AS fo_duration_decimal,
+               fo.start_epoch_ns AS fo_start_epoch_ns,
+               fo.end_epoch_ns AS fo_end_epoch_ns,
+               [(fo)-[:HAS_ORIGINATOR]->(orig:IPAddress) | {
+                   scoped_id: orig.scoped_id,
+                   address: orig.address,
+                   routing_domain_id: orig.routing_domain_id
+               }] AS orig_endpoints,
+               [(fo)-[:HAS_RESPONDER]->(resp:IPAddress) | {
+                   scoped_id: resp.scoped_id,
+                   address: resp.address,
+                   routing_domain_id: resp.routing_domain_id
+               }] AS resp_endpoints,
+               coalesce(r.routing_domain_id, ae.routing_domain_id) AS edge_routing_domain_id,
+               r.correlation_method AS correlation_method,
+               r.evidence_version AS evidence_version,
+               r.policy_fingerprint AS policy_fingerprint,
+               r.evidence_digest AS evidence_digest,
+               r.tuple_orientation AS tuple_orientation,
+               r.community_id_agreement AS community_id_agreement,
+               r.temporal_relation AS temporal_relation,
+               r.temporal_delta_decimal AS temporal_delta_decimal,
+               r.used_decimal_fallback AS used_decimal_fallback,
+               r.sensor_context AS sensor_context,
+               coalesce(r.verification_status, 'verified') AS verification_status,
+               r.last_incomplete_reason AS last_incomplete_reason,
+               r.last_incomplete_at_utc AS last_incomplete_at_utc,
+               r.decided_at_utc AS decided_at_utc
+        """
+
+        def _work(tx) -> Optional[Dict[str, Any]]:
+            alert_rec = tx.run(
+                alert_cypher,
+                event_id=cleaned_id,
+                routing_domain_id=norm_domain,
+            ).single()
+            if not alert_rec:
+                return None
+
+            raw_src = alert_rec.get("src_endpoints") if hasattr(alert_rec, "get") else None
+            raw_dst = alert_rec.get("dst_endpoints") if hasattr(alert_rec, "get") else None
+            raw_defs = alert_rec.get("alert_definitions") if hasattr(alert_rec, "get") else None
+
+            ae_domain_raw = alert_rec["routing_domain_id"]
+            self._validate_node_endpoints_and_times(
+                entity_label="AlertEvent",
+                entity_id=cleaned_id,
+                node_domain=ae_domain_raw,
+                src_ip=alert_rec["src_ip"],
+                dst_ip=alert_rec["dst_ip"],
+                src_scoped_id=alert_rec["src_scoped_id"],
+                dst_scoped_id=alert_rec["dst_scoped_id"],
+                epoch_pairs=(
+                    (
+                        "timestamp_epoch_ns",
+                        alert_rec["timestamp_epoch_ns"],
+                        "timestamp_epoch_decimal",
+                        alert_rec["timestamp_epoch_decimal"],
+                    ),
+                ),
+            )
+            self._resolve_endpoint_integrity(
+                entity_label="AlertEvent",
+                entity_id=cleaned_id,
+                rel_type="HAS_SOURCE",
+                node_domain=ae_domain_raw,
+                node_scoped_id=alert_rec["src_scoped_id"],
+                node_ip=alert_rec["src_ip"],
+                raw_endpoints=raw_src,
+            )
+            self._resolve_endpoint_integrity(
+                entity_label="AlertEvent",
+                entity_id=cleaned_id,
+                rel_type="HAS_DESTINATION",
+                node_domain=ae_domain_raw,
+                node_scoped_id=alert_rec["dst_scoped_id"],
+                node_ip=alert_rec["dst_ip"],
+                raw_endpoints=raw_dst,
+            )
+            def_check_item = {
+                "event_id": alert_rec["event_id"],
+                "alert_definition_id": alert_rec["alert_definition_id"],
+                "ruleset_namespace": alert_rec["ruleset_namespace"],
+                "gid": alert_rec["gid"],
+                "sid": alert_rec["sid"],
+                "source_type": alert_rec["source_type"],
+            }
+            resolved_engine = self._resolve_alert_definition_engine(def_check_item, raw_defs)
+
+            center_node_id = f"alert:{alert_rec['event_id']}"
+            nodes_by_id: Dict[str, Dict[str, Any]] = {
+                center_node_id: {
+                    "id": center_node_id,
+                    "type": "AlertEvent",
+                    "is_center": True,
+                    "event_id": alert_rec["event_id"],
+                    "routing_domain_id": ae_domain_raw,
+                    "source_type": alert_rec["source_type"],
+                    "sensor_id": alert_rec["sensor_id"],
+                    "sid": alert_rec["sid"],
+                    "signature": alert_rec["signature"],
+                    "severity": alert_rec["severity"],
+                    "category": alert_rec["category"],
+                    "src_ip": alert_rec["src_ip"],
+                    "dst_ip": alert_rec["dst_ip"],
+                    "src_port": alert_rec["src_port"],
+                    "dst_port": alert_rec["dst_port"],
+                    "protocol": alert_rec["protocol"],
+                    "timestamp_source": alert_rec["timestamp_source"],
+                    "timestamp_epoch_decimal": alert_rec["timestamp_epoch_decimal"],
+                }
+            }
+            edges: List[Dict[str, Any]] = []
+            seen_structural_ids = set()
+
+            def _add_ip_node_and_structural_edge(
+                raw_endpoints_list: Any,
+                rel_type: str,
+                source_node_id: str,
+                source_entity_id: str,
+            ) -> None:
+                if not isinstance(raw_endpoints_list, list):
+                    return
+                valid_eps = [ep for ep in raw_endpoints_list if ep is not None]
+                if len(valid_eps) != 1:
+                    return
+                ep = valid_eps[0]
+                canon_addr = str(ipaddress.ip_address(ep["address"]))
+                ip_node_id = f"ip:{ep['scoped_id']}"
+                if ip_node_id not in nodes_by_id:
+                    nodes_by_id[ip_node_id] = {
+                        "id": ip_node_id,
+                        "type": "IPAddress",
+                        "is_center": False,
+                        "scoped_id": ep["scoped_id"],
+                        "address": canon_addr,
+                        "routing_domain_id": ep["routing_domain_id"],
+                    }
+                edge_id = f"{rel_type.lower()}:{source_entity_id}|{ep['scoped_id']}"
+                if edge_id not in seen_structural_ids:
+                    seen_structural_ids.add(edge_id)
+                    edges.append(
+                        {
+                            "id": edge_id,
+                            "source": source_node_id,
+                            "target": ip_node_id,
+                            "type": rel_type,
+                        }
+                    )
+
+            _add_ip_node_and_structural_edge(raw_src, "HAS_SOURCE", center_node_id, cleaned_id)
+            _add_ip_node_and_structural_edge(raw_dst, "HAS_DESTINATION", center_node_id, cleaned_id)
+
+            if isinstance(raw_defs, list):
+                valid_defs = [d for d in raw_defs if d is not None]
+                if len(valid_defs) == 1:
+                    d_row = valid_defs[0]
+                    rule_node_id = f"rule:{d_row['definition_id']}"
+                    if rule_node_id not in nodes_by_id:
+                        nodes_by_id[rule_node_id] = {
+                            "id": rule_node_id,
+                            "type": "AlertDefinition",
+                            "is_center": False,
+                            "definition_id": d_row["definition_id"],
+                            "engine": resolved_engine,
+                            "ruleset_namespace": d_row["ruleset_namespace"],
+                            "gid": d_row["gid"],
+                            "sid": d_row["sid"],
+                        }
+                    rule_edge_id = f"triggered_rule:{cleaned_id}|{d_row['definition_id']}"
+                    if rule_edge_id not in seen_structural_ids:
+                        seen_structural_ids.add(rule_edge_id)
+                        edges.append(
+                            {
+                                "id": rule_edge_id,
+                                "source": center_node_id,
+                                "target": rule_node_id,
+                                "type": "TRIGGERED_RULE",
+                            }
+                        )
+
+            count_rec = tx.run(
+                count_correlations_cypher,
+                event_id=cleaned_id,
+                ae_domain=ae_domain_raw,
+            ).single()
+            invalid_count = int(count_rec["invalid_status_count"] or 0) if count_rec else 0
+            if invalid_count > 0:
+                raise ValueError(
+                    f"Corrupt or unrecognized CORRELATED_WITH.verification_status persisted for "
+                    f"AlertEvent '{cleaned_id}'"
+                )
+
+            verified_count = int(count_rec["verified_count"] or 0) if count_rec else 0
+            unverified_count = int(count_rec["unverified_count"] or 0) if count_rec else 0
+            total_matching = verified_count + unverified_count if include_unverified else verified_count
+            hidden_unverified = 0 if include_unverified else unverified_count
+
+            corr_rows = []
+            has_more_from_fetch = False
+            if total_matching > 0:
+                fetched_rows = list(
+                    tx.run(
+                        fetch_correlations_cypher,
+                        event_id=cleaned_id,
+                        ae_domain=ae_domain_raw,
+                        allowed_statuses=allowed_statuses,
+                        fetch_limit=max_correlations + 1,
+                    )
+                )
+                has_more_from_fetch = len(fetched_rows) > max_correlations
+                corr_rows = fetched_rows[:max_correlations]
+
+            edge_occurrence_counts: Dict[Tuple[str, str, str], int] = {}
+            for row in corr_rows:
+                obs_id = row["observation_id"]
+                if not isinstance(obs_id, str) or not obs_id.strip():
+                    raise ValueError(f"Missing or corrupt FlowObservation.observation_id linked to '{cleaned_id}'")
+
+                fo_domain = row["fo_routing_domain_id"]
+                self._validate_node_endpoints_and_times(
+                    entity_label="FlowObservation",
+                    entity_id=obs_id,
+                    node_domain=fo_domain,
+                    src_ip=row["fo_src_ip"],
+                    dst_ip=row["fo_dst_ip"],
+                    src_scoped_id=row["fo_src_scoped_id"],
+                    dst_scoped_id=row["fo_dst_scoped_id"],
+                    epoch_pairs=(
+                        (
+                            "start_epoch_ns",
+                            row["fo_start_epoch_ns"],
+                            "start_epoch_decimal",
+                            row["fo_start_epoch_decimal"],
+                        ),
+                        (
+                            "end_epoch_ns",
+                            row["fo_end_epoch_ns"],
+                            "end_epoch_decimal",
+                            row["fo_end_epoch_decimal"],
+                        ),
+                    ),
+                )
+                raw_orig = row.get("orig_endpoints") if hasattr(row, "get") else None
+                raw_resp = row.get("resp_endpoints") if hasattr(row, "get") else None
+                self._resolve_endpoint_integrity(
+                    entity_label="FlowObservation",
+                    entity_id=obs_id,
+                    rel_type="HAS_ORIGINATOR",
+                    node_domain=fo_domain,
+                    node_scoped_id=row["fo_src_scoped_id"],
+                    node_ip=row["fo_src_ip"],
+                    raw_endpoints=raw_orig,
+                )
+                self._resolve_endpoint_integrity(
+                    entity_label="FlowObservation",
+                    entity_id=obs_id,
+                    rel_type="HAS_RESPONDER",
+                    node_domain=fo_domain,
+                    node_scoped_id=row["fo_dst_scoped_id"],
+                    node_ip=row["fo_dst_ip"],
+                    raw_endpoints=raw_resp,
+                )
+
+                flow_node_id = f"flow:{obs_id}"
+                if flow_node_id not in nodes_by_id:
+                    nodes_by_id[flow_node_id] = {
+                        "id": flow_node_id,
+                        "type": "FlowObservation",
+                        "is_center": False,
+                        "observation_id": obs_id,
+                        "zeek_uid": row["zeek_uid"],
+                        "routing_domain_id": fo_domain,
+                        "source_type": row["fo_source_type"],
+                        "sensor_id": row["fo_sensor_id"],
+                        "src_ip": row["fo_src_ip"],
+                        "dst_ip": row["fo_dst_ip"],
+                        "src_port": row["fo_src_port"],
+                        "dst_port": row["fo_dst_port"],
+                        "protocol": row["fo_protocol"],
+                        "service": row["fo_service"],
+                        "conn_state": row["fo_conn_state"],
+                        "start_ts": row["fo_start_ts"],
+                        "start_epoch_decimal": row["fo_start_epoch_decimal"],
+                        "duration_decimal": row["fo_duration_decimal"],
+                    }
+
+                _add_ip_node_and_structural_edge(raw_orig, "HAS_ORIGINATOR", flow_node_id, obs_id)
+                _add_ip_node_and_structural_edge(raw_resp, "HAS_RESPONDER", flow_node_id, obs_id)
+
+                digest_key = row["evidence_digest"] if isinstance(row["evidence_digest"], str) and row["evidence_digest"] else "none"
+                occ_key = (cleaned_id, obs_id, digest_key)
+                occ_idx = edge_occurrence_counts.get(occ_key, 0) + 1
+                edge_occurrence_counts[occ_key] = occ_idx
+                corr_edge_id = f"corr:{cleaned_id}|{obs_id}|{digest_key}|{occ_idx}"
+
+                edges.append(
+                    {
+                        "id": corr_edge_id,
+                        "source": center_node_id,
+                        "target": flow_node_id,
+                        "type": "CORRELATED_WITH",
+                        "event_id": alert_rec["event_id"],
+                        "observation_id": obs_id,
+                        "zeek_uid": row["zeek_uid"],
+                        "routing_domain_id": row["edge_routing_domain_id"],
+                        "correlation_method": row["correlation_method"],
+                        "evidence_version": row["evidence_version"],
+                        "policy_fingerprint": row["policy_fingerprint"],
+                        "evidence_digest": row["evidence_digest"],
+                        "tuple_orientation": row["tuple_orientation"],
+                        "community_id_agreement": row["community_id_agreement"],
+                        "temporal_relation": row["temporal_relation"],
+                        "temporal_delta_decimal": row["temporal_delta_decimal"],
+                        "used_decimal_fallback": row["used_decimal_fallback"],
+                        "sensor_context": row["sensor_context"],
+                        "verification_status": row["verification_status"],
+                        "last_incomplete_reason": row["last_incomplete_reason"],
+                        "last_incomplete_at_utc": row["last_incomplete_at_utc"],
+                        "decided_at_utc": row["decided_at_utc"],
+                    }
+                )
+
+            returned_correlations = len(corr_rows)
+            effective_total = max(
+                total_matching,
+                returned_correlations + (1 if has_more_from_fetch else 0),
+            )
+            has_more_correlations = effective_total > returned_correlations
+
+            return {
+                "center_event_id": alert_rec["event_id"],
+                "center_node_id": center_node_id,
+                "routing_domain_id": ae_domain_raw,
+                "include_unverified": include_unverified,
+                "max_correlations": max_correlations,
+                "returned_correlations": returned_correlations,
+                "total_matching_correlations": effective_total,
+                "hidden_unverified_correlations": hidden_unverified,
+                "has_more_correlations": has_more_correlations,
+                "nodes": list(nodes_by_id.values()),
+                "edges": edges,
+            }
+
+        with self.driver.session() as session:
+            return session.execute_read(_work)

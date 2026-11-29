@@ -1,5 +1,31 @@
 import { request } from './client';
-import type { GraphNeighborhoodResponse, PathResponse } from './types';
+import type {
+  GraphNeighborhoodResponse,
+  PathResponse,
+  V2AlertInvestigationGraphResponse,
+} from './types';
+
+export interface GetV2AlertInvestigationGraphParams {
+  routing_domain_id?: string;
+  include_unverified?: boolean;
+  max_correlations?: number;
+}
+
+export function getV2AlertInvestigationGraph(
+  eventId: string,
+  params: GetV2AlertInvestigationGraphParams = {},
+  signal?: AbortSignal
+): Promise<V2AlertInvestigationGraphResponse> {
+  return request<V2AlertInvestigationGraphResponse>(
+    `/api/v1/graph/v2/alert-events/${encodeURIComponent(eventId)}`,
+    { signal },
+    {
+      routing_domain_id: params.routing_domain_id,
+      include_unverified: params.include_unverified,
+      max_correlations: params.max_correlations,
+    }
+  );
+}
 
 export function getNeighborhood(
   address: string,

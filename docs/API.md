@@ -346,6 +346,38 @@ Zeek `FlowObservation` detail (`GET /api/v1/flow-observations/b0e9ea368ed1cbbab5
 
 ---
 
+### 9. V2 Alert-Centered Investigation Graph (`GET /api/v1/graph/v2/alert-events/{event_id}`)
+
+#### V1 / V2 Separation & Strictly Bounded Graph Scope
+- **V1 graph endpoints** (`GET /api/v1/graph/neighborhood/{address}` and `/api/v1/graph/path`) remain strictly unchanged for legacy **V1 `IPAddress` / `Layer2Identifier` / `COMMUNICATED_TO`** graphs.
+- **`GET /api/v1/graph/v2/alert-events/{event_id}`** returns a strictly bounded, read-only investigation subgraph centered on a single persisted **Suricata `AlertEvent`** (`source_type = 'suricata'`).
+- **Included Elements Only:**
+  - Centered `AlertEvent` (`id: "alert:{event_id}"`, `is_center: true`)
+  - Its persisted `HAS_SOURCE` and `HAS_DESTINATION` `IPAddress` endpoints (`id: "ip:{scoped_id}"`)
+  - Optional persisted `TRIGGERED_RULE` `AlertDefinition` context (`id: "rule:{definition_id}"`) when stored
+  - Bounded within-domain persisted `CORRELATED_WITH` edges to Zeek `FlowObservation` nodes (`id: "flow:{observation_id}"`, `source_type = 'zeek'`) and those flows' persisted `HAS_ORIGINATOR` / `HAS_RESPONDER` `IPAddress` endpoints
+- **Non-Expansion Boundary:** Does **not** traverse outward through shared `IPAddress` nodes to unrelated alerts or uncorrelated flows, and never invents correlations from Community ID equality, matching IP addresses, shared ports, or temporal proximity.
+- **Read-Only Guarantees:** Executes inside one `session.execute_read()` managed read transaction with parameterized Cypher only; performs zero Neo4j writes, zero schema migrations, zero correlation recalculations, and never exposes internal Neo4j `elementId` or raw `*_epoch_ns` properties.
+
+#### Path, Query Parameters & Truncation Semantics
+- **`event_id` *(path, required)*:** Must match `^[0-9a-f]{64}$` (invalid values return **HTTP 422**).
+- **`routing_domain_id` *(query, optional)*:** Trimmed lowercase normalization; explicit blank/whitespace strings or `#` return **HTTP 422**. Mismatched domain returns **HTTP 404**. `routing_domain_id` is a namespace scope filter, **not** authentication or multi-tenant RBAC.
+- **`include_unverified` *(query boolean, default `false`)*:**
+  - Default `false` returns only `verification_status = "verified"` persisted `CORRELATED_WITH` edges (legacy edges lacking `verification_status` coalesce to `"verified"`).
+  - Explicit `include_unverified=true` also includes persisted `"unverified_incomplete"` relationships labeled truthfully.
+  - `hidden_unverified_correlations` reports the exact count of in-domain persisted `unverified_incomplete` edges omitted when `include_unverified=false` (always `0` when `include_unverified=true`).
+- **`max_correlations` *(query int `1..50`, default `25`)*:** Upper bound on returned `CORRELATED_WITH` relationships. Fetches `max_correlations + 1` rows deterministically so `has_more_correlations`, `returned_correlations`, and `total_matching_correlations` accurately signal truncation whenever additional persisted edges exist.
+
+#### Response Schema (`V2AlertInvestigationGraphResponse`), Integrity & Precision
+- **Envelope:** `center_event_id`, `center_node_id`, `routing_domain_id`, `include_unverified`, `max_correlations`, `returned_correlations`, `total_matching_correlations`, `hidden_unverified_correlations`, `has_more_correlations`, `nodes`, `edges`.
+- **Stable Application IDs & Parallel Edges:** Node IDs (`alert:{event_id}`, `flow:{observation_id}`, `ip:{scoped_id}`, `rule:{definition_id}`) deduplicate safely; structural edges use deterministic role IDs (`has_source:...`, `has_destination:...`, `triggered_rule:...`, `has_originator:...`, `has_responder:...`); `CORRELATED_WITH` edges use occurrence-indexed IDs (`corr:{event_id}|{observation_id}|{digest}|{idx}`) so duplicate parallel edges are never collapsed and Neo4j `elementId` is never leaked.
+- **Unlinked AlertEvent Behavior:** When no in-domain persisted `CORRELATED_WITH` edge matches (e.g., Scenario B or hidden unverified links), returns **HTTP 200** with `returned_correlations: 0`, zero `FlowObservation` nodes, zero invented edges, and actual stored endpoint/`AlertDefinition` context.
+- **Stored Verification & Fail-Closed Integrity:** Unknown/corrupt `verification_status` values, cross-domain/duplicate/contradictory structural endpoints, contradictory `AlertDefinition` links, float/non-finite `temporal_delta_decimal`, or inconsistent `*_epoch_ns` vs `*_epoch_decimal` fail closed with sanitized **HTTP 500**. `verified` and `unverified_incomplete` represent the last stored evaluation state only—never live real-time validation or confidence scores.
+- **Lossless Numerics & Decimals:** Exact Decimal strings (`timestamp_epoch_decimal`, `start_epoch_decimal`, `duration_decimal`, `temporal_delta_decimal`) are preserved verbatim; integers (`sid`, `severity`, `gid`, correlation counts) serialize losslessly as strings above `2^53 - 1`.
+- **HTTP Status Codes:** `200`, `404` (AlertEvent absent or outside `routing_domain_id`), `405` (non-GET methods), `422` (validation failure), `503` (Neo4j unavailable/auth error), `500` (sanitized internal/integrity error). Note: under Neo4j Read Committed isolation, concurrent writes between statements inside `execute_read` can observe Read Committed skew.
+
+---
+
 ## Ambiguity Resolution & Error Handling (HTTP 409 Conflict)
 
 In multi-tenant or segmented environments, multiple endpoints may share the same IP address across different routing domains (e.g., `corp#10.0.0.5` vs `branch#10.0.0.5`).
