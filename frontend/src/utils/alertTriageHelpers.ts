@@ -255,3 +255,79 @@ export function describeAlertTriageListApiError(
     canRetry: true,
   };
 }
+
+/**
+ * Translate ApiError and unexpected fetch failures when loading the V2 AlertEvent
+ * investigation graph (GET /api/v1/graph/v2/alert-events/{event_id}).
+ */
+export function describeV2InvestigationGraphApiError(
+  err: unknown,
+  context: { eventId: string; routingDomainId?: string }
+): CorrelationErrorSummary {
+  if (err instanceof ApiError) {
+    if (err.status === 404) {
+      const domainNote = context.routingDomainId
+        ? ` in RoutingDomain "${context.routingDomainId}"`
+        : '';
+      return {
+        status: 404,
+        title: 'Suricata AlertEvent Not Found (HTTP 404)',
+        message: `No persisted Suricata AlertEvent matching "${context.eventId}" exists${domainNote}.`,
+        canRetry: true,
+      };
+    }
+
+    if (err.status === 422) {
+      return {
+        status: 422,
+        title: 'Invalid V2 Investigation Graph Query (HTTP 422)',
+        message: err.detail || 'The backend rejected the AlertEvent identifier or graph query parameters.',
+        canRetry: false,
+      };
+    }
+
+    if (err.status === 503) {
+      return {
+        status: 503,
+        title: 'Database Service Temporarily Unavailable (HTTP 503)',
+        message:
+          'The Neo4j graph database is currently unreachable. This indicates a backend service availability issue and does not mean the AlertEvent is missing.',
+        canRetry: true,
+      };
+    }
+
+    if (err.status >= 500) {
+      return {
+        status: err.status,
+        title: `Internal Server Error (HTTP ${err.status})`,
+        message:
+          'The backend server encountered an unexpected or fail-closed integrity error while retrieving the V2 investigation graph. No stack traces are exposed.',
+        canRetry: true,
+      };
+    }
+
+    if (err.status === 0) {
+      return {
+        status: 0,
+        title: 'Network Connection Error',
+        message:
+          'Could not connect to the API server while loading the V2 investigation graph. Verify backend availability and retry.',
+        canRetry: true,
+      };
+    }
+
+    return {
+      status: err.status,
+      title: `Investigation Graph Request Failed (HTTP ${err.status})`,
+      message: `The V2 investigation graph request could not be completed (HTTP ${err.status}).`,
+      canRetry: true,
+    };
+  }
+
+  return {
+    status: null,
+    title: 'Unexpected Error',
+    message: 'An unexpected client error occurred while loading the V2 investigation graph.',
+    canRetry: true,
+  };
+}

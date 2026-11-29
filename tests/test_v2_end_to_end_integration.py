@@ -1823,3 +1823,356 @@ def test_e2e_07_v2_alert_triage_source_type_cross_domain_edge_and_corrupt_node_i
             assert corrupt_ts_res.json() == {"detail": "Internal server error"}
     finally:
         _cleanup_owned_entities(live_driver, **owned)
+
+
+def test_e2e_08_v2_alert_investigation_graph_live_neo4j(
+    live_driver,
+    neo4j_test_config: Dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Live Neo4j Phase 4G.1 validation: alert-centered V2 graph, domain/source isolation, unverified lifecycle, unlinked rendering, duplicate/corrupt safety, bounded cap, and read-only immutability."""
+    scope = _make_run_scope()
+    corp_domain = scope["corp_domain"]
+    branch_domain = scope["branch_domain"]
+    ruleset_ns = scope["ruleset_ns"]
+
+    _assert_domains_and_rulesets_clean(live_driver, [corp_domain, branch_domain], [ruleset_ns])
+    _configure_env_for_cli_and_app(monkeypatch, neo4j_test_config)
+
+    corp_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "corp_conn.log.jsonl",
+        sensor_id=_ZEEK_SENSOR,
+        routing_domain_id=corp_domain,
+        source_provenance="phase4g1-corp-zeek",
+    )
+    rival_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
+        sensor_id=_ZEEK_SENSOR,
+        routing_domain_id=corp_domain,
+        source_provenance="phase4g1-corp-rival",
+    )
+    branch_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "branch_conn.log.jsonl",
+        sensor_id="zeek-branch-01",
+        routing_domain_id=branch_domain,
+        source_provenance="phase4g1-branch-zeek",
+    )
+    corp_alerts, _ = parse_suricata_eve_alert_file(
+        _DEMO_DIR / "corp_eve.jsonl",
+        sensor_id=_SURICATA_SENSOR,
+        ruleset_namespace=ruleset_ns,
+        log_source_id="corp-eve-4g1-01",
+        routing_domain_id=corp_domain,
+        source_provenance="phase4g1-corp-eve",
+    )
+    branch_alerts, _ = parse_suricata_eve_alert_file(
+        _DEMO_DIR / "branch_eve.jsonl",
+        sensor_id="suricata-branch-01",
+        ruleset_namespace=ruleset_ns,
+        log_source_id="branch-eve-4g1-01",
+        routing_domain_id=branch_domain,
+        source_provenance="phase4g1-branch-eve",
+    )
+
+    owned = _collect_owned_ids(
+        flows=corp_flows + rival_flows + branch_flows,
+        alerts=corp_alerts + branch_alerts,
+        domains=[corp_domain, branch_domain],
+    )
+    non_zeek_obs_id = hashlib.sha256(f"tshark-4g1:{scope['tag']}".encode("utf-8")).hexdigest()
+    owned["obs_ids"] = sorted(set(owned["obs_ids"] + [non_zeek_obs_id]))
+
+    alert_a = next(a for a in corp_alerts if a.sid == 9100001)  # Scenario A (STRONG)
+    alert_b = next(a for a in corp_alerts if a.sid == 9100002)  # Scenario B (AMBIGUOUS, unlinked)
+    alert_c1 = next(a for a in corp_alerts if a.sid == 9100003)  # STRONG
+    alert_d = next(a for a in corp_alerts if a.sid == 9100004)  # REJECTED, unlinked
+    alert_ef = next(a for a in corp_alerts if a.sid == 9100005)  # will become unverified_incomplete
+    flow_a = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpStrong01")
+    branch_flow = branch_flows[0]
+
+    try:
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "corp_conn.log.jsonl",
+            sensor_id=_ZEEK_SENSOR,
+            routing_domain_id=corp_domain,
+            source_provenance="phase4g1-corp-zeek",
+            driver=live_driver,
+        )
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "branch_conn.log.jsonl",
+            sensor_id="zeek-branch-01",
+            routing_domain_id=branch_domain,
+            source_provenance="phase4g1-branch-zeek",
+            driver=live_driver,
+        )
+        ingest_suricata_eve_file(
+            _DEMO_DIR / "corp_eve.jsonl",
+            sensor_id=_SURICATA_SENSOR,
+            ruleset_namespace=ruleset_ns,
+            log_source_id="corp-eve-4g1-01",
+            routing_domain_id=corp_domain,
+            source_provenance="phase4g1-corp-eve",
+            driver=live_driver,
+        )
+        ingest_suricata_eve_file(
+            _DEMO_DIR / "branch_eve.jsonl",
+            sensor_id="suricata-branch-01",
+            ruleset_namespace=ruleset_ns,
+            log_source_id="branch-eve-4g1-01",
+            routing_domain_id=branch_domain,
+            source_provenance="phase4g1-branch-eve",
+            driver=live_driver,
+        )
+
+        # Persist real STRONG correlations, then mark alert_ef unverified_incomplete
+        run_alert_flow_correlation(routing_domain_id=corp_domain, driver=live_driver)
+        run_alert_flow_correlation(routing_domain_id=branch_domain, driver=live_driver)
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
+            sensor_id=_ZEEK_SENSOR,
+            routing_domain_id=corp_domain,
+            source_provenance="phase4g1-corp-rival",
+            driver=live_driver,
+        )
+        inc = run_alert_flow_correlation(
+            policy=CorrelationPolicy(candidate_cap=1),
+            event_ids=[alert_ef.event_id],
+            driver=live_driver,
+        )
+        assert inc.incomplete_evaluations == 1
+
+        snapshot_before_reads = _snapshot_demo_graph(
+            live_driver, [corp_domain, branch_domain], [ruleset_ns]
+        )
+
+        with TestClient(create_app(), raise_server_exceptions=False) as client:
+            # 1. Scenario A: Real STRONG edge graph with exact properties & strict containment
+            res_a1 = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_a.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert res_a1.status_code == 200
+            body_a = res_a1.json()
+            assert body_a["center_event_id"] == alert_a.event_id
+            assert body_a["center_node_id"] == f"alert:{alert_a.event_id}"
+            assert body_a["routing_domain_id"] == corp_domain
+            assert body_a["returned_correlations"] == 1
+            assert body_a["total_matching_correlations"] == 1
+            assert body_a["hidden_unverified_correlations"] == 0
+            assert body_a["has_more_correlations"] is False
+
+            # Only 1 AlertEvent (no multi-hop expansion through shared IPs to other alerts!)
+            alert_nodes = [n for n in body_a["nodes"] if n["type"] == "AlertEvent"]
+            flow_nodes = [n for n in body_a["nodes"] if n["type"] == "FlowObservation"]
+            ip_nodes = [n for n in body_a["nodes"] if n["type"] == "IPAddress"]
+            rule_nodes = [n for n in body_a["nodes"] if n["type"] == "AlertDefinition"]
+            assert len(alert_nodes) == 1
+            assert len(flow_nodes) == 1
+            assert flow_nodes[0]["observation_id"] == flow_a.observation_id
+            assert flow_nodes[0]["zeek_uid"] == "CDemoCorpStrong01"
+            assert {ip["address"] for ip in ip_nodes} == {"192.0.2.10", "198.51.100.20"}
+            assert all(ip["routing_domain_id"] == corp_domain for ip in ip_nodes)
+            assert len(rule_nodes) == 1
+            assert rule_nodes[0]["sid"] == 9100001
+
+            edge_types = [e["type"] for e in body_a["edges"]]
+            assert edge_types.count("CORRELATED_WITH") == 1
+            assert edge_types.count("HAS_SOURCE") == 1
+            assert edge_types.count("HAS_DESTINATION") == 1
+            assert edge_types.count("TRIGGERED_RULE") == 1
+            assert edge_types.count("HAS_ORIGINATOR") == 1
+            assert edge_types.count("HAS_RESPONDER") == 1
+
+            corr_a = next(e for e in body_a["edges"] if e["type"] == "CORRELATED_WITH")
+            assert corr_a["verification_status"] == "verified"
+            assert corr_a["temporal_delta_decimal"] == "0"
+            assert corr_a["used_decimal_fallback"] is True
+            assert len(corr_a["evidence_digest"]) == 64
+
+            raw_text = json.dumps(body_a)
+            assert "elementId" not in raw_text
+            assert "timestamp_epoch_ns" not in raw_text
+            assert "start_epoch_ns" not in raw_text
+            assert "end_epoch_ns" not in raw_text
+
+            # Determinism across repeated reads
+            res_a2 = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_a.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert res_a2.status_code == 200
+            assert res_a2.json() == body_a
+
+            # Wrong RoutingDomain -> 404 (no cross-domain resolution)
+            assert (
+                client.get(
+                    f"/api/v1/graph/v2/alert-events/{alert_a.event_id}",
+                    params={"routing_domain_id": branch_domain},
+                ).status_code
+                == 404
+            )
+
+            # 2. Incomplete edge lifecycle on alert_ef
+            ef_default = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_ef.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert ef_default.status_code == 200
+            ef_default_body = ef_default.json()
+            assert ef_default_body["returned_correlations"] == 0
+            assert ef_default_body["total_matching_correlations"] == 0
+            assert ef_default_body["hidden_unverified_correlations"] == 1
+            assert [n for n in ef_default_body["nodes"] if n["type"] == "FlowObservation"] == []
+
+            ef_inc = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_ef.event_id}",
+                params={"routing_domain_id": corp_domain, "include_unverified": "true"},
+            )
+            assert ef_inc.status_code == 200
+            ef_inc_body = ef_inc.json()
+            assert ef_inc_body["returned_correlations"] == 1
+            assert ef_inc_body["hidden_unverified_correlations"] == 0
+            corr_ef = next(e for e in ef_inc_body["edges"] if e["type"] == "CORRELATED_WITH")
+            assert corr_ef["verification_status"] == "unverified_incomplete"
+            assert corr_ef["last_incomplete_reason"] == "CANDIDATE_SET_TRUNCATED"
+
+            # 3. Unlinked Scenario B AlertEvent renders endpoints & rule with 0 FlowObservations
+            res_b = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_b.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert res_b.status_code == 200
+            body_b = res_b.json()
+            assert body_b["returned_correlations"] == 0
+            assert body_b["hidden_unverified_correlations"] == 0
+            assert body_b["has_more_correlations"] is False
+            assert {n["type"] for n in body_b["nodes"]} == {"AlertEvent", "IPAddress", "AlertDefinition"}
+            assert {e["type"] for e in body_b["edges"]} == {
+                "HAS_SOURCE",
+                "HAS_DESTINATION",
+                "TRIGGERED_RULE",
+            }
+
+            # Verify zero graph/schema mutations occurred across all legitimate GET calls
+            assert (
+                _snapshot_demo_graph(live_driver, [corp_domain, branch_domain], [ruleset_ns])
+                == snapshot_before_reads
+            )
+
+            # 4. Inject adversarial edge cases: cross-domain link, non-Zeek link, duplicate parallel edge + cap, corrupt status
+            with live_driver.session() as session:
+                session.run(
+                    """
+                    CREATE (tfo:FlowObservation {
+                        observation_id: $non_zeek_oid,
+                        routing_domain_id: $corp_dom,
+                        source_type: 'tshark'
+                    })
+                    WITH tfo
+                    MATCH (ab:AlertEvent {event_id: $ab_eid}),
+                          (bf:FlowObservation {observation_id: $bf_oid}),
+                          (ad:AlertEvent {event_id: $ad_eid}),
+                          (ac1:AlertEvent {event_id: $ac1_eid})-[r1:CORRELATED_WITH]->(fc1:FlowObservation)
+                    CREATE (ab)-[:CORRELATED_WITH {routing_domain_id: $branch_dom, verification_status: 'verified'}]->(bf)
+                    CREATE (ad)-[:CORRELATED_WITH {routing_domain_id: $corp_dom, verification_status: 'verified'}]->(tfo)
+                    CREATE (ac1)-[r2:CORRELATED_WITH]->(fc1)
+                    SET r2 = properties(r1)
+                    """,
+                    non_zeek_oid=non_zeek_obs_id,
+                    corp_dom=corp_domain,
+                    branch_dom=branch_domain,
+                    ab_eid=alert_b.event_id,
+                    bf_oid=branch_flow.observation_id,
+                    ad_eid=alert_d.event_id,
+                    ac1_eid=alert_c1.event_id,
+                ).consume()
+
+            # Cross-domain & non-Zeek CORRELATED_WITH edges must be excluded cleanly
+            assert (
+                client.get(
+                    f"/api/v1/graph/v2/alert-events/{alert_b.event_id}",
+                    params={"routing_domain_id": corp_domain},
+                ).json()["returned_correlations"]
+                == 0
+            )
+            assert (
+                client.get(
+                    f"/api/v1/graph/v2/alert-events/{alert_d.event_id}",
+                    params={"routing_domain_id": corp_domain},
+                ).json()["returned_correlations"]
+                == 0
+            )
+
+            # Duplicate parallel CORRELATED_WITH edges on alert_c1: both returned cleanly, single FlowObservation node, bounded cap works
+            c1_all = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_c1.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert c1_all.status_code == 200
+            c1_all_body = c1_all.json()
+            assert c1_all_body["returned_correlations"] == 2
+            assert c1_all_body["total_matching_correlations"] == 2
+            assert c1_all_body["has_more_correlations"] is False
+            assert len([n for n in c1_all_body["nodes"] if n["type"] == "FlowObservation"]) == 1
+            corr_c1_ids = [e["id"] for e in c1_all_body["edges"] if e["type"] == "CORRELATED_WITH"]
+            assert len(corr_c1_ids) == 2 and len(set(corr_c1_ids)) == 2
+
+            c1_capped = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_c1.event_id}",
+                params={"routing_domain_id": corp_domain, "max_correlations": 1},
+            )
+            assert c1_capped.status_code == 200
+            assert c1_capped.json()["returned_correlations"] == 1
+            assert c1_capped.json()["total_matching_correlations"] == 2
+            assert c1_capped.json()["has_more_correlations"] is True
+
+            # Legacy NULL verification_status coalesces to 'verified' under Phase 4B contract
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(:FlowObservation) "
+                    "REMOVE r.verification_status",
+                    eid=alert_c1.event_id,
+                ).consume()
+            c1_legacy_null = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_c1.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert c1_legacy_null.status_code == 200
+            legacy_corrs = [
+                e for e in c1_legacy_null.json()["edges"] if e["type"] == "CORRELATED_WITH"
+            ]
+            assert len(legacy_corrs) == 2
+            assert all(e["verification_status"] == "verified" for e in legacy_corrs)
+
+            # Corrupt duplicate HAS_SOURCE edge on alert_d fails closed with sanitized HTTP 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ad:AlertEvent {event_id: $eid})-[:HAS_SOURCE]->(src:IPAddress) "
+                    "CREATE (ad)-[:HAS_SOURCE]->(src)",
+                    eid=alert_d.event_id,
+                ).consume()
+            dup_src_res = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_d.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert dup_src_res.status_code == 500
+            assert dup_src_res.json() == {"detail": "Internal server error"}
+
+            # Corrupt verification_status on alert_ef fails closed with sanitized HTTP 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(:FlowObservation) "
+                    "SET r.verification_status = 'corrupted_status'",
+                    eid=alert_ef.event_id,
+                ).consume()
+            corrupt_res = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_ef.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert corrupt_res.status_code == 500
+            assert corrupt_res.json() == {"detail": "Internal server error"}
+    finally:
+        _cleanup_owned_entities(live_driver, **owned)
+
+    # Confirm 0 residual test-owned entities remain after owned-only cleanup
+    _assert_domains_and_rulesets_clean(live_driver, [corp_domain, branch_domain], [ruleset_ns])

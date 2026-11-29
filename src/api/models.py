@@ -5,7 +5,7 @@ Pydantic response models and schemas for the FastAPI backend API.
 import ipaddress
 import re
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Generic, List, Literal, Optional, TypeVar, Union
+from typing import Annotated, Any, Dict, Generic, List, Literal, Optional, TypeVar, Union
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 JS_MAX_SAFE_INTEGER = (1 << 53) - 1  # 9007199254740991
@@ -855,6 +855,692 @@ class PathResponse(BaseModel):
     hops: List[str] = Field(description="Ordered sequence of IP addresses on path")
     protocols: List[str] = Field(description="Observed protocols along each hop")
     length: int = Field(description="Number of communication hops")
+
+
+# --- V2 Alert-Centered Investigation Graph Schemas (Read-Only) ---
+
+class V2AlertEventGraphNode(BaseModel):
+    """Strict V2 center Suricata AlertEvent node for read-only investigation graph."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Application-level node ID ('alert:{event_id}')")
+    type: Literal["AlertEvent"] = Field(description="Graph entity node type")
+    is_center: Literal[True] = Field(description="Indicates this AlertEvent is the investigation root")
+    event_id: str = Field(description="Deterministic 64-character lowercase SHA-256 AlertEvent identifier")
+    routing_domain_id: str = Field(description="Isolated Layer 3 RoutingDomain identifier")
+    source_type: Literal["suricata"] = Field(description="Enforced telemetry source type ('suricata')")
+    sensor_id: str = Field(description="Sensor vantage identifier")
+    sid: int = Field(description="Suricata signature ID (SID)")
+    signature: Optional[str] = Field(default=None, description="Suricata rule signature message")
+    severity: Optional[int] = Field(default=None, description="Recorded Suricata alert severity integer")
+    category: Optional[str] = Field(default=None, description="Suricata alert category")
+    src_ip: str = Field(description="Observed source IP address (packet direction, not attacker proof)")
+    dst_ip: str = Field(description="Observed destination IP address (packet direction, not victim proof)")
+    src_port: Optional[int] = Field(default=None, description="Observed source transport port (0..65535)")
+    dst_port: Optional[int] = Field(default=None, description="Observed destination transport port (0..65535)")
+    protocol: Optional[str] = Field(default=None, description="Observed transport protocol")
+    timestamp_source: str = Field(description="Original recorded EVE timestamp string")
+    timestamp_epoch_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact arbitrary-precision Decimal epoch seconds string (null if timezone-naive)",
+    )
+
+    @field_validator("event_id")
+    @classmethod
+    def _check_event_id(cls, value: str) -> str:
+        return _validate_sha256_hex_str(value, "event_id")
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @field_validator("id", "sensor_id", "timestamp_source")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("src_ip", "dst_ip")
+    @classmethod
+    def _check_ips(cls, value: str, info) -> str:
+        return _validate_strict_ip_str(value, info.field_name)
+
+    @field_validator("signature", "category", "protocol")
+    @classmethod
+    def _check_optional_text(cls, value: Optional[str], info) -> Optional[str]:
+        return _validate_optional_non_empty_text(value, info.field_name)
+
+    @field_validator("timestamp_epoch_decimal")
+    @classmethod
+    def _check_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "timestamp_epoch_decimal")
+
+    @field_validator("src_port", "dst_port")
+    @classmethod
+    def _check_ports(cls, value: Optional[int], info) -> Optional[int]:
+        return _validate_optional_port_int(value, info.field_name)
+
+    @field_validator("sid")
+    @classmethod
+    def _check_sid(cls, value: int) -> int:
+        checked = _validate_strict_non_neg_int(value, "sid", allow_none=False)
+        assert checked is not None
+        return checked
+
+    @field_validator("severity")
+    @classmethod
+    def _check_severity(cls, value: Optional[int]) -> Optional[int]:
+        return _validate_strict_non_neg_int(value, "severity", allow_none=True)
+
+    @model_validator(mode="after")
+    def _check_node_identity_and_families(self) -> "V2AlertEventGraphNode":
+        expected_id = f"alert:{self.event_id}"
+        if self.id != expected_id:
+            raise ValueError(f"AlertEvent node id {self.id!r} must equal {expected_id!r}")
+        src_ver = ipaddress.ip_address(self.src_ip).version
+        dst_ver = ipaddress.ip_address(self.dst_ip).version
+        if src_ver != dst_ver:
+            raise ValueError(
+                f"Mismatched AlertEvent IP families: IPv{src_ver} vs IPv{dst_ver}"
+            )
+        return self
+
+    @field_serializer("sid", when_used="json")
+    def _serialize_safe_sid(self, value: int) -> Union[int, str]:
+        return _serialize_non_nullable_js_safe_int(value)
+
+    @field_serializer("severity", when_used="json")
+    def _serialize_safe_severity(self, value: Optional[int]) -> Optional[Union[int, str]]:
+        return _serialize_js_safe_int(value)
+
+
+class V2FlowObservationGraphNode(BaseModel):
+    """Strict V2 Zeek FlowObservation node connected via persisted CORRELATED_WITH."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Application-level node ID ('flow:{observation_id}')")
+    type: Literal["FlowObservation"] = Field(description="Graph entity node type")
+    is_center: Literal[False] = Field(description="FlowObservation nodes are secondary to center AlertEvent")
+    observation_id: str = Field(description="Deterministic 64-character lowercase SHA-256 FlowObservation identifier")
+    zeek_uid: str = Field(description="Native Zeek connection UID")
+    routing_domain_id: str = Field(description="Isolated Layer 3 RoutingDomain identifier")
+    source_type: Literal["zeek"] = Field(description="Enforced telemetry source type ('zeek')")
+    sensor_id: str = Field(description="Sensor vantage identifier")
+    src_ip: str = Field(description="Observed Zeek originator IP (not attacker proof)")
+    dst_ip: str = Field(description="Observed Zeek responder IP (not victim proof)")
+    src_port: Optional[int] = Field(default=None, description="Observed originator transport port (0..65535)")
+    dst_port: Optional[int] = Field(default=None, description="Observed responder transport port (0..65535)")
+    protocol: str = Field(description="Observed transport protocol")
+    service: Optional[str] = Field(default=None, description="Zeek detected application service")
+    conn_state: Optional[str] = Field(default=None, description="Zeek conn_state symbol")
+    start_ts: str = Field(description="Original canonical Zeek start timestamp string")
+    start_epoch_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact arbitrary-precision Decimal start epoch seconds string",
+    )
+    duration_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact arbitrary-precision Decimal flow duration seconds string",
+    )
+
+    @field_validator("observation_id")
+    @classmethod
+    def _check_observation_id(cls, value: str) -> str:
+        return _validate_sha256_hex_str(value, "observation_id")
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @field_validator("id", "zeek_uid", "sensor_id", "protocol", "start_ts")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("src_ip", "dst_ip")
+    @classmethod
+    def _check_ips(cls, value: str, info) -> str:
+        return _validate_strict_ip_str(value, info.field_name)
+
+    @field_validator("service", "conn_state")
+    @classmethod
+    def _check_optional_text(cls, value: Optional[str], info) -> Optional[str]:
+        return _validate_optional_non_empty_text(value, info.field_name)
+
+    @field_validator("start_epoch_decimal")
+    @classmethod
+    def _check_start_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "start_epoch_decimal")
+
+    @field_validator("duration_decimal")
+    @classmethod
+    def _check_duration_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "duration_decimal", non_negative=True)
+
+    @field_validator("src_port", "dst_port")
+    @classmethod
+    def _check_ports(cls, value: Optional[int], info) -> Optional[int]:
+        return _validate_optional_port_int(value, info.field_name)
+
+    @model_validator(mode="after")
+    def _check_node_identity_and_families(self) -> "V2FlowObservationGraphNode":
+        expected_id = f"flow:{self.observation_id}"
+        if self.id != expected_id:
+            raise ValueError(f"FlowObservation node id {self.id!r} must equal {expected_id!r}")
+        src_ver = ipaddress.ip_address(self.src_ip).version
+        dst_ver = ipaddress.ip_address(self.dst_ip).version
+        if src_ver != dst_ver:
+            raise ValueError(
+                f"Mismatched FlowObservation IP families: IPv{src_ver} vs IPv{dst_ver}"
+            )
+        return self
+
+
+class V2IPAddressGraphNode(BaseModel):
+    """Strict V2 domain-scoped IPAddress endpoint node."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Application-level node ID ('ip:{scoped_id}')")
+    type: Literal["IPAddress"] = Field(description="Graph entity node type")
+    is_center: Literal[False] = Field(description="Endpoint context node")
+    scoped_id: str = Field(description="Domain-scoped IP identifier ('{routing_domain_id}#{canonical_ip}')")
+    address: str = Field(description="Canonical IPv4/IPv6 address string")
+    routing_domain_id: str = Field(description="Isolated Layer 3 RoutingDomain identifier")
+
+    @field_validator("id", "scoped_id")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("address")
+    @classmethod
+    def _check_address(cls, value: str) -> str:
+        return _validate_strict_ip_str(value, "address")
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @model_validator(mode="after")
+    def _check_scoped_identity(self) -> "V2IPAddressGraphNode":
+        canon_addr = str(ipaddress.ip_address(self.address))
+        if self.address != canon_addr:
+            raise ValueError(f"IPAddress.address {self.address!r} must be canonical {canon_addr!r}")
+        expected_scoped = f"{self.routing_domain_id.lower()}#{canon_addr}"
+        if self.scoped_id != expected_scoped:
+            raise ValueError(
+                f"IPAddress.scoped_id {self.scoped_id!r} does not match {expected_scoped!r}"
+            )
+        expected_id = f"ip:{self.scoped_id}"
+        if self.id != expected_id:
+            raise ValueError(f"IPAddress node id {self.id!r} must equal {expected_id!r}")
+        return self
+
+
+class V2AlertDefinitionGraphNode(BaseModel):
+    """Strict V2 AlertDefinition context node when persisted via TRIGGERED_RULE."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Application-level node ID ('rule:{definition_id}')")
+    type: Literal["AlertDefinition"] = Field(description="Graph entity node type")
+    is_center: Literal[False] = Field(description="Rule definition context node")
+    definition_id: str = Field(description="Canonical rule definition identifier")
+    engine: Optional[str] = Field(default=None, description="Detection engine name")
+    ruleset_namespace: str = Field(description="Rule namespace")
+    gid: Optional[int] = Field(default=None, description="Rule generator ID (GID)")
+    sid: int = Field(description="Rule signature ID (SID)")
+
+    @field_validator("id", "definition_id", "ruleset_namespace")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("engine")
+    @classmethod
+    def _check_engine(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_non_empty_text(value, "engine")
+
+    @field_validator("gid")
+    @classmethod
+    def _check_gid(cls, value: Optional[int]) -> Optional[int]:
+        return _validate_strict_non_neg_int(value, "gid", allow_none=True)
+
+    @field_validator("sid")
+    @classmethod
+    def _check_sid(cls, value: int) -> int:
+        checked = _validate_strict_non_neg_int(value, "sid", allow_none=False)
+        assert checked is not None
+        return checked
+
+    @model_validator(mode="after")
+    def _check_node_id(self) -> "V2AlertDefinitionGraphNode":
+        expected_id = f"rule:{self.definition_id}"
+        if self.id != expected_id:
+            raise ValueError(f"AlertDefinition node id {self.id!r} must equal {expected_id!r}")
+        return self
+
+    @field_serializer("gid", when_used="json")
+    def _serialize_safe_gid(self, value: Optional[int]) -> Optional[Union[int, str]]:
+        return _serialize_js_safe_int(value)
+
+    @field_serializer("sid", when_used="json")
+    def _serialize_safe_sid(self, value: int) -> Union[int, str]:
+        return _serialize_non_nullable_js_safe_int(value)
+
+
+V2InvestigationGraphNode = Annotated[
+    Union[
+        V2AlertEventGraphNode,
+        V2FlowObservationGraphNode,
+        V2IPAddressGraphNode,
+        V2AlertDefinitionGraphNode,
+    ],
+    Field(discriminator="type"),
+]
+
+
+_POSITIVE_OCCURRENCE_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+class V2CorrelatedWithGraphEdge(BaseModel):
+    """Strict persisted CORRELATED_WITH relationship with lossless evidence properties."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Deterministic application-level edge ID (never Neo4j elementId)")
+    source: str = Field(description="Source AlertEvent node ID ('alert:{event_id}')")
+    target: str = Field(description="Target FlowObservation node ID ('flow:{observation_id}')")
+    type: Literal["CORRELATED_WITH"] = Field(description="Persisted V2 correlation relationship type")
+    event_id: str = Field(description="64-character SHA-256 AlertEvent identifier")
+    observation_id: str = Field(description="64-character SHA-256 FlowObservation identifier")
+    zeek_uid: Optional[str] = Field(default=None, description="Native Zeek connection UID")
+    routing_domain_id: str = Field(description="Isolated Layer 3 RoutingDomain identifier")
+    correlation_method: Optional[str] = Field(default=None, description="Factual correlation method label")
+    evidence_version: Optional[str] = Field(default=None, description="Correlation evidence schema version")
+    policy_fingerprint: Optional[str] = Field(default=None, description="SHA-256 fingerprint of active policy")
+    evidence_digest: Optional[str] = Field(default=None, description="SHA-256 integrity digest of persisted evidence")
+    tuple_orientation: Optional[str] = Field(default=None, description="Matched tuple orientation")
+    community_id_agreement: Optional[str] = Field(default=None, description="Community ID agreement classification")
+    temporal_relation: Optional[str] = Field(default=None, description="Exact Decimal temporal relationship")
+    temporal_delta_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact canonical Decimal temporal delta string in seconds (never coerced to float)",
+    )
+    used_decimal_fallback: Optional[bool] = Field(
+        default=None,
+        description="Whether exact Decimal comparison bypassed null nanosecond index fields",
+    )
+    sensor_context: Optional[str] = Field(default=None, description="Factual sensor pairing provenance string")
+    verification_status: Literal["verified", "unverified_incomplete"] = Field(
+        description="Last stored correlation verification status ('verified' or 'unverified_incomplete')",
+    )
+    last_incomplete_reason: Optional[str] = Field(default=None, description="Persisted incomplete reason code")
+    last_incomplete_at_utc: Optional[str] = Field(default=None, description="UTC timestamp of incomplete check")
+    decided_at_utc: Optional[str] = Field(default=None, description="UTC timestamp of stored decision")
+
+    @field_validator("event_id", "observation_id")
+    @classmethod
+    def _check_ids(cls, value: str, info) -> str:
+        return _validate_sha256_hex_str(value, info.field_name)
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @field_validator("id", "source", "target")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator(
+        "zeek_uid",
+        "correlation_method",
+        "evidence_version",
+        "policy_fingerprint",
+        "evidence_digest",
+        "tuple_orientation",
+        "community_id_agreement",
+        "temporal_relation",
+        "sensor_context",
+        "last_incomplete_reason",
+        "last_incomplete_at_utc",
+        "decided_at_utc",
+    )
+    @classmethod
+    def _check_optional_text(cls, value: Optional[str], info) -> Optional[str]:
+        return _validate_optional_non_empty_text(value, info.field_name)
+
+    @field_validator("temporal_delta_decimal")
+    @classmethod
+    def _check_delta_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "temporal_delta_decimal")
+
+    @model_validator(mode="after")
+    def _check_endpoints_match(self) -> "V2CorrelatedWithGraphEdge":
+        expected_src = f"alert:{self.event_id}"
+        expected_dst = f"flow:{self.observation_id}"
+        if self.source != expected_src:
+            raise ValueError(f"CORRELATED_WITH edge source {self.source!r} must equal {expected_src!r}")
+        if self.target != expected_dst:
+            raise ValueError(f"CORRELATED_WITH edge target {self.target!r} must equal {expected_dst!r}")
+        expected_digest = self.evidence_digest if self.evidence_digest is not None else "none"
+        expected_prefix = f"corr:{self.event_id}|{self.observation_id}|{expected_digest}|"
+        if not self.id.startswith(expected_prefix):
+            raise ValueError(
+                f"CORRELATED_WITH edge id {self.id!r} must start with {expected_prefix!r}"
+            )
+        occ_suffix = self.id[len(expected_prefix) :]
+        if not _POSITIVE_OCCURRENCE_RE.fullmatch(occ_suffix):
+            raise ValueError(
+                f"CORRELATED_WITH edge id {self.id!r} must end with a positive occurrence index"
+            )
+        return self
+
+
+class V2StructuralGraphEdge(BaseModel):
+    """Strict persisted structural V2 relationship (endpoint or rule definition link)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: str = Field(description="Deterministic application-level edge ID")
+    source: str = Field(description="Source application node ID")
+    target: str = Field(description="Target application node ID")
+    type: Literal[
+        "HAS_SOURCE",
+        "HAS_DESTINATION",
+        "TRIGGERED_RULE",
+        "HAS_ORIGINATOR",
+        "HAS_RESPONDER",
+    ] = Field(description="Persisted V2 structural relationship type")
+
+    @field_validator("id", "source", "target")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @model_validator(mode="after")
+    def _check_structural_edge_prefixes(self) -> "V2StructuralGraphEdge":
+        expected_specs = {
+            "HAS_SOURCE": ("alert:", "ip:", "has_source:"),
+            "HAS_DESTINATION": ("alert:", "ip:", "has_destination:"),
+            "TRIGGERED_RULE": ("alert:", "rule:", "triggered_rule:"),
+            "HAS_ORIGINATOR": ("flow:", "ip:", "has_originator:"),
+            "HAS_RESPONDER": ("flow:", "ip:", "has_responder:"),
+        }
+        src_prefix, dst_prefix, id_prefix = expected_specs[self.type]
+        if not self.source.startswith(src_prefix) or len(self.source) == len(src_prefix):
+            raise ValueError(
+                f"{self.type} edge source {self.source!r} must start with {src_prefix!r}"
+            )
+        if not self.target.startswith(dst_prefix) or len(self.target) == len(dst_prefix):
+            raise ValueError(
+                f"{self.type} edge target {self.target!r} must start with {dst_prefix!r}"
+            )
+        expected_id = f"{id_prefix}{self.source[len(src_prefix):]}|{self.target[len(dst_prefix):]}"
+        if self.id != expected_id:
+            raise ValueError(
+                f"{self.type} edge id {self.id!r} must equal {expected_id!r}"
+            )
+        return self
+
+
+V2InvestigationGraphEdge = Annotated[
+    Union[V2CorrelatedWithGraphEdge, V2StructuralGraphEdge],
+    Field(discriminator="type"),
+]
+
+
+class V2AlertInvestigationGraphResponse(BaseModel):
+    """Read-only, strictly bounded, AlertEvent-centered V2 investigation graph."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    center_event_id: str = Field(description="Centered Suricata AlertEvent 64-char SHA-256 identifier")
+    center_node_id: str = Field(description="Centered AlertEvent application node ID ('alert:{event_id}')")
+    routing_domain_id: str = Field(description="Authoritative RoutingDomain of the centered AlertEvent")
+    include_unverified: bool = Field(
+        description="Whether persisted 'unverified_incomplete' CORRELATED_WITH edges were requested",
+    )
+    max_correlations: int = Field(description="Configured upper bound on returned CORRELATED_WITH relationships (1..50)")
+    returned_correlations: int = Field(description="Number of CORRELATED_WITH edges included in edges")
+    total_matching_correlations: int = Field(
+        description="Total in-domain persisted CORRELATED_WITH edges matching the visibility filter",
+    )
+    hidden_unverified_correlations: int = Field(
+        description="Count of in-domain persisted 'unverified_incomplete' edges omitted when include_unverified=false",
+    )
+    has_more_correlations: bool = Field(
+        description="True when total_matching_correlations exceeds returned_correlations",
+    )
+    nodes: List[V2InvestigationGraphNode] = Field(description="Unique V2 nodes scoped to this investigation")
+    edges: List[V2InvestigationGraphEdge] = Field(description="Persisted V2 relationships spanning returned nodes")
+
+    @field_validator("center_event_id")
+    @classmethod
+    def _check_center_event_id(cls, value: str) -> str:
+        return _validate_sha256_hex_str(value, "center_event_id")
+
+    @field_validator("center_node_id")
+    @classmethod
+    def _check_center_node_id(cls, value: str) -> str:
+        return _require_non_empty_text(value, "center_node_id")
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @field_validator("max_correlations")
+    @classmethod
+    def _check_max_correlations(cls, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 50):
+            raise ValueError(f"max_correlations must be an integer in 1..50, got {value!r}")
+        return value
+
+    @field_validator(
+        "returned_correlations",
+        "total_matching_correlations",
+        "hidden_unverified_correlations",
+    )
+    @classmethod
+    def _check_counts(cls, value: int, info) -> int:
+        checked = _validate_strict_non_neg_int(value, info.field_name, allow_none=False)
+        assert checked is not None
+        return checked
+
+    @model_validator(mode="after")
+    def _check_graph_invariants(self) -> "V2AlertInvestigationGraphResponse":
+        expected_center_node = f"alert:{self.center_event_id}"
+        if self.center_node_id != expected_center_node:
+            raise ValueError(
+                f"center_node_id {self.center_node_id!r} must equal {expected_center_node!r}"
+            )
+
+        norm_domain = self.routing_domain_id.lower()
+        nodes_by_id: Dict[str, V2InvestigationGraphNode] = {}
+        center_nodes: List[V2AlertEventGraphNode] = []
+        rule_nodes: List[V2AlertDefinitionGraphNode] = []
+        for node in self.nodes:
+            if node.id in nodes_by_id:
+                raise ValueError(f"Duplicate node id in V2 investigation graph: {node.id!r}")
+            nodes_by_id[node.id] = node
+            if isinstance(node, V2AlertEventGraphNode):
+                center_nodes.append(node)
+                if node.routing_domain_id.lower() != norm_domain:
+                    raise ValueError(
+                        f"Center AlertEvent domain {node.routing_domain_id!r} mismatches graph domain {self.routing_domain_id!r}"
+                    )
+            elif isinstance(node, (V2FlowObservationGraphNode, V2IPAddressGraphNode)):
+                if node.routing_domain_id.lower() != norm_domain:
+                    raise ValueError(
+                        f"Cross-domain node {node.id!r} ({node.routing_domain_id!r}) leaked into {self.routing_domain_id!r}"
+                    )
+            elif isinstance(node, V2AlertDefinitionGraphNode):
+                rule_nodes.append(node)
+
+        if len(center_nodes) != 1 or center_nodes[0].id != expected_center_node:
+            raise ValueError("Graph must contain exactly one centered AlertEvent node matching center_event_id")
+        if len(rule_nodes) > 1:
+            raise ValueError(
+                f"Graph must contain at most one AlertDefinition node, got {len(rule_nodes)}"
+            )
+
+        edge_ids = set()
+        corr_edges: List[V2CorrelatedWithGraphEdge] = []
+        structural_roles_seen = set()
+        correlated_flow_ids = set()
+        connected_ip_ids = set()
+        connected_rule_ids = set()
+
+        for edge in self.edges:
+            if edge.id in edge_ids:
+                raise ValueError(f"Duplicate edge id in V2 investigation graph: {edge.id!r}")
+            edge_ids.add(edge.id)
+            if edge.source not in nodes_by_id or edge.target not in nodes_by_id:
+                raise ValueError(
+                    f"Dangling graph edge {edge.id!r}: endpoints ({edge.source!r}, {edge.target!r}) not in nodes"
+                )
+            src_node = nodes_by_id[edge.source]
+            dst_node = nodes_by_id[edge.target]
+
+            if isinstance(edge, V2CorrelatedWithGraphEdge):
+                corr_edges.append(edge)
+                if edge.source != expected_center_node or edge.event_id != self.center_event_id:
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} source {edge.source!r} must equal center {expected_center_node!r}"
+                    )
+                if not isinstance(dst_node, V2FlowObservationGraphNode):
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} target {edge.target!r} must be a FlowObservation node"
+                    )
+                if edge.zeek_uid is not None and edge.zeek_uid != dst_node.zeek_uid:
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} zeek_uid {edge.zeek_uid!r} contradicts FlowObservation {dst_node.zeek_uid!r}"
+                    )
+                if edge.routing_domain_id.lower() != norm_domain:
+                    raise ValueError(
+                        f"Cross-domain CORRELATED_WITH edge {edge.id!r} ({edge.routing_domain_id!r}) leaked"
+                    )
+                if not self.include_unverified and edge.verification_status != "verified":
+                    raise ValueError(
+                        f"Unverified edge {edge.id!r} ({edge.verification_status!r}) returned when include_unverified=false"
+                    )
+                correlated_flow_ids.add(dst_node.id)
+            else:
+                role_key = (edge.source, edge.type)
+                if role_key in structural_roles_seen:
+                    raise ValueError(
+                        f"Duplicate structural relationship {edge.type!r} persisted on source {edge.source!r}"
+                    )
+                structural_roles_seen.add(role_key)
+
+                if edge.type in ("HAS_SOURCE", "HAS_DESTINATION"):
+                    if not isinstance(src_node, V2AlertEventGraphNode) or src_node.id != expected_center_node:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} source {edge.source!r} must be the centered AlertEvent"
+                        )
+                    if not isinstance(dst_node, V2IPAddressGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target {edge.target!r} must be an IPAddress node"
+                        )
+                    expected_ip = str(
+                        ipaddress.ip_address(src_node.src_ip if edge.type == "HAS_SOURCE" else src_node.dst_ip)
+                    )
+                    if dst_node.address != expected_ip:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target IP {dst_node.address!r} contradicts AlertEvent {expected_ip!r}"
+                        )
+                    connected_ip_ids.add(dst_node.id)
+                elif edge.type == "TRIGGERED_RULE":
+                    if not isinstance(src_node, V2AlertEventGraphNode) or src_node.id != expected_center_node:
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} source {edge.source!r} must be the centered AlertEvent"
+                        )
+                    if not isinstance(dst_node, V2AlertDefinitionGraphNode):
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} target {edge.target!r} must be an AlertDefinition node"
+                        )
+                    if dst_node.sid != src_node.sid:
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} target SID {dst_node.sid!r} contradicts AlertEvent SID {src_node.sid!r}"
+                        )
+                    connected_rule_ids.add(dst_node.id)
+                elif edge.type in ("HAS_ORIGINATOR", "HAS_RESPONDER"):
+                    if not isinstance(src_node, V2FlowObservationGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} source {edge.source!r} must be a FlowObservation node"
+                        )
+                    if not isinstance(dst_node, V2IPAddressGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target {edge.target!r} must be an IPAddress node"
+                        )
+                    expected_ip = str(
+                        ipaddress.ip_address(src_node.src_ip if edge.type == "HAS_ORIGINATOR" else src_node.dst_ip)
+                    )
+                    if dst_node.address != expected_ip:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target IP {dst_node.address!r} contradicts FlowObservation {expected_ip!r}"
+                        )
+                    connected_ip_ids.add(dst_node.id)
+
+        for node in self.nodes:
+            if isinstance(node, V2FlowObservationGraphNode) and node.id not in correlated_flow_ids:
+                raise ValueError(
+                    f"Orphan FlowObservation node {node.id!r} is not connected by any CORRELATED_WITH edge"
+                )
+            if isinstance(node, V2IPAddressGraphNode) and node.id not in connected_ip_ids:
+                raise ValueError(
+                    f"Orphan IPAddress node {node.id!r} is not connected by any structural endpoint edge"
+                )
+            if isinstance(node, V2AlertDefinitionGraphNode) and node.id not in connected_rule_ids:
+                raise ValueError(
+                    f"Orphan AlertDefinition node {node.id!r} is not connected by a TRIGGERED_RULE edge"
+                )
+
+        if len(corr_edges) != self.returned_correlations:
+            raise ValueError(
+                f"returned_correlations ({self.returned_correlations}) disagrees with CORRELATED_WITH edge count ({len(corr_edges)})"
+            )
+        if self.returned_correlations > self.max_correlations:
+            raise ValueError(
+                f"returned_correlations ({self.returned_correlations}) exceeds max_correlations ({self.max_correlations})"
+            )
+        if self.total_matching_correlations < self.returned_correlations:
+            raise ValueError(
+                f"total_matching_correlations ({self.total_matching_correlations}) < returned_correlations ({self.returned_correlations})"
+            )
+        if self.has_more_correlations and self.returned_correlations < self.max_correlations:
+            raise ValueError(
+                f"has_more_correlations cannot be True when returned_correlations ({self.returned_correlations}) "
+                f"< max_correlations ({self.max_correlations})"
+            )
+        expected_has_more = self.total_matching_correlations > self.returned_correlations
+        if self.has_more_correlations != expected_has_more:
+            raise ValueError(
+                f"has_more_correlations ({self.has_more_correlations}) disagrees with counts "
+                f"({self.returned_correlations}/{self.total_matching_correlations})"
+            )
+        if self.include_unverified and self.hidden_unverified_correlations != 0:
+            raise ValueError(
+                f"hidden_unverified_correlations ({self.hidden_unverified_correlations}) must be 0 when include_unverified=true"
+            )
+        return self
+
+    @field_serializer(
+        "returned_correlations",
+        "total_matching_correlations",
+        "hidden_unverified_correlations",
+        when_used="json",
+    )
+    def _serialize_safe_counts(self, value: int) -> Union[int, str]:
+        return _serialize_non_nullable_js_safe_int(value)
 
 
 # --- Generic Pagination Envelope ---

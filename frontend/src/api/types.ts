@@ -346,6 +346,134 @@ export interface PathResponse {
   length: number;
 }
 
+// V2 Read-Only Alert-Centered Investigation Graph (Phase 4G.1)
+export interface V2AlertEventGraphNode {
+  id: string;
+  type: 'AlertEvent';
+  is_center: true;
+  event_id: string;
+  routing_domain_id: string;
+  source_type: 'suricata';
+  sensor_id: string;
+  sid: SafeCount;
+  signature: string | null;
+  severity: SafeCount | null;
+  category: string | null;
+  src_ip: string;
+  dst_ip: string;
+  src_port: number | null;
+  dst_port: number | null;
+  protocol: string | null;
+  timestamp_source: string;
+  /** Exact arbitrary-precision Decimal epoch seconds string (never coerce to number). */
+  timestamp_epoch_decimal: string | null;
+}
+
+export interface V2FlowObservationGraphNode {
+  id: string;
+  type: 'FlowObservation';
+  is_center: false;
+  observation_id: string;
+  zeek_uid: string;
+  routing_domain_id: string;
+  source_type: 'zeek';
+  sensor_id: string;
+  src_ip: string;
+  dst_ip: string;
+  src_port: number | null;
+  dst_port: number | null;
+  protocol: string;
+  service: string | null;
+  conn_state: string | null;
+  start_ts: string;
+  /** Exact arbitrary-precision Decimal start epoch seconds string (never coerce to number). */
+  start_epoch_decimal: string | null;
+  /** Exact arbitrary-precision Decimal flow duration seconds string (never coerce to number). */
+  duration_decimal: string | null;
+}
+
+export interface V2IPAddressGraphNode {
+  id: string;
+  type: 'IPAddress';
+  is_center: false;
+  scoped_id: string;
+  address: string;
+  routing_domain_id: string;
+}
+
+export interface V2AlertDefinitionGraphNode {
+  id: string;
+  type: 'AlertDefinition';
+  is_center: false;
+  definition_id: string;
+  engine: string | null;
+  ruleset_namespace: string;
+  gid: SafeCount | null;
+  sid: SafeCount;
+}
+
+export type V2InvestigationGraphNode =
+  | V2AlertEventGraphNode
+  | V2FlowObservationGraphNode
+  | V2IPAddressGraphNode
+  | V2AlertDefinitionGraphNode;
+
+export interface V2CorrelatedWithGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  type: 'CORRELATED_WITH';
+  event_id: string;
+  observation_id: string;
+  zeek_uid: string | null;
+  routing_domain_id: string;
+  correlation_method: string | null;
+  evidence_version: string | null;
+  policy_fingerprint: string | null;
+  evidence_digest: string | null;
+  tuple_orientation: string | null;
+  community_id_agreement: string | null;
+  temporal_relation: string | null;
+  /** Exact canonical Decimal temporal delta string in seconds (never coerce to number). */
+  temporal_delta_decimal: string | null;
+  used_decimal_fallback: boolean | null;
+  sensor_context: string | null;
+  verification_status: CorrelationVerificationStatus;
+  last_incomplete_reason: string | null;
+  last_incomplete_at_utc: string | null;
+  decided_at_utc: string | null;
+}
+
+export type V2StructuralGraphEdgeType =
+  | 'HAS_SOURCE'
+  | 'HAS_DESTINATION'
+  | 'TRIGGERED_RULE'
+  | 'HAS_ORIGINATOR'
+  | 'HAS_RESPONDER';
+
+export interface V2StructuralGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  type: V2StructuralGraphEdgeType;
+}
+
+export type V2InvestigationGraphEdge = V2CorrelatedWithGraphEdge | V2StructuralGraphEdge;
+
+export interface V2AlertInvestigationGraphResponse {
+  center_event_id: string;
+  center_node_id: string;
+  routing_domain_id: string;
+  include_unverified: boolean;
+  max_correlations: number;
+  returned_correlations: SafeCount;
+  total_matching_correlations: SafeCount;
+  hidden_unverified_correlations: SafeCount;
+  has_more_correlations: boolean;
+  nodes: V2InvestigationGraphNode[];
+  edges: V2InvestigationGraphEdge[];
+}
+
 // Generic pagination envelope
 export interface PaginatedResponse<T> {
   items: T[];

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Eye, RefreshCw, Search, ShieldAlert } from 'lucide-react';
+import { Check, Copy, Eye, Network, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import { listAlertEvents } from '../../api/observations';
 import type { AlertEventTriageItemResponse, SafeCount } from '../../api/types';
 import {
@@ -18,6 +18,7 @@ import { Tag } from '../common/Badge';
 import { Pagination } from '../common/Pagination';
 import { Skeleton } from '../common/Skeleton';
 import { AlertEventDetailModal } from './AlertEventDetailModal';
+import { AlertInvestigationGraphModal } from './AlertInvestigationGraphModal';
 import { SuricataSeverityBadge } from './SuricataSeverityBadge';
 
 const PAGE_LIMIT = 50;
@@ -73,6 +74,7 @@ export const SuricataEventsView: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<CorrelationErrorSummary | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<AlertEventTriageItemResponse | null>(null);
+  const [graphTarget, setGraphTarget] = useState<AlertEventTriageItemResponse | null>(null);
   const [copiedEventId, setCopiedEventId] = useState<string | null>(null);
 
   const requestIdRef = useRef<number>(0);
@@ -647,7 +649,7 @@ export const SuricataEventsView: React.FC = () => {
               <th>Protocol</th>
               <th>RoutingDomain</th>
               <th>Persisted Link</th>
-              <th style={{ width: '165px' }}>Actions</th>
+              <th style={{ width: '235px' }}>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -782,7 +784,29 @@ export const SuricataEventsView: React.FC = () => {
                         <button
                           type="button"
                           className="btn-secondary"
-                          onClick={() => setSelectedEvent(item)}
+                          onClick={() => {
+                            setSelectedEvent(null);
+                            setGraphTarget(item);
+                          }}
+                          aria-label={`Investigate graph for Suricata AlertEvent ${item.event_id}`}
+                          style={{
+                            fontSize: '0.75rem',
+                            padding: '0.24rem 0.55rem',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.3rem',
+                          }}
+                        >
+                          <Network size={13} aria-hidden="true" />
+                          <span>Investigate Graph</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            setGraphTarget(null);
+                            setSelectedEvent(item);
+                          }}
                           aria-label={`Inspect Suricata AlertEvent ${item.event_id}`}
                           style={{
                             fontSize: '0.75rem',
@@ -883,6 +907,9 @@ export const SuricataEventsView: React.FC = () => {
 
       {/* Independent AlertEvent Forensic Inspector Modal */}
       <AlertEventDetailModal target={selectedEvent} onClose={() => setSelectedEvent(null)} />
+
+      {/* Read-Only V2 Alert-Centered Investigation Graph Modal */}
+      <AlertInvestigationGraphModal target={graphTarget} onClose={() => setGraphTarget(null)} />
     </div>
   );
 };

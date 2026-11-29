@@ -689,6 +689,7 @@ def run_browser_smoke() -> None:
         observed_v2_payloads: List[Tuple[str, Dict[str, Any]]] = []
         observed_detail_payloads: List[Tuple[str, Dict[str, Any]]] = []
         observed_triage_payloads: List[Tuple[str, Dict[str, Any]]] = []
+        observed_graph_payloads: List[Tuple[str, Dict[str, Any]]] = []
         page_errors: List[str] = []
 
         with sync_playwright() as p:
@@ -1001,7 +1002,246 @@ def run_browser_smoke() -> None:
                     "Expected Escape to restore keyboard focus to triggering triage Inspect button"
                 )
 
-                # Switch back to Legacy Alert Facts tab cleanly
+                # Phase 4G.1: Reset filters on Suricata Events -> Open Investigation Graph for Scenario A (linked) & Scenario B (unlinked)
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                    and "routing_domain_id" not in parse_qs(urlparse(r.url).query),
+                    timeout=15000,
+                ) as reset_triage_resp_info:
+                    page.get_by_role("button", name="Reset").click()
+                assert reset_triage_resp_info.value.status == 200
+                triage_table.get_by_text("SYNTHETIC Demo Strong Match TLS Observation").wait_for(
+                    timeout=15000
+                )
+
+                graph_btn_a = page.get_by_role(
+                    "button",
+                    name=f"Investigate graph for Suricata AlertEvent {alert_a.event_id}",
+                )
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path
+                    == f"/api/v1/graph/v2/alert-events/{alert_a.event_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN]
+                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["false"],
+                    timeout=15000,
+                ) as graph_a_resp_info, page.expect_response(
+                    lambda r: urlparse(r.url).path == f"/api/v1/alert-events/{alert_a.event_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as graph_a_alert_detail_info:
+                    graph_btn_a.click()
+
+                graph_a_resp = graph_a_resp_info.value
+                assert graph_a_resp.status == 200
+                observed_graph_payloads.append((graph_a_resp.url, graph_a_resp.json()))
+                assert graph_a_alert_detail_info.value.status == 200
+
+                graph_dialog = page.get_by_role(
+                    "dialog", name="V2 Suricata AlertEvent Investigation Graph (Read-Only)"
+                )
+                graph_dialog.get_by_test_id("v2-investigation-cytoscape-canvas").wait_for(
+                    timeout=10000
+                )
+                canvas_box = graph_dialog.locator(
+                    '[data-testid="v2-investigation-cytoscape-canvas"] canvas'
+                ).first.bounding_box()
+                assert canvas_box is not None and canvas_box["width"] > 100 and canvas_box["height"] > 100, (
+                    f"Expected non-zero Cytoscape canvas bounding box, got {canvas_box}"
+                )
+
+                # Wait for auto-selected center AlertEvent detail panel & verify AlertEvent + FlowObservation + CORRELATED_WITH elements
+                graph_dialog.get_by_text("Selected Suricata AlertEvent").wait_for(timeout=10000)
+                graph_dialog.get_by_text("8810001", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_test_id(
+                    f"v2-graph-select-node-alert:{alert_a.event_id}"
+                ).wait_for(timeout=10000)
+                flow_selector_btn = graph_dialog.get_by_test_id(
+                    f"v2-graph-select-node-flow:{flow_a.observation_id}"
+                )
+                flow_selector_btn.wait_for(timeout=10000)
+
+                # Inspect real persisted CORRELATED_WITH edge evidence
+                corr_edge_btn = graph_dialog.locator(
+                    f'[data-testid^="v2-graph-select-edge-corr:{alert_a.event_id}|{flow_a.observation_id}|"]'
+                ).first
+                corr_edge_btn.click()
+                graph_dialog.get_by_text("Persisted CORRELATED_WITH Relationship").wait_for(
+                    timeout=10000
+                )
+                graph_dialog.get_by_text("Verified", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text(expected_policy_fp).wait_for(timeout=10000)
+                graph_dialog.get_by_text(expected_evidence_digest).wait_for(timeout=10000)
+
+                # Select Zeek FlowObservation node via REAL pixel-hit mouse click on Cytoscape <canvas>
+                canvas_host = graph_dialog.get_by_test_id("v2-investigation-cytoscape-canvas")
+                canvas_host.scroll_into_view_if_needed()
+                flow_hit = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return null;
+                        const node = cy.getElementById(targetId);
+                        if (!node || node.length === 0) return null;
+                        const rect = el.getBoundingClientRect();
+                        const pos = node.renderedPosition();
+                        const bb = node.renderedBoundingBox({ includeLabels: false });
+                        return {
+                            absX: rect.left + pos.x,
+                            absY: rect.top + pos.y,
+                            relX: pos.x,
+                            relY: pos.y,
+                            width: rect.width,
+                            height: rect.height,
+                            bbWidth: bb.w,
+                            bbHeight: bb.h,
+                        };
+                    }""",
+                    f"flow:{flow_a.observation_id}",
+                )
+                assert (
+                    flow_hit is not None
+                    and 0 < flow_hit["relX"] < flow_hit["width"]
+                    and 0 < flow_hit["relY"] < flow_hit["height"]
+                    and flow_hit["bbWidth"] > 20
+                    and flow_hit["bbHeight"] > 15
+                ), f"Expected visible FlowObservation node on Cytoscape canvas, got {flow_hit}"
+
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path
+                    == f"/api/v1/flow-observations/{flow_a.observation_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as graph_flow_detail_info:
+                    page.mouse.click(flow_hit["absX"], flow_hit["absY"])
+                graph_flow_detail_resp = graph_flow_detail_info.value
+                assert graph_flow_detail_resp.status == 200
+                observed_detail_payloads.append(
+                    (graph_flow_detail_resp.url, graph_flow_detail_resp.json())
+                )
+
+                graph_dialog.get_by_text("Selected Zeek FlowObservation").wait_for(timeout=10000)
+                assert flow_selector_btn.get_attribute("aria-pressed") == "true", (
+                    "Expected real Cytoscape canvas pixel click to sync selection to keyboard selector button"
+                )
+                graph_dialog.get_by_text("CDemoCorpStrong01", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("1795428000.123456789", exact=True).first.wait_for(
+                    timeout=10000
+                )
+                graph_dialog.get_by_text("640", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("2400", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("928", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("2736", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("SF", exact=True).wait_for(timeout=10000)
+                graph_dialog.get_by_text("ssl", exact=True).wait_for(timeout=10000)
+
+                # Switch layout to Concentric -> verify visual selection is preserved on recreated Cytoscape instance
+                graph_dialog.get_by_label("Layout:").select_option("concentric")
+                selected_after_layout = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return false;
+                        const node = cy.getElementById(targetId);
+                        return Boolean(node && node.length > 0 && node.selected());
+                    }""",
+                    f"flow:{flow_a.observation_id}",
+                )
+                assert selected_after_layout is True, (
+                    "Expected Cytoscape selection to remain highlighted after switching layout"
+                )
+
+                # Exercise real Zoom / Fit / Reset controls, then pixel-click center AlertEvent node on <canvas>
+                graph_dialog.get_by_role("button", name="Zoom in investigation graph").click()
+                graph_dialog.get_by_role("button", name="Fit investigation graph to view").click()
+                graph_dialog.get_by_role("button", name="Reset investigation graph view").click()
+
+                canvas_host.scroll_into_view_if_needed()
+                alert_hit = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return null;
+                        const node = cy.getElementById(targetId);
+                        if (!node || node.length === 0) return null;
+                        const rect = el.getBoundingClientRect();
+                        const pos = node.renderedPosition();
+                        return {
+                            absX: rect.left + pos.x,
+                            absY: rect.top + pos.y,
+                            relX: pos.x,
+                            relY: pos.y,
+                            width: rect.width,
+                            height: rect.height,
+                        };
+                    }""",
+                    f"alert:{alert_a.event_id}",
+                )
+                assert (
+                    alert_hit is not None
+                    and 0 < alert_hit["relX"] < alert_hit["width"]
+                    and 0 < alert_hit["relY"] < alert_hit["height"]
+                ), f"Expected visible center AlertEvent node on Cytoscape canvas, got {alert_hit}"
+                page.mouse.click(alert_hit["absX"], alert_hit["absY"])
+                graph_dialog.get_by_text("Selected Suricata AlertEvent").wait_for(timeout=10000)
+                graph_dialog.get_by_text("8810001", exact=True).wait_for(timeout=10000)
+
+                page.keyboard.press("Escape")
+                graph_dialog.wait_for(state="detached", timeout=10000)
+                assert graph_btn_a.evaluate("el => el === document.activeElement"), (
+                    "Expected Escape to restore keyboard focus to Scenario A Investigate Graph button"
+                )
+
+                # Open Investigation Graph for unlinked Scenario B -> verify no fabricated correlation
+                graph_btn_b = page.get_by_role(
+                    "button",
+                    name=f"Investigate graph for Suricata AlertEvent {alert_b.event_id}",
+                )
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path
+                    == f"/api/v1/graph/v2/alert-events/{alert_b.event_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as graph_b_resp_info, page.expect_response(
+                    lambda r: urlparse(r.url).path == f"/api/v1/alert-events/{alert_b.event_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as graph_b_alert_detail_info:
+                    graph_btn_b.click()
+
+                graph_b_resp = graph_b_resp_info.value
+                assert graph_b_resp.status == 200
+                observed_graph_payloads.append((graph_b_resp.url, graph_b_resp.json()))
+                assert graph_b_alert_detail_info.value.status == 200
+
+                graph_dialog.get_by_test_id("v2-graph-unlinked-banner").wait_for(timeout=10000)
+                graph_dialog.get_by_text("No persisted correlation link is recorded.").wait_for(
+                    timeout=10000
+                )
+                graph_dialog.get_by_text("8810002", exact=True).wait_for(timeout=10000)
+                elements_region = graph_dialog.get_by_role(
+                    "region", name="Graph nodes and persisted relationships"
+                )
+                assert (
+                    elements_region.locator('[data-testid^="v2-graph-select-node-flow:"]').count()
+                    == 0
+                )
+                assert (
+                    elements_region.locator('[data-testid^="v2-graph-select-edge-corr:"]').count()
+                    == 0
+                )
+                dialog_text = graph_dialog.inner_text()
+                for forbidden_word in (
+                    "REJECTED",
+                    "AMBIGUOUS",
+                    "INSUFFICIENT",
+                    "UNEVALUATED",
+                    "BENIGN",
+                ):
+                    assert forbidden_word not in dialog_text, (
+                        f"Forbidden classification word {forbidden_word!r} appeared on unlinked AlertEvent graph"
+                    )
+
+                page.keyboard.press("Escape")
+                graph_dialog.wait_for(state="detached", timeout=10000)
+
+                # Switch back to Legacy Alert Facts (V1) tab cleanly
                 legacy_alerts_tab.click()
                 page.get_by_text("AlertFact Semantic Note:").wait_for(timeout=10000)
             finally:
@@ -1101,6 +1341,38 @@ def run_browser_smoke() -> None:
             and "timestamp_epoch_ns" not in body
             for u, body in observed_detail_payloads
         ), f"Missing expected unlinked AlertEvent detail API response: {observed_detail_payloads}"
+
+        assert any(
+            urlparse(u).path == f"/api/v1/graph/v2/alert-events/{alert_a.event_id}"
+            and parse_qs(urlparse(u).query).get("routing_domain_id") == [_CORP_DOMAIN]
+            and body.get("returned_correlations") == 1
+            and body.get("has_more_correlations") is False
+            and any(
+                n.get("type") == "FlowObservation"
+                and n.get("observation_id") == flow_a.observation_id
+                and n.get("zeek_uid") == "CDemoCorpStrong01"
+                for n in body.get("nodes", [])
+            )
+            and any(
+                e.get("type") == "CORRELATED_WITH"
+                and e.get("verification_status") == "verified"
+                and e.get("evidence_digest") == expected_evidence_digest
+                for e in body.get("edges", [])
+            )
+            and "elementId" not in json.dumps(body)
+            and "timestamp_epoch_ns" not in json.dumps(body)
+            for u, body in observed_graph_payloads
+        ), f"Missing expected linked V2 investigation graph API response: {observed_graph_payloads}"
+
+        assert any(
+            urlparse(u).path == f"/api/v1/graph/v2/alert-events/{alert_b.event_id}"
+            and parse_qs(urlparse(u).query).get("routing_domain_id") == [_CORP_DOMAIN]
+            and body.get("returned_correlations") == 0
+            and body.get("has_more_correlations") is False
+            and all(n.get("type") != "FlowObservation" for n in body.get("nodes", []))
+            and all(e.get("type") != "CORRELATED_WITH" for e in body.get("edges", []))
+            for u, body in observed_graph_payloads
+        ), f"Missing expected unlinked V2 investigation graph API response: {observed_graph_payloads}"
 
         # 5. Confirm zero observable graph or schema mutations during real browser browsing
         post_browser_snapshot = _snapshot_full_disposable_graph(driver)
