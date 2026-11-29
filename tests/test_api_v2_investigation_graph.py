@@ -747,3 +747,393 @@ def test_repository_unlinked_alert_does_not_fabricate_missing_structural_or_corr
     assert node_types == {"AlertEvent", "IPAddress"}
     edge_types = {e.type for e in model.edges}
     assert edge_types == {"HAS_SOURCE", "HAS_DESTINATION"}
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "reversed_has_source",
+        "wrong_structural_prefix",
+        "has_originator_from_alert",
+        "has_source_wrong_ip",
+        "has_originator_wrong_ip",
+        "triggered_rule_wrong_sid",
+        "duplicate_structural_role",
+        "corr_wrong_id_prefix",
+        "corr_zero_occurrence",
+        "corr_contradictory_zeek_uid",
+        "orphan_flow_node",
+        "orphan_ip_node",
+        "orphan_rule_node",
+        "has_more_true_below_max",
+    ],
+)
+def test_strict_model_rejects_malformed_structural_correlation_and_orphan_invariants(case_name: str):
+    payload = _sample_linked_graph_payload()
+
+    if case_name == "reversed_has_source":
+        payload["edges"][0] = {
+            "id": f"has_source:demo-v2-corp#192.0.2.10|{_EVENT_ID_1}",
+            "source": "ip:demo-v2-corp#192.0.2.10",
+            "target": f"alert:{_EVENT_ID_1}",
+            "type": "HAS_SOURCE",
+        }
+    elif case_name == "wrong_structural_prefix":
+        payload["edges"][0]["id"] = f"bogus:{_EVENT_ID_1}|demo-v2-corp#192.0.2.10"
+    elif case_name == "has_originator_from_alert":
+        payload["edges"][3] = {
+            "id": f"has_originator:{_EVENT_ID_1}|demo-v2-corp#192.0.2.10",
+            "source": f"alert:{_EVENT_ID_1}",
+            "target": "ip:demo-v2-corp#192.0.2.10",
+            "type": "HAS_ORIGINATOR",
+        }
+    elif case_name == "has_source_wrong_ip":
+        payload["edges"][0] = {
+            "id": f"has_source:{_EVENT_ID_1}|demo-v2-corp#198.51.100.20",
+            "source": f"alert:{_EVENT_ID_1}",
+            "target": "ip:demo-v2-corp#198.51.100.20",
+            "type": "HAS_SOURCE",
+        }
+    elif case_name == "has_originator_wrong_ip":
+        payload["edges"][3] = {
+            "id": f"has_originator:{_OBS_ID_1}|demo-v2-corp#198.51.100.20",
+            "source": f"flow:{_OBS_ID_1}",
+            "target": "ip:demo-v2-corp#198.51.100.20",
+            "type": "HAS_ORIGINATOR",
+        }
+    elif case_name == "triggered_rule_wrong_sid":
+        payload["nodes"][3]["sid"] = 9999999
+    elif case_name == "duplicate_structural_role":
+        payload["nodes"].append(_sample_ip_node("192.0.2.99"))
+        payload["edges"].append(
+            {
+                "id": f"has_source:{_EVENT_ID_1}|demo-v2-corp#192.0.2.99",
+                "source": f"alert:{_EVENT_ID_1}",
+                "target": "ip:demo-v2-corp#192.0.2.99",
+                "type": "HAS_SOURCE",
+            }
+        )
+    elif case_name == "corr_wrong_id_prefix":
+        payload["edges"][-1]["id"] = f"edge:{_EVENT_ID_1}|{_OBS_ID_1}|{_DIGEST_1}|1"
+    elif case_name == "corr_zero_occurrence":
+        payload["edges"][-1]["id"] = f"corr:{_EVENT_ID_1}|{_OBS_ID_1}|{_DIGEST_1}|0"
+    elif case_name == "corr_contradictory_zeek_uid":
+        payload["edges"][-1]["zeek_uid"] = "COtherZeekUid99"
+    elif case_name == "orphan_flow_node":
+        payload["edges"] = [e for e in payload["edges"] if e["type"] != "CORRELATED_WITH"]
+        payload["returned_correlations"] = 0
+        payload["total_matching_correlations"] = 0
+    elif case_name == "orphan_ip_node":
+        payload["nodes"].append(_sample_ip_node("203.0.113.77"))
+    elif case_name == "orphan_rule_node":
+        payload["edges"] = [e for e in payload["edges"] if e["type"] != "TRIGGERED_RULE"]
+    elif case_name == "has_more_true_below_max":
+        payload["max_correlations"] = 25
+        payload["returned_correlations"] = 1
+        payload["total_matching_correlations"] = 2
+        payload["has_more_correlations"] = True
+
+    with pytest.raises(ValidationError):
+        V2AlertInvestigationGraphResponse(**payload)
+
+
+@pytest.mark.parametrize(
+    "corrupt_case",
+    [
+        "duplicate_alert_event",
+        "contradictory_duplicate_observation_id",
+        "contradictory_duplicate_ip_node",
+    ],
+)
+def test_repository_fails_closed_on_duplicate_alert_flow_or_ip_identities(corrupt_case: str):
+    statements = []
+    make_repo = _make_fake_repo_with_recorded_tx(statements)
+
+    base_alert = {
+        "event_id": _EVENT_ID_1,
+        "alert_definition_id": "suricata:v2-demo:1:9100001",
+        "sensor_id": "suricata-demo-01",
+        "ruleset_namespace": "v2-demo",
+        "routing_domain_id": "demo-v2-corp",
+        "src_scoped_id": "demo-v2-corp#192.0.2.10",
+        "dst_scoped_id": "demo-v2-corp#198.51.100.20",
+        "src_ip": "192.0.2.10",
+        "dst_ip": "198.51.100.20",
+        "timestamp_source": "2026-11-23T10:00:02+0000",
+        "timestamp_epoch_decimal": "1795428002",
+        "timestamp_epoch_ns": 1795428002_000000000,
+        "protocol": "TCP",
+        "src_port": 54321,
+        "dst_port": 443,
+        "gid": 1,
+        "sid": 9100001,
+        "signature": "sigA",
+        "category": "cat",
+        "severity": 3,
+        "source_type": "suricata",
+        "src_endpoints": [
+            {"scoped_id": "demo-v2-corp#192.0.2.10", "address": "192.0.2.10", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "dst_endpoints": [
+            {"scoped_id": "demo-v2-corp#198.51.100.20", "address": "198.51.100.20", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "alert_definitions": [],
+    }
+    base_flow = {
+        "observation_id": _OBS_ID_1,
+        "zeek_uid": "CZ1",
+        "fo_routing_domain_id": "demo-v2-corp",
+        "fo_source_type": "zeek",
+        "fo_sensor_id": "zeek-demo-01",
+        "fo_src_scoped_id": "demo-v2-corp#192.0.2.10",
+        "fo_dst_scoped_id": "demo-v2-corp#198.51.100.20",
+        "fo_src_ip": "192.0.2.10",
+        "fo_dst_ip": "198.51.100.20",
+        "fo_src_port": 54321,
+        "fo_dst_port": 443,
+        "fo_protocol": "tcp",
+        "fo_service": "ssl",
+        "fo_conn_state": "SF",
+        "fo_start_ts": "1795428000",
+        "fo_start_epoch_decimal": "1795428000",
+        "fo_end_epoch_decimal": "1795428010",
+        "fo_duration_decimal": "10",
+        "fo_start_epoch_ns": 1795428000_000000000,
+        "fo_end_epoch_ns": 1795428010_000000000,
+        "orig_endpoints": [
+            {"scoped_id": "demo-v2-corp#192.0.2.10", "address": "192.0.2.10", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "resp_endpoints": [
+            {"scoped_id": "demo-v2-corp#198.51.100.20", "address": "198.51.100.20", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "edge_routing_domain_id": "demo-v2-corp",
+        "correlation_method": "FIVE_TUPLE",
+        "evidence_version": "1.0",
+        "policy_fingerprint": _POLICY_FP,
+        "evidence_digest": _DIGEST_1,
+        "tuple_orientation": "FORWARD",
+        "community_id_agreement": "MATCH",
+        "temporal_relation": "WITHIN_INTERVAL",
+        "temporal_delta_decimal": "0",
+        "used_decimal_fallback": False,
+        "sensor_context": "s->z",
+        "verification_status": "verified",
+        "last_incomplete_reason": None,
+        "last_incomplete_at_utc": None,
+        "decided_at_utc": "2026-11-23T10:01:00Z",
+    }
+
+    def handler(cypher, params):
+        if "RETURN ae.event_id" in cypher:
+            if corrupt_case == "duplicate_alert_event":
+                return [base_alert, dict(base_alert, signature="sigB")]
+            return [base_alert]
+        if "invalid_status_count" in cypher:
+            return [{"invalid_status_count": 0, "verified_count": 2, "unverified_count": 0}]
+        if corrupt_case == "contradictory_duplicate_observation_id":
+            conflicting_flow = dict(
+                base_flow,
+                zeek_uid="CZ2_CONFLICT",
+                evidence_digest=_DIGEST_2,
+                fo_src_ip="192.0.2.99",
+                fo_src_scoped_id="demo-v2-corp#192.0.2.99",
+                orig_endpoints=[
+                    {"scoped_id": "demo-v2-corp#192.0.2.99", "address": "192.0.2.99", "routing_domain_id": "demo-v2-corp"}
+                ],
+            )
+            return [base_flow, conflicting_flow]
+        if corrupt_case == "contradictory_duplicate_ip_node":
+            conflicting_ip_flow = dict(
+                base_flow,
+                observation_id=_OBS_ID_2,
+                evidence_digest=_DIGEST_2,
+                orig_endpoints=[
+                    {"scoped_id": "demo-v2-corp#192.0.2.10", "address": "192.0.2.10", "routing_domain_id": "Demo-V2-Corp"}
+                ],
+            )
+            return [base_flow, conflicting_ip_flow]
+        return [base_flow]
+
+    repo, _, _ = make_repo(handler)
+    app = create_app()
+    app.dependency_overrides[get_read_repository] = lambda: repo
+    client = TestClient(app, raise_server_exceptions=False)
+
+    res = client.get(f"/api/v1/graph/v2/alert-events/{_EVENT_ID_1}")
+    assert res.status_code == 500
+    assert res.json() == {"detail": "Internal server error"}
+
+
+def test_repository_concurrent_read_committed_counts_and_max_50_bounding():
+    statements = []
+    make_repo = _make_fake_repo_with_recorded_tx(statements)
+
+    base_alert = {
+        "event_id": _EVENT_ID_1,
+        "alert_definition_id": "suricata:v2-demo:1:9100001",
+        "sensor_id": "suricata-demo-01",
+        "ruleset_namespace": "v2-demo",
+        "routing_domain_id": "demo-v2-corp",
+        "src_scoped_id": "demo-v2-corp#192.0.2.10",
+        "dst_scoped_id": "demo-v2-corp#198.51.100.20",
+        "src_ip": "192.0.2.10",
+        "dst_ip": "198.51.100.20",
+        "timestamp_source": "2026-11-23T10:00:02+0000",
+        "timestamp_epoch_decimal": "1795428002",
+        "timestamp_epoch_ns": 1795428002_000000000,
+        "protocol": "TCP",
+        "src_port": 54321,
+        "dst_port": 443,
+        "gid": 1,
+        "sid": 9100001,
+        "signature": "sig",
+        "category": "cat",
+        "severity": 3,
+        "source_type": "suricata",
+        "src_endpoints": [
+            {"scoped_id": "demo-v2-corp#192.0.2.10", "address": "192.0.2.10", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "dst_endpoints": [
+            {"scoped_id": "demo-v2-corp#198.51.100.20", "address": "198.51.100.20", "routing_domain_id": "demo-v2-corp"}
+        ],
+        "alert_definitions": [],
+    }
+
+    def _make_flow_row(idx: int):
+        obs_id = f"{idx:064x}"
+        return {
+            "observation_id": obs_id,
+            "zeek_uid": f"CZ{idx:03d}",
+            "fo_routing_domain_id": "demo-v2-corp",
+            "fo_source_type": "zeek",
+            "fo_sensor_id": "zeek-demo-01",
+            "fo_src_scoped_id": "demo-v2-corp#192.0.2.10",
+            "fo_dst_scoped_id": "demo-v2-corp#198.51.100.20",
+            "fo_src_ip": "192.0.2.10",
+            "fo_dst_ip": "198.51.100.20",
+            "fo_src_port": 50000 + idx,
+            "fo_dst_port": 443,
+            "fo_protocol": "tcp",
+            "fo_service": "ssl",
+            "fo_conn_state": "SF",
+            "fo_start_ts": f"{1795428000 + idx}",
+            "fo_start_epoch_decimal": f"{1795428000 + idx}",
+            "fo_end_epoch_decimal": f"{1795428010 + idx}",
+            "fo_duration_decimal": "10",
+            "fo_start_epoch_ns": (1795428000 + idx) * 1_000_000_000,
+            "fo_end_epoch_ns": (1795428010 + idx) * 1_000_000_000,
+            "orig_endpoints": [
+                {"scoped_id": "demo-v2-corp#192.0.2.10", "address": "192.0.2.10", "routing_domain_id": "demo-v2-corp"}
+            ],
+            "resp_endpoints": [
+                {"scoped_id": "demo-v2-corp#198.51.100.20", "address": "198.51.100.20", "routing_domain_id": "demo-v2-corp"}
+            ],
+            "edge_routing_domain_id": "demo-v2-corp",
+            "correlation_method": "FIVE_TUPLE",
+            "evidence_version": "1.0",
+            "policy_fingerprint": _POLICY_FP,
+            "evidence_digest": None,
+            "tuple_orientation": "FORWARD",
+            "community_id_agreement": "MATCH",
+            "temporal_relation": "WITHIN_INTERVAL",
+            "temporal_delta_decimal": "0",
+            "used_decimal_fallback": False,
+            "sensor_context": "s->z",
+            "verification_status": "verified",
+            "last_incomplete_reason": None,
+            "last_incomplete_at_utc": None,
+            "decided_at_utc": "2026-11-23T10:01:00Z",
+        }
+
+    # 1. Concurrent deletion between count (3) and fetch (1 < max_correlations=25): must NOT falsely report truncation
+    def h_conc_del(cypher, params):
+        if "RETURN ae.event_id" in cypher:
+            return [base_alert]
+        if "invalid_status_count" in cypher:
+            return [{"invalid_status_count": 0, "verified_count": 3, "unverified_count": 0}]
+        return [_make_flow_row(1)]
+
+    repo_del, _, q_del = make_repo(h_conc_del)
+    out_del = repo_del.get_alert_event_investigation_graph(_EVENT_ID_1, max_correlations=25)
+    m_del = V2AlertInvestigationGraphResponse(**out_del)
+    assert m_del.returned_correlations == 1
+    assert m_del.total_matching_correlations == 1
+    assert m_del.has_more_correlations is False
+    # Verify extended deterministic tie-breakers are present in fetch Cypher
+    assert any("r.last_incomplete_at_utc" in c and "r.temporal_relation" in c for c, _ in q_del)
+
+    # 2. Concurrent insert between count (1) and fetch (2 rows with max_correlations=1): must still report truncation
+    def h_conc_ins(cypher, params):
+        if "RETURN ae.event_id" in cypher:
+            return [base_alert]
+        if "invalid_status_count" in cypher:
+            return [{"invalid_status_count": 0, "verified_count": 1, "unverified_count": 0}]
+        return [_make_flow_row(1), _make_flow_row(2)]
+
+    repo_ins, _, _ = make_repo(h_conc_ins)
+    out_ins = repo_ins.get_alert_event_investigation_graph(_EVENT_ID_1, max_correlations=1)
+    m_ins = V2AlertInvestigationGraphResponse(**out_ins)
+    assert m_ins.returned_correlations == 1
+    assert m_ins.total_matching_correlations == 2
+    assert m_ins.has_more_correlations is True
+
+    # 3. Exactly 50 correlations at max_correlations=50 (no truncation) vs 55 persisted (51 fetched -> truncated to 50)
+    def h_50_exact(cypher, params):
+        if "RETURN ae.event_id" in cypher:
+            return [base_alert]
+        if "invalid_status_count" in cypher:
+            return [{"invalid_status_count": 0, "verified_count": 50, "unverified_count": 0}]
+        assert params["fetch_limit"] == 51
+        return [_make_flow_row(i) for i in range(1, 51)]
+
+    repo_50, _, _ = make_repo(h_50_exact)
+    m_50 = V2AlertInvestigationGraphResponse(
+        **repo_50.get_alert_event_investigation_graph(_EVENT_ID_1, max_correlations=50)
+    )
+    assert m_50.returned_correlations == 50
+    assert m_50.total_matching_correlations == 50
+    assert m_50.has_more_correlations is False
+
+    def h_55_over(cypher, params):
+        if "RETURN ae.event_id" in cypher:
+            return [base_alert]
+        if "invalid_status_count" in cypher:
+            return [{"invalid_status_count": 0, "verified_count": 55, "unverified_count": 0}]
+        assert params["fetch_limit"] == 51
+        return [_make_flow_row(i) for i in range(1, 52)]
+
+    repo_55, _, _ = make_repo(h_55_over)
+    m_55 = V2AlertInvestigationGraphResponse(
+        **repo_55.get_alert_event_investigation_graph(_EVENT_ID_1, max_correlations=50)
+    )
+    assert m_55.returned_correlations == 50
+    assert m_55.total_matching_correlations == 55
+    assert m_55.has_more_correlations is True
+
+
+def test_exact_safe_integer_boundaries_json_serialization():
+    """Verify exact JSON number vs lossless string encoding at 2^53-1, 2^53, 2^53+1, and int64 max."""
+    payload = _sample_linked_graph_payload()
+    payload["max_correlations"] = 1
+    payload["returned_correlations"] = 1
+    payload["total_matching_correlations"] = 9223372036854775807
+    payload["hidden_unverified_correlations"] = 9007199254740993
+    payload["has_more_correlations"] = True
+    payload["nodes"][0]["sid"] = 9007199254740991  # 2^53 - 1 -> stays JSON number
+    payload["nodes"][0]["severity"] = 9007199254740992  # 2^53 -> serialized as string
+    payload["nodes"][3]["sid"] = 9007199254740991
+    payload["nodes"][3]["gid"] = 9007199254740993  # 2^53 + 1 -> serialized as string
+
+    _, client, mock_repo = _client_with_mock_repo()
+    mock_repo.get_alert_event_investigation_graph.return_value = payload
+
+    resp = client.get(f"/api/v1/graph/v2/alert-events/{_EVENT_ID_1}", params={"max_correlations": 1})
+    assert resp.status_code == 200
+    raw = resp.text
+    # 9007199254740991 remains exact JSON integer (unquoted)
+    assert '"sid":9007199254740991' in raw
+    # Values >= 9007199254740992 serialize losslessly as exact decimal strings
+    assert '"severity":"9007199254740992"' in raw
+    assert '"gid":"9007199254740993"' in raw
+    assert '"hidden_unverified_correlations":"9007199254740993"' in raw
+    assert '"total_matching_correlations":"9223372036854775807"' in raw

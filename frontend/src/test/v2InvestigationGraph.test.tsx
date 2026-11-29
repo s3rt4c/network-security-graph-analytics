@@ -774,4 +774,338 @@ describe('Phase 4G.1 V2 Alert-Centered Investigation Graph', () => {
     expect(within(dialog).getByText('CDemoFastSecond02')).toBeInTheDocument();
     expect(within(dialog).queryByText('CDemoSlowFirst01')).not.toBeInTheDocument();
   });
+
+  it('prevents stale Graph A response from appearing in Graph B after close/reopen, and ignores old graph error after newer toggle success', async () => {
+    const alertA = makeTriageItem({ event_id: ALERT_ID_A, sid: 9100001 });
+    const alertB = makeTriageItem({
+      event_id: ALERT_ID_B,
+      sid: 9100002,
+      signature: 'SYNTHETIC Demo Ambiguous Dual Flow Probe',
+      has_persisted_correlation: false,
+    });
+    const alertDetailB = makeAlertDetail(ALERT_ID_B, 9100002);
+
+    let resolveSlowGraphA!: (value: unknown) => void;
+    const slowGraphAPromise = new Promise((resolve) => {
+      resolveSlowGraphA = resolve;
+    });
+
+    let rejectSlowUnverifiedFalse!: (reason?: unknown) => void;
+    let graphBCallCount = 0;
+
+    globalThis.fetch = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/alert-events?')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [alertA, alertB], total: 2, limit: 50, offset: 0 }),
+        });
+      }
+      if (url.includes(`/api/v1/graph/v2/alert-events/${ALERT_ID_A}`)) {
+        // Deliberately ignores AbortSignal to verify unmount + request ID guard
+        return slowGraphAPromise;
+      }
+      if (url.includes(`/api/v1/graph/v2/alert-events/${ALERT_ID_B}`)) {
+        graphBCallCount += 1;
+        if (url.includes('include_unverified=true')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ ...makeUnlinkedGraph(), include_unverified: true }),
+          });
+        }
+        if (graphBCallCount === 1) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve(makeUnlinkedGraph()),
+          });
+        }
+        // Third call (toggled back to false) hangs and rejects late after a newer true call succeeds
+        return new Promise((_, reject) => {
+          rejectSlowUnverifiedFalse = reject;
+        });
+      }
+      if (url.includes(`/api/v1/alert-events/${ALERT_ID_B}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(alertDetailB),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+    }) as unknown as typeof fetch;
+
+    render(<AlertExplorerPage />);
+    fireEvent.click(screen.getByRole('tab', { name: /Suricata Events/i }));
+    await waitFor(() => {
+      expect(screen.getByText('SYNTHETIC Demo Strong Match TLS Observation')).toBeInTheDocument();
+    });
+
+    // A -> start slow Graph A -> close -> open Graph B
+    const graphBtnA = screen.getByRole('button', {
+      name: `Investigate graph for Suricata AlertEvent ${ALERT_ID_A}`,
+    });
+    const graphBtnB = screen.getByRole('button', {
+      name: `Investigate graph for Suricata AlertEvent ${ALERT_ID_B}`,
+    });
+    graphBtnA.focus();
+    fireEvent.click(graphBtnA);
+    await screen.findByRole('dialog');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(graphBtnA);
+
+    fireEvent.click(graphBtnB);
+    const dialogB = await screen.findByRole('dialog');
+    await within(dialogB).findByTestId('v2-graph-unlinked-banner');
+
+    // Late Graph A resolves while Graph B is open -> must NOT replace Graph B
+    resolveSlowGraphA({
+      ok: true,
+      json: () => Promise.resolve(makeLinkedGraph()),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(within(dialogB).getByTestId(`v2-graph-select-node-alert:${ALERT_ID_B}`)).toBeInTheDocument();
+    expect(
+      within(dialogB).queryByTestId(`v2-graph-select-node-alert:${ALERT_ID_A}`)
+    ).not.toBeInTheDocument();
+
+    // Rapid includeUnverified toggle: true -> false (slow/fails) -> true (fast/succeeds)
+    const checkbox = within(dialogB).getByLabelText(/Include unverified correlations/i);
+    fireEvent.click(checkbox);
+    await within(dialogB).findByTestId('v2-graph-unlinked-banner');
+    fireEvent.click(checkbox); // false (slow call that will reject late)
+    fireEvent.click(checkbox); // true (fast success)
+    await within(dialogB).findByTestId('v2-graph-unlinked-banner');
+
+    rejectSlowUnverifiedFalse(new Error('stale network failure'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(within(dialogB).getByTestId('v2-graph-unlinked-banner')).toBeInTheDocument();
+    expect(within(dialogB).queryByText(/Unexpected Error/i)).not.toBeInTheDocument();
+  });
+
+  it('handles malformed investigation graph API payload safely with retry recovery instead of crashing', async () => {
+    const alertA = makeTriageItem({ event_id: ALERT_ID_A, sid: 9100001 });
+    const alertDetailA = makeAlertDetail(ALERT_ID_A, 9100001);
+    let returnMalformed = true;
+
+    globalThis.fetch = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/alert-events?')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [alertA], total: 1, limit: 50, offset: 0 }),
+        });
+      }
+      if (url.includes(`/api/v1/graph/v2/alert-events/${ALERT_ID_A}`)) {
+        if (returnMalformed) {
+          returnMalformed = false;
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                center_event_id: ALERT_ID_A,
+                nodes: null,
+                returned_correlations: 'not-an-integer',
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(makeLinkedGraph()),
+        });
+      }
+      if (url.includes(`/api/v1/alert-events/${ALERT_ID_A}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(alertDetailA),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+    }) as unknown as typeof fetch;
+
+    render(<AlertExplorerPage />);
+    fireEvent.click(screen.getByRole('tab', { name: /Suricata Events/i }));
+    await waitFor(() => {
+      expect(screen.getByText('SYNTHETIC Demo Strong Match TLS Observation')).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: `Investigate graph for Suricata AlertEvent ${ALERT_ID_A}` })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await waitFor(() => {
+      expect(within(dialog).getByText('Malformed Investigation Graph Payload')).toBeInTheDocument();
+    });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /Retry/i }));
+    await waitFor(() => {
+      expect(within(dialog).getByText('Selected Suricata AlertEvent')).toBeInTheDocument();
+    });
+  });
+
+  it('renders IPAddress, AlertDefinition, structural edges, unknown correlation status, 50-correlation transform, and lossless safe-int boundaries', async () => {
+    // 1. Transform 50 correlated flows cleanly without dropping nodes or edges
+    const fiftyGraph = makeLinkedGraph();
+    fiftyGraph.max_correlations = 50;
+    fiftyGraph.returned_correlations = 50;
+    fiftyGraph.total_matching_correlations = 50;
+    fiftyGraph.hidden_unverified_correlations = 0;
+    fiftyGraph.has_more_correlations = false;
+    fiftyGraph.nodes = fiftyGraph.nodes.slice(0, 4); // Alert + 2 IPs + Rule
+    fiftyGraph.edges = fiftyGraph.edges.slice(0, 3); // HAS_SOURCE, HAS_DESTINATION, TRIGGERED_RULE
+    for (let i = 1; i <= 50; i += 1) {
+      const obsId = i.toString(16).padStart(64, '0');
+      fiftyGraph.nodes.push({
+        id: `flow:${obsId}`,
+        type: 'FlowObservation',
+        is_center: false,
+        observation_id: obsId,
+        zeek_uid: `CZ50_${i}`,
+        routing_domain_id: 'demo-v2-corp',
+        source_type: 'zeek',
+        sensor_id: 'zeek-demo-01',
+        src_ip: '192.0.2.10',
+        dst_ip: '198.51.100.20',
+        src_port: 40000 + i,
+        dst_port: 443,
+        protocol: 'tcp',
+        service: 'ssl',
+        conn_state: 'SF',
+        start_ts: `${1795428000 + i}.0`,
+        start_epoch_decimal: `${1795428000 + i}`,
+        duration_decimal: '1',
+      });
+      fiftyGraph.edges.push({
+        id: `has_originator:${obsId}|demo-v2-corp#192.0.2.10`,
+        source: `flow:${obsId}`,
+        target: 'ip:demo-v2-corp#192.0.2.10',
+        type: 'HAS_ORIGINATOR',
+      });
+      fiftyGraph.edges.push({
+        id: `has_responder:${obsId}|demo-v2-corp#198.51.100.20`,
+        source: `flow:${obsId}`,
+        target: 'ip:demo-v2-corp#198.51.100.20',
+        type: 'HAS_RESPONDER',
+      });
+      fiftyGraph.edges.push({
+        id: `corr:${ALERT_ID_A}|${obsId}|none|1`,
+        source: `alert:${ALERT_ID_A}`,
+        target: `flow:${obsId}`,
+        type: 'CORRELATED_WITH',
+        event_id: ALERT_ID_A,
+        observation_id: obsId,
+        zeek_uid: `CZ50_${i}`,
+        routing_domain_id: 'demo-v2-corp',
+        correlation_method: 'FIVE_TUPLE',
+        evidence_version: '1.0',
+        policy_fingerprint: POLICY_FP,
+        evidence_digest: null,
+        tuple_orientation: 'FORWARD',
+        community_id_agreement: 'MATCH',
+        temporal_relation: 'WITHIN_INTERVAL',
+        temporal_delta_decimal: '0',
+        used_decimal_fallback: false,
+        sensor_context: 's->z',
+        verification_status: 'verified',
+        last_incomplete_reason: null,
+        last_incomplete_at_utc: null,
+        decided_at_utc: '2026-11-23T10:01:00Z',
+      });
+    }
+    const transformed50 = transformV2InvestigationGraph(fiftyGraph);
+    expect(transformed50.nodesById.size).toBe(54);
+    expect(transformed50.edgesById.size).toBe(153);
+
+    // 2. Render modal with safe-int boundary values and inspect IPAddress, AlertDefinition, structural edge, and unknown status edge
+    const alertA = makeTriageItem({ event_id: ALERT_ID_A, sid: 9007199254740991 });
+    const alertDetailA = makeAlertDetail(ALERT_ID_A, 9007199254740991);
+    const boundaryGraph = makeLinkedGraph({ includeUnverified: false, hasMore: true });
+    boundaryGraph.max_correlations = 1;
+    boundaryGraph.returned_correlations = 1;
+    boundaryGraph.total_matching_correlations = '9223372036854775807';
+    boundaryGraph.hidden_unverified_correlations = '9007199254740993';
+    if (boundaryGraph.nodes[0].type === 'AlertEvent') {
+      boundaryGraph.nodes[0].sid = 9007199254740991;
+      boundaryGraph.nodes[0].severity = '9007199254740992';
+    }
+    if (boundaryGraph.nodes[3].type === 'AlertDefinition') {
+      boundaryGraph.nodes[3].sid = 9007199254740991;
+      boundaryGraph.nodes[3].gid = '9007199254740992';
+    }
+    const unknownCorrEdge = boundaryGraph.edges[boundaryGraph.edges.length - 1];
+    if (unknownCorrEdge.type === 'CORRELATED_WITH') {
+      (unknownCorrEdge as { verification_status: string }).verification_status = 'corrupt_unknown';
+    }
+
+    globalThis.fetch = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/alert-events?')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [alertA], total: 1, limit: 50, offset: 0 }),
+        });
+      }
+      if (url.includes(`/api/v1/graph/v2/alert-events/${ALERT_ID_A}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(boundaryGraph),
+        });
+      }
+      if (url.includes(`/api/v1/alert-events/${ALERT_ID_A}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(alertDetailA),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+    }) as unknown as typeof fetch;
+
+    render(<AlertExplorerPage />);
+    fireEvent.click(screen.getByRole('tab', { name: /Suricata Events/i }));
+    await waitFor(() => {
+      expect(screen.getByText('SYNTHETIC Demo Strong Match TLS Observation')).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: `Investigate graph for Suricata AlertEvent ${ALERT_ID_A}` })
+    );
+    const dialog = await screen.findByRole('dialog');
+
+    // Exact boundary integers displayed verbatim (no float rounding)
+    await waitFor(() => {
+      expect(within(dialog).getByText('9223372036854775807')).toBeInTheDocument();
+      expect(within(dialog).getByText('9007199254740993')).toBeInTheDocument();
+    });
+
+    // Inspect AlertDefinition node (shows exact 9007199254740991 SID and 9007199254740992 GID)
+    fireEvent.click(
+      within(dialog).getByTestId('v2-graph-select-node-rule:suricata:demo-v2-rules:1:9100001')
+    );
+    expect(within(dialog).getByText('Persisted AlertDefinition Context')).toBeInTheDocument();
+    expect(within(dialog).getByText('9007199254740991')).toBeInTheDocument();
+    expect(within(dialog).getByText('9007199254740992')).toBeInTheDocument();
+
+    // Inspect IPAddress node (factual scoped endpoint, no attacker/victim claims)
+    fireEvent.click(within(dialog).getByTestId('v2-graph-select-node-ip:demo-v2-corp#192.0.2.10'));
+    expect(within(dialog).getByText('Scoped IPAddress Endpoint')).toBeInTheDocument();
+    expect(within(dialog).getByText('demo-v2-corp#192.0.2.10')).toBeInTheDocument();
+
+    // Inspect structural HAS_SOURCE edge (source -> target direction clearly labeled)
+    const hasSourceBtn = within(dialog).getByTestId(
+      `v2-graph-select-edge-has_source:${ALERT_ID_A}|demo-v2-corp#192.0.2.10`
+    );
+    expect(hasSourceBtn.textContent).toContain('HAS_SOURCE');
+    expect(hasSourceBtn.textContent).toContain('alert:');
+    fireEvent.click(hasSourceBtn);
+    expect(within(dialog).getByText('Persisted Structural Relationship')).toBeInTheDocument();
+    expect(within(dialog).getByText(`alert:${ALERT_ID_A}`)).toBeInTheDocument();
+
+    // Inspect unknown-status CORRELATED_WITH edge (never presented as verified)
+    fireEvent.click(
+      within(dialog).getByTestId(`v2-graph-select-edge-corr:${ALERT_ID_A}|${FLOW_ID_1}|${DIGEST_1}|1`)
+    );
+    expect(within(dialog).getByText('Unknown Verification Status')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Unrecognized Verification Status:/i)).toBeInTheDocument();
+  });
 });

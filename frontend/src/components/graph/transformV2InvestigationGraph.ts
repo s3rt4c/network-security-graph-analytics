@@ -11,6 +11,112 @@ export interface V2TransformedInvestigationGraph {
   edgesById: ReadonlyMap<string, V2InvestigationGraphEdge>;
 }
 
+const NON_NEG_SAFE_COUNT_RE = /^\d+$/;
+const VALID_V2_NODE_TYPES = new Set([
+  'AlertEvent',
+  'FlowObservation',
+  'IPAddress',
+  'AlertDefinition',
+]);
+const VALID_V2_EDGE_TYPES = new Set([
+  'CORRELATED_WITH',
+  'HAS_SOURCE',
+  'HAS_DESTINATION',
+  'TRIGGERED_RULE',
+  'HAS_ORIGINATOR',
+  'HAS_RESPONDER',
+]);
+
+/**
+ * Safely parse a backend SafeCount (non-negative safe integer or canonical decimal string)
+ * to BigInt without throwing on malformed runtime inputs.
+ */
+export function parseSafeCountToBigInt(value: unknown): bigint | null {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      return null;
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string' && NON_NEG_SAFE_COUNT_RE.test(value)) {
+    try {
+      return BigInt(value);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Runtime structural guard verifying that an API payload satisfies the core
+ * V2AlertInvestigationGraphResponse contract before passing it into React/Cytoscape.
+ */
+export function isValidV2InvestigationGraphResponse(
+  value: unknown
+): value is V2AlertInvestigationGraphResponse {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    typeof obj.center_event_id !== 'string' ||
+    !obj.center_event_id.trim() ||
+    typeof obj.center_node_id !== 'string' ||
+    !obj.center_node_id.trim() ||
+    typeof obj.routing_domain_id !== 'string' ||
+    !obj.routing_domain_id.trim() ||
+    typeof obj.include_unverified !== 'boolean' ||
+    typeof obj.max_correlations !== 'number' ||
+    !Number.isSafeInteger(obj.max_correlations) ||
+    obj.max_correlations < 1 ||
+    typeof obj.has_more_correlations !== 'boolean' ||
+    parseSafeCountToBigInt(obj.returned_correlations) === null ||
+    parseSafeCountToBigInt(obj.total_matching_correlations) === null ||
+    parseSafeCountToBigInt(obj.hidden_unverified_correlations) === null ||
+    !Array.isArray(obj.nodes) ||
+    !Array.isArray(obj.edges)
+  ) {
+    return false;
+  }
+
+  for (const node of obj.nodes) {
+    if (typeof node !== 'object' || node === null) {
+      return false;
+    }
+    const n = node as Record<string, unknown>;
+    if (
+      typeof n.id !== 'string' ||
+      !n.id.trim() ||
+      typeof n.type !== 'string' ||
+      !VALID_V2_NODE_TYPES.has(n.type)
+    ) {
+      return false;
+    }
+  }
+
+  for (const edge of obj.edges) {
+    if (typeof edge !== 'object' || edge === null) {
+      return false;
+    }
+    const e = edge as Record<string, unknown>;
+    if (
+      typeof e.id !== 'string' ||
+      !e.id.trim() ||
+      typeof e.source !== 'string' ||
+      !e.source.trim() ||
+      typeof e.target !== 'string' ||
+      !e.target.trim() ||
+      typeof e.type !== 'string' ||
+      !VALID_V2_EDGE_TYPES.has(e.type)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /**
  * Format an exact Cytoscape breadthfirst root selector escaping quotes and backslashes
  * so colons/dots inside `alert:{sha256}` IDs never trigger CSS selector parse errors.
@@ -78,8 +184,11 @@ export function transformV2InvestigationGraph(
   const edgesById = new Map<string, V2InvestigationGraphEdge>();
   const elements: ElementDefinition[] = [];
 
-  for (const node of graph.nodes) {
-    if (nodesById.has(node.id)) {
+  const nodes = Array.isArray(graph?.nodes) ? graph.nodes : [];
+  const edges = Array.isArray(graph?.edges) ? graph.edges : [];
+
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string' || nodesById.has(node.id)) {
       continue;
     }
     nodesById.set(node.id, node);
@@ -93,8 +202,8 @@ export function transformV2InvestigationGraph(
     });
   }
 
-  for (const edge of graph.edges) {
-    if (edgesById.has(edge.id)) {
+  for (const edge of edges) {
+    if (!edge || typeof edge.id !== 'string' || edgesById.has(edge.id)) {
       continue;
     }
     if (!nodesById.has(edge.source) || !nodesById.has(edge.target)) {

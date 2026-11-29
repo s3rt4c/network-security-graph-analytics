@@ -2719,7 +2719,23 @@ class Neo4jReadRepository:
                  CASE WHEN r.policy_fingerprint IS NULL THEN 1 ELSE 0 END ASC,
                  r.policy_fingerprint ASC,
                  CASE WHEN r.decided_at_utc IS NULL THEN 1 ELSE 0 END ASC,
-                 r.decided_at_utc ASC
+                 r.decided_at_utc ASC,
+                 CASE WHEN r.last_incomplete_at_utc IS NULL THEN 1 ELSE 0 END ASC,
+                 r.last_incomplete_at_utc ASC,
+                 CASE WHEN r.last_incomplete_reason IS NULL THEN 1 ELSE 0 END ASC,
+                 r.last_incomplete_reason ASC,
+                 CASE WHEN r.correlation_method IS NULL THEN 1 ELSE 0 END ASC,
+                 r.correlation_method ASC,
+                 CASE WHEN r.temporal_delta_decimal IS NULL THEN 1 ELSE 0 END ASC,
+                 r.temporal_delta_decimal ASC,
+                 CASE WHEN r.sensor_context IS NULL THEN 1 ELSE 0 END ASC,
+                 r.sensor_context ASC,
+                 CASE WHEN r.tuple_orientation IS NULL THEN 1 ELSE 0 END ASC,
+                 r.tuple_orientation ASC,
+                 CASE WHEN r.community_id_agreement IS NULL THEN 1 ELSE 0 END ASC,
+                 r.community_id_agreement ASC,
+                 CASE WHEN r.temporal_relation IS NULL THEN 1 ELSE 0 END ASC,
+                 r.temporal_relation ASC
         LIMIT $fetch_limit
         RETURN fo.observation_id AS observation_id,
                fo.zeek_uid AS zeek_uid,
@@ -2769,13 +2785,20 @@ class Neo4jReadRepository:
         """
 
         def _work(tx) -> Optional[Dict[str, Any]]:
-            alert_rec = tx.run(
-                alert_cypher,
-                event_id=cleaned_id,
-                routing_domain_id=norm_domain,
-            ).single()
-            if not alert_rec:
+            alert_rows = list(
+                tx.run(
+                    alert_cypher,
+                    event_id=cleaned_id,
+                    routing_domain_id=norm_domain,
+                )
+            )
+            if not alert_rows:
                 return None
+            if len(alert_rows) > 1:
+                raise ValueError(
+                    f"Multiple AlertEvent nodes ({len(alert_rows)}) persisted for event_id '{cleaned_id}'"
+                )
+            alert_rec = alert_rows[0]
 
             raw_src = alert_rec.get("src_endpoints") if hasattr(alert_rec, "get") else None
             raw_dst = alert_rec.get("dst_endpoints") if hasattr(alert_rec, "get") else None
@@ -2852,6 +2875,15 @@ class Neo4jReadRepository:
             }
             edges: List[Dict[str, Any]] = []
             seen_structural_ids = set()
+            structural_role_targets: Dict[Tuple[str, str], str] = {}
+
+            def _extract_single_endpoint_scoped_id(raw_endpoints_list: Any) -> Optional[str]:
+                if not isinstance(raw_endpoints_list, list):
+                    return None
+                valid_eps = [ep for ep in raw_endpoints_list if ep is not None]
+                if len(valid_eps) != 1:
+                    return None
+                return valid_eps[0]["scoped_id"]
 
             def _add_ip_node_and_structural_edge(
                 raw_endpoints_list: Any,
@@ -2867,15 +2899,29 @@ class Neo4jReadRepository:
                 ep = valid_eps[0]
                 canon_addr = str(ipaddress.ip_address(ep["address"]))
                 ip_node_id = f"ip:{ep['scoped_id']}"
-                if ip_node_id not in nodes_by_id:
-                    nodes_by_id[ip_node_id] = {
-                        "id": ip_node_id,
-                        "type": "IPAddress",
-                        "is_center": False,
-                        "scoped_id": ep["scoped_id"],
-                        "address": canon_addr,
-                        "routing_domain_id": ep["routing_domain_id"],
-                    }
+                candidate_ip_node = {
+                    "id": ip_node_id,
+                    "type": "IPAddress",
+                    "is_center": False,
+                    "scoped_id": ep["scoped_id"],
+                    "address": canon_addr,
+                    "routing_domain_id": ep["routing_domain_id"],
+                }
+                if ip_node_id in nodes_by_id:
+                    if nodes_by_id[ip_node_id] != candidate_ip_node:
+                        raise ValueError(
+                            f"Contradictory IPAddress nodes persisted for scoped_id '{ep['scoped_id']}'"
+                        )
+                else:
+                    nodes_by_id[ip_node_id] = candidate_ip_node
+                role_key = (source_node_id, rel_type)
+                existing_target = structural_role_targets.get(role_key)
+                if existing_target is not None and existing_target != ip_node_id:
+                    raise ValueError(
+                        f"Contradictory {rel_type} endpoint targets ({existing_target!r} vs "
+                        f"{ip_node_id!r}) for '{source_node_id}'"
+                    )
+                structural_role_targets[role_key] = ip_node_id
                 edge_id = f"{rel_type.lower()}:{source_entity_id}|{ep['scoped_id']}"
                 if edge_id not in seen_structural_ids:
                     seen_structural_ids.add(edge_id)
@@ -2952,6 +2998,7 @@ class Neo4jReadRepository:
                 corr_rows = fetched_rows[:max_correlations]
 
             edge_occurrence_counts: Dict[Tuple[str, str, str], int] = {}
+            flow_endpoint_signatures: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
             for row in corr_rows:
                 obs_id = row["observation_id"]
                 if not isinstance(obs_id, str) or not obs_id.strip():
@@ -3003,27 +3050,42 @@ class Neo4jReadRepository:
                 )
 
                 flow_node_id = f"flow:{obs_id}"
-                if flow_node_id not in nodes_by_id:
-                    nodes_by_id[flow_node_id] = {
-                        "id": flow_node_id,
-                        "type": "FlowObservation",
-                        "is_center": False,
-                        "observation_id": obs_id,
-                        "zeek_uid": row["zeek_uid"],
-                        "routing_domain_id": fo_domain,
-                        "source_type": row["fo_source_type"],
-                        "sensor_id": row["fo_sensor_id"],
-                        "src_ip": row["fo_src_ip"],
-                        "dst_ip": row["fo_dst_ip"],
-                        "src_port": row["fo_src_port"],
-                        "dst_port": row["fo_dst_port"],
-                        "protocol": row["fo_protocol"],
-                        "service": row["fo_service"],
-                        "conn_state": row["fo_conn_state"],
-                        "start_ts": row["fo_start_ts"],
-                        "start_epoch_decimal": row["fo_start_epoch_decimal"],
-                        "duration_decimal": row["fo_duration_decimal"],
-                    }
+                candidate_flow_node = {
+                    "id": flow_node_id,
+                    "type": "FlowObservation",
+                    "is_center": False,
+                    "observation_id": obs_id,
+                    "zeek_uid": row["zeek_uid"],
+                    "routing_domain_id": fo_domain,
+                    "source_type": row["fo_source_type"],
+                    "sensor_id": row["fo_sensor_id"],
+                    "src_ip": row["fo_src_ip"],
+                    "dst_ip": row["fo_dst_ip"],
+                    "src_port": row["fo_src_port"],
+                    "dst_port": row["fo_dst_port"],
+                    "protocol": row["fo_protocol"],
+                    "service": row["fo_service"],
+                    "conn_state": row["fo_conn_state"],
+                    "start_ts": row["fo_start_ts"],
+                    "start_epoch_decimal": row["fo_start_epoch_decimal"],
+                    "duration_decimal": row["fo_duration_decimal"],
+                }
+                current_ep_sig = (
+                    _extract_single_endpoint_scoped_id(raw_orig),
+                    _extract_single_endpoint_scoped_id(raw_resp),
+                )
+                if flow_node_id in nodes_by_id:
+                    if (
+                        nodes_by_id[flow_node_id] != candidate_flow_node
+                        or flow_endpoint_signatures.get(flow_node_id) != current_ep_sig
+                    ):
+                        raise ValueError(
+                            f"Contradictory duplicate FlowObservation nodes persisted for "
+                            f"observation_id '{obs_id}'"
+                        )
+                else:
+                    nodes_by_id[flow_node_id] = candidate_flow_node
+                    flow_endpoint_signatures[flow_node_id] = current_ep_sig
 
                 _add_ip_node_and_structural_edge(raw_orig, "HAS_ORIGINATOR", flow_node_id, obs_id)
                 _add_ip_node_and_structural_edge(raw_resp, "HAS_RESPONDER", flow_node_id, obs_id)
@@ -3062,11 +3124,12 @@ class Neo4jReadRepository:
                 )
 
             returned_correlations = len(corr_rows)
-            effective_total = max(
-                total_matching,
-                returned_correlations + (1 if has_more_from_fetch else 0),
-            )
-            has_more_correlations = effective_total > returned_correlations
+            if has_more_from_fetch:
+                effective_total = max(total_matching, returned_correlations + 1)
+                has_more_correlations = True
+            else:
+                effective_total = returned_correlations
+                has_more_correlations = False
 
             return {
                 "center_event_id": alert_rec["event_id"],

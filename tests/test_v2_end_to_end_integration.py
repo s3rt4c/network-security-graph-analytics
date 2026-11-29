@@ -2126,6 +2126,38 @@ def test_e2e_08_v2_alert_investigation_graph_live_neo4j(
             assert c1_capped.json()["total_matching_correlations"] == 2
             assert c1_capped.json()["has_more_correlations"] is True
 
+            # Legacy NULL verification_status coalesces to 'verified' under Phase 4B contract
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(:FlowObservation) "
+                    "REMOVE r.verification_status",
+                    eid=alert_c1.event_id,
+                ).consume()
+            c1_legacy_null = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_c1.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert c1_legacy_null.status_code == 200
+            legacy_corrs = [
+                e for e in c1_legacy_null.json()["edges"] if e["type"] == "CORRELATED_WITH"
+            ]
+            assert len(legacy_corrs) == 2
+            assert all(e["verification_status"] == "verified" for e in legacy_corrs)
+
+            # Corrupt duplicate HAS_SOURCE edge on alert_d fails closed with sanitized HTTP 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ad:AlertEvent {event_id: $eid})-[:HAS_SOURCE]->(src:IPAddress) "
+                    "CREATE (ad)-[:HAS_SOURCE]->(src)",
+                    eid=alert_d.event_id,
+                ).consume()
+            dup_src_res = client.get(
+                f"/api/v1/graph/v2/alert-events/{alert_d.event_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert dup_src_res.status_code == 500
+            assert dup_src_res.json() == {"detail": "Internal server error"}
+
             # Corrupt verification_status on alert_ef fails closed with sanitized HTTP 500
             with live_driver.session() as session:
                 session.run(

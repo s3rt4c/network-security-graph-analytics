@@ -125,6 +125,19 @@ export const v2InvestigationGraphStylesheet: StylesheetStyle[] = [
     },
   },
   {
+    selector:
+      'edge[edgeType = "CORRELATED_WITH"][verificationStatus != "verified"][verificationStatus != "unverified_incomplete"]',
+    style: {
+      'width': 2.4,
+      'line-color': '#be123c',
+      'target-arrow-color': '#be123c',
+      'line-style': 'dotted',
+      'color': '#881337',
+      'text-border-color': '#fecdd3',
+      'content': 'data(label)',
+    },
+  },
+  {
     selector: 'edge[edgeType != "CORRELATED_WITH"]',
     style: {
       'width': 1.4,

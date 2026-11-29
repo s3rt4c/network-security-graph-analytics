@@ -1072,14 +1072,46 @@ def run_browser_smoke() -> None:
                 graph_dialog.get_by_text(expected_policy_fp).wait_for(timeout=10000)
                 graph_dialog.get_by_text(expected_evidence_digest).wait_for(timeout=10000)
 
-                # Select Zeek FlowObservation node -> verify lazy GET 200 & exact Zeek forensic evidence
+                # Select Zeek FlowObservation node via REAL pixel-hit mouse click on Cytoscape <canvas>
+                canvas_host = graph_dialog.get_by_test_id("v2-investigation-cytoscape-canvas")
+                canvas_host.scroll_into_view_if_needed()
+                flow_hit = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return null;
+                        const node = cy.getElementById(targetId);
+                        if (!node || node.length === 0) return null;
+                        const rect = el.getBoundingClientRect();
+                        const pos = node.renderedPosition();
+                        const bb = node.renderedBoundingBox({ includeLabels: false });
+                        return {
+                            absX: rect.left + pos.x,
+                            absY: rect.top + pos.y,
+                            relX: pos.x,
+                            relY: pos.y,
+                            width: rect.width,
+                            height: rect.height,
+                            bbWidth: bb.w,
+                            bbHeight: bb.h,
+                        };
+                    }""",
+                    f"flow:{flow_a.observation_id}",
+                )
+                assert (
+                    flow_hit is not None
+                    and 0 < flow_hit["relX"] < flow_hit["width"]
+                    and 0 < flow_hit["relY"] < flow_hit["height"]
+                    and flow_hit["bbWidth"] > 20
+                    and flow_hit["bbHeight"] > 15
+                ), f"Expected visible FlowObservation node on Cytoscape canvas, got {flow_hit}"
+
                 with page.expect_response(
                     lambda r: urlparse(r.url).path
                     == f"/api/v1/flow-observations/{flow_a.observation_id}"
                     and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
                     timeout=15000,
                 ) as graph_flow_detail_info:
-                    flow_selector_btn.click()
+                    page.mouse.click(flow_hit["absX"], flow_hit["absY"])
                 graph_flow_detail_resp = graph_flow_detail_info.value
                 assert graph_flow_detail_resp.status == 200
                 observed_detail_payloads.append(
@@ -1087,6 +1119,9 @@ def run_browser_smoke() -> None:
                 )
 
                 graph_dialog.get_by_text("Selected Zeek FlowObservation").wait_for(timeout=10000)
+                assert flow_selector_btn.get_attribute("aria-pressed") == "true", (
+                    "Expected real Cytoscape canvas pixel click to sync selection to keyboard selector button"
+                )
                 graph_dialog.get_by_text("CDemoCorpStrong01", exact=True).wait_for(timeout=10000)
                 graph_dialog.get_by_text("1795428000.123456789", exact=True).first.wait_for(
                     timeout=10000
@@ -1097,6 +1132,55 @@ def run_browser_smoke() -> None:
                 graph_dialog.get_by_text("2736", exact=True).wait_for(timeout=10000)
                 graph_dialog.get_by_text("SF", exact=True).wait_for(timeout=10000)
                 graph_dialog.get_by_text("ssl", exact=True).wait_for(timeout=10000)
+
+                # Switch layout to Concentric -> verify visual selection is preserved on recreated Cytoscape instance
+                graph_dialog.get_by_label("Layout:").select_option("concentric")
+                selected_after_layout = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return false;
+                        const node = cy.getElementById(targetId);
+                        return Boolean(node && node.length > 0 && node.selected());
+                    }""",
+                    f"flow:{flow_a.observation_id}",
+                )
+                assert selected_after_layout is True, (
+                    "Expected Cytoscape selection to remain highlighted after switching layout"
+                )
+
+                # Exercise real Zoom / Fit / Reset controls, then pixel-click center AlertEvent node on <canvas>
+                graph_dialog.get_by_role("button", name="Zoom in investigation graph").click()
+                graph_dialog.get_by_role("button", name="Fit investigation graph to view").click()
+                graph_dialog.get_by_role("button", name="Reset investigation graph view").click()
+
+                canvas_host.scroll_into_view_if_needed()
+                alert_hit = canvas_host.evaluate(
+                    """(el, targetId) => {
+                        const cy = el._cyreg && el._cyreg.cy;
+                        if (!cy) return null;
+                        const node = cy.getElementById(targetId);
+                        if (!node || node.length === 0) return null;
+                        const rect = el.getBoundingClientRect();
+                        const pos = node.renderedPosition();
+                        return {
+                            absX: rect.left + pos.x,
+                            absY: rect.top + pos.y,
+                            relX: pos.x,
+                            relY: pos.y,
+                            width: rect.width,
+                            height: rect.height,
+                        };
+                    }""",
+                    f"alert:{alert_a.event_id}",
+                )
+                assert (
+                    alert_hit is not None
+                    and 0 < alert_hit["relX"] < alert_hit["width"]
+                    and 0 < alert_hit["relY"] < alert_hit["height"]
+                ), f"Expected visible center AlertEvent node on Cytoscape canvas, got {alert_hit}"
+                page.mouse.click(alert_hit["absX"], alert_hit["absY"])
+                graph_dialog.get_by_text("Selected Suricata AlertEvent").wait_for(timeout=10000)
+                graph_dialog.get_by_text("8810001", exact=True).wait_for(timeout=10000)
 
                 page.keyboard.press("Escape")
                 graph_dialog.wait_for(state="detached", timeout=10000)

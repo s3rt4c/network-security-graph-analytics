@@ -185,11 +185,12 @@ export const V2InvestigationGraphCanvas = forwardRef<
         connected.addClass('highlighted');
       }
     }
-  }, [selectedNodeId, selectedEdgeId, transformed]);
+  }, [selectedNodeId, selectedEdgeId, layoutName, transformed]);
 
   return (
     <div
       ref={containerRef}
+      role="region"
       data-testid="v2-investigation-cytoscape-canvas"
       aria-label="AlertEvent V2 investigation graph canvas"
       style={{

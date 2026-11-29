@@ -43,6 +43,10 @@ import {
   type V2GraphLayoutName,
   type V2InvestigationGraphCanvasHandle,
 } from '../graph/V2InvestigationGraphCanvas';
+import {
+  isValidV2InvestigationGraphResponse,
+  parseSafeCountToBigInt,
+} from '../graph/transformV2InvestigationGraph';
 
 interface AlertInvestigationGraphModalProps {
   target: AlertEventTriageItemResponse | null;
@@ -100,6 +104,19 @@ function describeSelectorNode(node: V2InvestigationGraphNode): { badge: string; 
   }
 }
 
+function formatShortNodeRef(nodeId: string): string {
+  const colonIdx = nodeId.indexOf(':');
+  if (colonIdx < 0) {
+    return truncateIdentifier(nodeId, 8, 4);
+  }
+  const prefix = nodeId.slice(0, colonIdx);
+  const rest = nodeId.slice(colonIdx + 1);
+  if (prefix === 'alert' || prefix === 'flow') {
+    return `${prefix}:${truncateIdentifier(rest, 8, 4)}`;
+  }
+  return nodeId;
+}
+
 function describeSelectorEdge(edge: V2InvestigationGraphEdge): string {
   if (edge.type === 'CORRELATED_WITH') {
     const statusText =
@@ -110,7 +127,19 @@ function describeSelectorEdge(edge: V2InvestigationGraphEdge): string {
           : 'unknown';
     return `CORRELATED_WITH (${statusText}) -> flow:${truncateIdentifier(edge.observation_id, 8, 4)}`;
   }
-  return `${edge.type} -> ${edge.target}`;
+  return `${edge.type} (${formatShortNodeRef(edge.source)} -> ${formatShortNodeRef(edge.target)})`;
+}
+
+function dropErrorCacheEntries<T>(
+  cache: Record<string, DetailCacheEntry<T>>
+): Record<string, DetailCacheEntry<T>> {
+  const next: Record<string, DetailCacheEntry<T>> = {};
+  for (const [key, entry] of Object.entries(cache)) {
+    if (entry.status === 'success') {
+      next[key] = entry;
+    }
+  }
+  return next;
 }
 
 export const AlertInvestigationGraphModal: React.FC<AlertInvestigationGraphModalProps> = ({
@@ -221,6 +250,21 @@ const AlertInvestigationGraphModalContent: React.FC<
           !isMountedRef.current ||
           graphReqIdRef.current !== reqId
         ) {
+          return;
+        }
+        if (!isValidV2InvestigationGraphResponse(data)) {
+          setGraphSlot({
+            status: 'error',
+            data: null,
+            error: {
+              status: null,
+              title: 'Malformed Investigation Graph Payload',
+              message:
+                'The backend returned an unexpected or incomplete V2 investigation graph response that cannot be safely rendered.',
+              canRetry: true,
+            },
+          });
+          setSelection(null);
           return;
         }
         setGraphSlot({ status: 'success', data, error: null });
@@ -417,12 +461,16 @@ const AlertInvestigationGraphModalContent: React.FC<
 
   const handleToggleIncludeUnverified = (nextChecked: boolean) => {
     abortAllRequests();
+    setAlertCache(dropErrorCacheEntries);
+    setFlowCache(dropErrorCacheEntries);
     setIncludeUnverified(nextChecked);
     setGraphSlot({ status: 'loading', data: null, error: null });
   };
 
   const handleRetryGraph = () => {
     abortAllRequests();
+    setAlertCache(dropErrorCacheEntries);
+    setFlowCache(dropErrorCacheEntries);
     setGraphSlot({ status: 'loading', data: null, error: null });
   };
 
@@ -504,8 +552,12 @@ const AlertInvestigationGraphModalContent: React.FC<
     );
   }, [graphData, selection]);
 
-  const returnedCorrBigInt = graphData ? BigInt(graphData.returned_correlations) : 0n;
-  const hiddenUnverifiedBigInt = graphData ? BigInt(graphData.hidden_unverified_correlations) : 0n;
+  const returnedCorrBigInt = graphData
+    ? (parseSafeCountToBigInt(graphData.returned_correlations) ?? 0n)
+    : 0n;
+  const hiddenUnverifiedBigInt = graphData
+    ? (parseSafeCountToBigInt(graphData.hidden_unverified_correlations) ?? 0n)
+    : 0n;
 
   return (
     <Modal
@@ -531,7 +583,11 @@ const AlertInvestigationGraphModalContent: React.FC<
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
             <Tag label="Alert-Centered V2 Graph" variant="cyan" />
-            <span className="font-mono" style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+            <span
+              className="font-mono"
+              title={target.event_id}
+              style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}
+            >
               event_id: {truncateIdentifier(target.event_id, 10, 8)}
             </span>
             <span className="font-mono" style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
@@ -818,7 +874,16 @@ const AlertInvestigationGraphModalContent: React.FC<
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                     Nodes ({graphData.nodes.length})
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '0.35rem',
+                      maxHeight: '180px',
+                      overflowY: 'auto',
+                      paddingRight: '0.15rem',
+                    }}
+                  >
                     {graphData.nodes.map((node) => {
                       const desc = describeSelectorNode(node);
                       const isSelected = selectedNodeId === node.id;
@@ -834,6 +899,8 @@ const AlertInvestigationGraphModalContent: React.FC<
                             fontSize: '0.73rem',
                             padding: '0.26rem 0.55rem',
                             textAlign: 'left',
+                            maxWidth: '100%',
+                            overflowWrap: 'anywhere',
                           }}
                         >
                           <span style={{ fontWeight: 700 }}>{desc.badge}:</span>{' '}
@@ -848,7 +915,16 @@ const AlertInvestigationGraphModalContent: React.FC<
                   <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                     Persisted Relationships ({graphData.edges.length})
                   </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '0.35rem',
+                      maxHeight: '180px',
+                      overflowY: 'auto',
+                      paddingRight: '0.15rem',
+                    }}
+                  >
                     {graphData.edges.map((edge) => {
                       const isSelected = selectedEdgeId === edge.id;
                       const edgeLabel = describeSelectorEdge(edge);
@@ -864,6 +940,8 @@ const AlertInvestigationGraphModalContent: React.FC<
                             fontSize: '0.72rem',
                             padding: '0.24rem 0.5rem',
                             textAlign: 'left',
+                            maxWidth: '100%',
+                            overflowWrap: 'anywhere',
                           }}
                         >
                           <span className="font-mono">{edgeLabel}</span>
@@ -1215,6 +1293,7 @@ const IPAddressNodeInspector: React.FC<IPAddressNodeInspectorProps> = ({
               backgroundColor: 'var(--bg-surface-secondary)',
               border: '1px solid var(--border-subtle)',
               borderRadius: 'var(--radius-sm)',
+              overflowWrap: 'anywhere',
             }}
           >
             <span className="font-mono" style={{ fontWeight: 700 }}>

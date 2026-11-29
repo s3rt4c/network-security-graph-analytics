@@ -1145,6 +1145,9 @@ V2InvestigationGraphNode = Annotated[
 ]
 
 
+_POSITIVE_OCCURRENCE_RE = re.compile(r"^[1-9][0-9]*$")
+
+
 class V2CorrelatedWithGraphEdge(BaseModel):
     """Strict persisted CORRELATED_WITH relationship with lossless evidence properties."""
 
@@ -1227,6 +1230,17 @@ class V2CorrelatedWithGraphEdge(BaseModel):
             raise ValueError(f"CORRELATED_WITH edge source {self.source!r} must equal {expected_src!r}")
         if self.target != expected_dst:
             raise ValueError(f"CORRELATED_WITH edge target {self.target!r} must equal {expected_dst!r}")
+        expected_digest = self.evidence_digest if self.evidence_digest is not None else "none"
+        expected_prefix = f"corr:{self.event_id}|{self.observation_id}|{expected_digest}|"
+        if not self.id.startswith(expected_prefix):
+            raise ValueError(
+                f"CORRELATED_WITH edge id {self.id!r} must start with {expected_prefix!r}"
+            )
+        occ_suffix = self.id[len(expected_prefix) :]
+        if not _POSITIVE_OCCURRENCE_RE.fullmatch(occ_suffix):
+            raise ValueError(
+                f"CORRELATED_WITH edge id {self.id!r} must end with a positive occurrence index"
+            )
         return self
 
 
@@ -1250,6 +1264,31 @@ class V2StructuralGraphEdge(BaseModel):
     @classmethod
     def _check_required_text(cls, value: str, info) -> str:
         return _require_non_empty_text(value, info.field_name)
+
+    @model_validator(mode="after")
+    def _check_structural_edge_prefixes(self) -> "V2StructuralGraphEdge":
+        expected_specs = {
+            "HAS_SOURCE": ("alert:", "ip:", "has_source:"),
+            "HAS_DESTINATION": ("alert:", "ip:", "has_destination:"),
+            "TRIGGERED_RULE": ("alert:", "rule:", "triggered_rule:"),
+            "HAS_ORIGINATOR": ("flow:", "ip:", "has_originator:"),
+            "HAS_RESPONDER": ("flow:", "ip:", "has_responder:"),
+        }
+        src_prefix, dst_prefix, id_prefix = expected_specs[self.type]
+        if not self.source.startswith(src_prefix) or len(self.source) == len(src_prefix):
+            raise ValueError(
+                f"{self.type} edge source {self.source!r} must start with {src_prefix!r}"
+            )
+        if not self.target.startswith(dst_prefix) or len(self.target) == len(dst_prefix):
+            raise ValueError(
+                f"{self.type} edge target {self.target!r} must start with {dst_prefix!r}"
+            )
+        expected_id = f"{id_prefix}{self.source[len(src_prefix):]}|{self.target[len(dst_prefix):]}"
+        if self.id != expected_id:
+            raise ValueError(
+                f"{self.type} edge id {self.id!r} must equal {expected_id!r}"
+            )
+        return self
 
 
 V2InvestigationGraphEdge = Annotated[
@@ -1325,12 +1364,13 @@ class V2AlertInvestigationGraphResponse(BaseModel):
             )
 
         norm_domain = self.routing_domain_id.lower()
-        node_ids = set()
+        nodes_by_id: Dict[str, V2InvestigationGraphNode] = {}
         center_nodes: List[V2AlertEventGraphNode] = []
+        rule_nodes: List[V2AlertDefinitionGraphNode] = []
         for node in self.nodes:
-            if node.id in node_ids:
+            if node.id in nodes_by_id:
                 raise ValueError(f"Duplicate node id in V2 investigation graph: {node.id!r}")
-            node_ids.add(node.id)
+            nodes_by_id[node.id] = node
             if isinstance(node, V2AlertEventGraphNode):
                 center_nodes.append(node)
                 if node.routing_domain_id.lower() != norm_domain:
@@ -1342,22 +1382,48 @@ class V2AlertInvestigationGraphResponse(BaseModel):
                     raise ValueError(
                         f"Cross-domain node {node.id!r} ({node.routing_domain_id!r}) leaked into {self.routing_domain_id!r}"
                     )
+            elif isinstance(node, V2AlertDefinitionGraphNode):
+                rule_nodes.append(node)
 
         if len(center_nodes) != 1 or center_nodes[0].id != expected_center_node:
             raise ValueError("Graph must contain exactly one centered AlertEvent node matching center_event_id")
+        if len(rule_nodes) > 1:
+            raise ValueError(
+                f"Graph must contain at most one AlertDefinition node, got {len(rule_nodes)}"
+            )
 
         edge_ids = set()
         corr_edges: List[V2CorrelatedWithGraphEdge] = []
+        structural_roles_seen = set()
+        correlated_flow_ids = set()
+        connected_ip_ids = set()
+        connected_rule_ids = set()
+
         for edge in self.edges:
             if edge.id in edge_ids:
                 raise ValueError(f"Duplicate edge id in V2 investigation graph: {edge.id!r}")
             edge_ids.add(edge.id)
-            if edge.source not in node_ids or edge.target not in node_ids:
+            if edge.source not in nodes_by_id or edge.target not in nodes_by_id:
                 raise ValueError(
                     f"Dangling graph edge {edge.id!r}: endpoints ({edge.source!r}, {edge.target!r}) not in nodes"
                 )
+            src_node = nodes_by_id[edge.source]
+            dst_node = nodes_by_id[edge.target]
+
             if isinstance(edge, V2CorrelatedWithGraphEdge):
                 corr_edges.append(edge)
+                if edge.source != expected_center_node or edge.event_id != self.center_event_id:
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} source {edge.source!r} must equal center {expected_center_node!r}"
+                    )
+                if not isinstance(dst_node, V2FlowObservationGraphNode):
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} target {edge.target!r} must be a FlowObservation node"
+                    )
+                if edge.zeek_uid is not None and edge.zeek_uid != dst_node.zeek_uid:
+                    raise ValueError(
+                        f"CORRELATED_WITH edge {edge.id!r} zeek_uid {edge.zeek_uid!r} contradicts FlowObservation {dst_node.zeek_uid!r}"
+                    )
                 if edge.routing_domain_id.lower() != norm_domain:
                     raise ValueError(
                         f"Cross-domain CORRELATED_WITH edge {edge.id!r} ({edge.routing_domain_id!r}) leaked"
@@ -1366,6 +1432,77 @@ class V2AlertInvestigationGraphResponse(BaseModel):
                     raise ValueError(
                         f"Unverified edge {edge.id!r} ({edge.verification_status!r}) returned when include_unverified=false"
                     )
+                correlated_flow_ids.add(dst_node.id)
+            else:
+                role_key = (edge.source, edge.type)
+                if role_key in structural_roles_seen:
+                    raise ValueError(
+                        f"Duplicate structural relationship {edge.type!r} persisted on source {edge.source!r}"
+                    )
+                structural_roles_seen.add(role_key)
+
+                if edge.type in ("HAS_SOURCE", "HAS_DESTINATION"):
+                    if not isinstance(src_node, V2AlertEventGraphNode) or src_node.id != expected_center_node:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} source {edge.source!r} must be the centered AlertEvent"
+                        )
+                    if not isinstance(dst_node, V2IPAddressGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target {edge.target!r} must be an IPAddress node"
+                        )
+                    expected_ip = str(
+                        ipaddress.ip_address(src_node.src_ip if edge.type == "HAS_SOURCE" else src_node.dst_ip)
+                    )
+                    if dst_node.address != expected_ip:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target IP {dst_node.address!r} contradicts AlertEvent {expected_ip!r}"
+                        )
+                    connected_ip_ids.add(dst_node.id)
+                elif edge.type == "TRIGGERED_RULE":
+                    if not isinstance(src_node, V2AlertEventGraphNode) or src_node.id != expected_center_node:
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} source {edge.source!r} must be the centered AlertEvent"
+                        )
+                    if not isinstance(dst_node, V2AlertDefinitionGraphNode):
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} target {edge.target!r} must be an AlertDefinition node"
+                        )
+                    if dst_node.sid != src_node.sid:
+                        raise ValueError(
+                            f"TRIGGERED_RULE edge {edge.id!r} target SID {dst_node.sid!r} contradicts AlertEvent SID {src_node.sid!r}"
+                        )
+                    connected_rule_ids.add(dst_node.id)
+                elif edge.type in ("HAS_ORIGINATOR", "HAS_RESPONDER"):
+                    if not isinstance(src_node, V2FlowObservationGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} source {edge.source!r} must be a FlowObservation node"
+                        )
+                    if not isinstance(dst_node, V2IPAddressGraphNode):
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target {edge.target!r} must be an IPAddress node"
+                        )
+                    expected_ip = str(
+                        ipaddress.ip_address(src_node.src_ip if edge.type == "HAS_ORIGINATOR" else src_node.dst_ip)
+                    )
+                    if dst_node.address != expected_ip:
+                        raise ValueError(
+                            f"{edge.type} edge {edge.id!r} target IP {dst_node.address!r} contradicts FlowObservation {expected_ip!r}"
+                        )
+                    connected_ip_ids.add(dst_node.id)
+
+        for node in self.nodes:
+            if isinstance(node, V2FlowObservationGraphNode) and node.id not in correlated_flow_ids:
+                raise ValueError(
+                    f"Orphan FlowObservation node {node.id!r} is not connected by any CORRELATED_WITH edge"
+                )
+            if isinstance(node, V2IPAddressGraphNode) and node.id not in connected_ip_ids:
+                raise ValueError(
+                    f"Orphan IPAddress node {node.id!r} is not connected by any structural endpoint edge"
+                )
+            if isinstance(node, V2AlertDefinitionGraphNode) and node.id not in connected_rule_ids:
+                raise ValueError(
+                    f"Orphan AlertDefinition node {node.id!r} is not connected by a TRIGGERED_RULE edge"
+                )
 
         if len(corr_edges) != self.returned_correlations:
             raise ValueError(
@@ -1378,6 +1515,11 @@ class V2AlertInvestigationGraphResponse(BaseModel):
         if self.total_matching_correlations < self.returned_correlations:
             raise ValueError(
                 f"total_matching_correlations ({self.total_matching_correlations}) < returned_correlations ({self.returned_correlations})"
+            )
+        if self.has_more_correlations and self.returned_correlations < self.max_correlations:
+            raise ValueError(
+                f"has_more_correlations cannot be True when returned_correlations ({self.returned_correlations}) "
+                f"< max_correlations ({self.max_correlations})"
             )
         expected_has_more = self.total_matching_correlations > self.returned_correlations
         if self.has_more_correlations != expected_has_more:
