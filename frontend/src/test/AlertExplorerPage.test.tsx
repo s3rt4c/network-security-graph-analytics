@@ -693,4 +693,61 @@ describe('AlertExplorerPage Component', () => {
       await screen.findByText('No alert facts found matching current filters.')
     ).toBeInTheDocument();
   });
+
+  it('supports initialTab="suricata" without initial Legacy V1 fetches while preserving default Legacy V1 tab and keyboard navigation', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.startsWith('/api/v1/alert-events')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              items: [makeTriageItem({ signature: 'SYNTHETIC Direct Entry Probe' })],
+              total: 1,
+              limit: 50,
+              offset: 0,
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+      });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { rerender } = render(<AlertExplorerPage initialTab="suricata" />);
+
+    const suricataTab = screen.getByRole('tab', { name: 'Suricata Events' });
+    const legacyTab = screen.getByRole('tab', { name: 'Legacy Alert Facts' });
+    expect(suricataTab).toHaveAttribute('aria-selected', 'true');
+    expect(legacyTab).toHaveAttribute('aria-selected', 'false');
+    expect(await screen.findByText('SYNTHETIC Direct Entry Probe')).toBeInTheDocument();
+
+    const calledUrlsWithSuricataTab = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(calledUrlsWithSuricataTab.some((u) => u.startsWith('/api/v1/alert-events'))).toBe(true);
+    expect(calledUrlsWithSuricataTab.some((u) => /^\/api\/v1\/alerts(\?|$)/.test(u))).toBe(false);
+
+    // Keyboard tablist navigation continues working from direct-entry Suricata tab
+    fireEvent.keyDown(suricataTab, { key: 'ArrowLeft' });
+    expect(legacyTab).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('No alert facts found matching current filters.')).toBeInTheDocument();
+
+    fireEvent.keyDown(legacyTab, { key: 'End' });
+    expect(suricataTab).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(suricataTab, { key: 'Home' });
+    expect(legacyTab).toHaveAttribute('aria-selected', 'true');
+
+    // Fresh default mount without initialTab stays on Legacy Alert Facts and skips V2 Suricata fetch
+    fetchMock.mockClear();
+    rerender(<AlertExplorerPage key="default-mount" />);
+    expect(screen.getByRole('tab', { name: 'Legacy Alert Facts' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    await waitFor(() => {
+      const defaultUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+      expect(defaultUrls.some((u) => /^\/api\/v1\/alerts(\?|$)/.test(u))).toBe(true);
+      expect(defaultUrls.some((u) => u.startsWith('/api/v1/alert-events'))).toBe(false);
+    });
+  });
 });

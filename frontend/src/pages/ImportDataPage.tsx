@@ -684,8 +684,24 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({ onNavigate, onIm
               Replace Current Analysis
             </h3>
             <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', marginTop: '0.25rem', lineHeight: 1.5 }}>
-              Importing these files will replace the current analysis data. Previous data in the active analysis workspace will be removed only if the new dataset is successfully written.
+              Importing these files replaces the active analysis workspace. Previous data in the workspace will be removed only if the new dataset is successfully written.
             </p>
+          </div>
+
+          <div
+            className="warning-banner"
+            role="note"
+            data-testid="v1-import-v2-wipe-warning"
+          >
+            <strong>Cross-Mode Destructive Warning (Deletes V1 + V2 Data):</strong> This legacy V1
+            browser import executes a workspace-wide cleanup across the active Neo4j database.
+            Proceeding will also permanently delete any ingested V2 telemetry and correlation
+            evidence, including{' '}
+            <strong>
+              Zeek <code>FlowObservation</code>, Suricata <code>AlertEvent</code>,{' '}
+              <code>AlertDefinition</code>, and persisted <code>CORRELATED_WITH</code> relationships
+            </strong>
+            .
           </div>
 
           <label
@@ -705,7 +721,11 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({ onNavigate, onIm
               style={{ cursor: 'pointer', width: '16px', height: '16px' }}
               data-testid="replace-acknowledge-checkbox"
             />
-            <span>I understand that this import replaces the current analysis.</span>
+            <span>
+              I understand that this import replaces the current workspace and deletes existing V1
+              and V2 telemetry (including FlowObservation, AlertEvent, AlertDefinition, and
+              CORRELATED_WITH relationships).
+            </span>
           </label>
 
           {importError && (

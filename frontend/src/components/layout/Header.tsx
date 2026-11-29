@@ -66,15 +66,25 @@ export const Header: React.FC<HeaderProps> = ({
               fontFamily: 'var(--font-family-mono)',
             }}
           >
-            v1.2.1
+            V1 + V2
           </span>
         </div>
 
-        {/* Understated Status Indicators */}
-        <div
-          style={{ display: 'flex', alignItems: 'center', gap: '1rem', cursor: 'pointer' }}
+        {/* Accessible Connectivity Status Trigger */}
+        <button
+          type="button"
           onClick={onRetryHealth}
+          aria-label="Re-verify API and Neo4j connectivity"
           title="Click to re-verify connectivity"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '1rem',
+            padding: '0.2rem 0.45rem',
+            borderRadius: 'var(--radius-sm)',
+            backgroundColor: 'transparent',
+            border: '1px solid transparent',
+          }}
         >
           <StatusPill
             label={apiStatus === 'ok' ? 'API Liveness' : apiStatus === 'loading' ? 'API Checking...' : 'API Offline'}
@@ -86,7 +96,7 @@ export const Header: React.FC<HeaderProps> = ({
             status={dbStatus}
             onDark
           />
-        </div>
+        </button>
       </div>
 
       {/* Navigation Bar */}

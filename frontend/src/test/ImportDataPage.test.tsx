@@ -494,6 +494,13 @@ describe('ImportDataPage & Import Workflow Tests', () => {
     // 22. Not pre-checked
     expect(checkbox.checked).toBe(false);
 
+    // Explicit V2 telemetry deletion warning must appear BEFORE confirmation
+    const v2Warning = screen.getByTestId('v1-import-v2-wipe-warning');
+    expect(v2Warning).toHaveTextContent(/FlowObservation/i);
+    expect(v2Warning).toHaveTextContent(/AlertEvent/i);
+    expect(v2Warning).toHaveTextContent(/AlertDefinition/i);
+    expect(v2Warning).toHaveTextContent(/CORRELATED_WITH/i);
+
     // 23. Import & Analyze disabled before acknowledgement
     const importBtn = screen.getByRole('button', { name: /import & analyze/i });
     expect(importBtn).toBeDisabled();

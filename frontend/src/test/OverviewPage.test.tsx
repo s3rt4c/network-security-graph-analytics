@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { OverviewPage } from '../pages/OverviewPage';
+import { Header } from '../components/layout/Header';
+import { App } from '../App';
 
 describe('OverviewPage Component', () => {
   const originalFetch = globalThis.fetch;
@@ -102,6 +104,7 @@ describe('OverviewPage Component', () => {
     expect(screen.getByText('Security Alert Facts')).toBeInTheDocument();
     expect(screen.getByText('L3 Communications')).toBeInTheDocument();
     expect(screen.getByText('Traffic / Alert Correlations')).toBeInTheDocument();
+    expect(screen.getByText('V2 Zeek–Suricata Investigation')).toBeInTheDocument();
 
     // Check Traffic Analytics section
     expect(screen.getByText('Traffic Analytics & Volume Metrics')).toBeInTheDocument();
@@ -112,5 +115,246 @@ describe('OverviewPage Component', () => {
 
     // Confirm that "Correlated Pairs" is NOT used
     expect(screen.queryByText(/Correlated Pairs/i)).not.toBeInTheDocument();
+  });
+
+  it('displays V2 counts losslessly on V2-only workspaces, handles 503 independently, and navigates directly to V2 tabs', async () => {
+    let failV2 = false;
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/v1/alert-events')) {
+        if (failV2) {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            json: () => Promise.resolve({ detail: 'Database service unavailable' }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: '9007199254740999', limit: 1, offset: 0 }),
+        });
+      }
+      if (url.includes('/api/v1/correlations/alert-flows')) {
+        if (failV2) {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            json: () => Promise.resolve({ detail: 'Database service unavailable' }),
+          });
+        }
+        if (url.includes('include_unverified=true')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ items: [], total: '9007199254740995', limit: 1, offset: 0 }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: '9007199254740992', limit: 1, offset: 0 }),
+        });
+      }
+      if (url.includes('/api/v1/network/analytics/summary')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              traffic_metrics_mode: 'none',
+              total_communication_aggregates: 0,
+              enriched_communication_aggregates: 0,
+              basic_communication_aggregates: 0,
+              total_observed_packets: null,
+              total_observed_bytes: null,
+              first_observed: null,
+              last_observed: null,
+              protocol_distribution: [],
+              destination_port_distribution: [],
+              top_fan_out: [],
+              top_fan_in: [],
+            }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 0, limit: 1, offset: 0 }) });
+    }) as unknown as typeof fetch;
+
+    const onNavigateMock = vi.fn();
+    const { unmount: unmountFirst } = render(<OverviewPage onNavigate={onNavigateMock} />);
+
+    // Exact large SafeCount values and BigInt difference (9007199254740995 - 9007199254740992 = 3)
+    await waitFor(() => {
+      expect(screen.getByTestId('v2-overview-alert-events-count')).toHaveTextContent(
+        '9007199254740999'
+      );
+      expect(screen.getByTestId('v2-overview-verified-correlations-count')).toHaveTextContent(
+        '9007199254740992'
+      );
+      expect(screen.getByTestId('v2-overview-unverified-correlations-count')).toHaveTextContent('3');
+    });
+
+    // Direct V2 navigation actions
+    fireEvent.click(screen.getByRole('button', { name: /Open Suricata Events/i }));
+    expect(onNavigateMock).toHaveBeenCalledWith('alerts', { alertTab: 'suricata' });
+
+    fireEvent.click(screen.getByRole('button', { name: /Open Alert–Flow Correlations/i }));
+    expect(onNavigateMock).toHaveBeenCalledWith('correlations', { correlationTab: 'v2' });
+
+    // Confirm V2 503 error degrades independently without breaking V1 Overview rendering
+    unmountFirst();
+    failV2 = true;
+    const { unmount } = render(<OverviewPage onNavigate={onNavigateMock} />);
+    await waitFor(() => {
+      expect(screen.getByText(/V2 telemetry summary unavailable/i)).toBeInTheDocument();
+      expect(screen.getByText('Traffic Analytics & Volume Metrics')).toBeInTheDocument();
+    });
+
+    // Retry V2 Summary recovers cleanly
+    failV2 = false;
+    fireEvent.click(screen.getByRole('button', { name: /Retry V2 Summary/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/V2 telemetry summary unavailable/i)).not.toBeInTheDocument();
+    });
+    unmount();
+  });
+
+  it('prevents stale async V2 Overview responses from overwriting newer retry state', async () => {
+    let callBatch = 0;
+    let resolveSlowFirstAlerts!: (value: unknown) => void;
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/v1/alert-events')) {
+        callBatch += 1;
+        if (callBatch === 1) {
+          return new Promise((resolve) => {
+            resolveSlowFirstAlerts = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 42, limit: 1, offset: 0 }),
+        });
+      }
+      if (url.includes('/api/v1/correlations/alert-flows')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: callBatch === 1 ? 999 : 5, limit: 1, offset: 0 }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 0 }) });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<OverviewPage onNavigate={vi.fn()} />);
+
+    // Unmount before slow first call resolves -> late resolution must be ignored cleanly
+    unmount();
+    resolveSlowFirstAlerts({
+      ok: true,
+      json: () => Promise.resolve({ items: [], total: 999, limit: 1, offset: 0 }),
+    });
+
+    render(<OverviewPage onNavigate={vi.fn()} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('v2-overview-alert-events-count')).toHaveTextContent('42');
+    });
+  });
+
+  it('provides accessible Header status retry button without v1.2.1 badge and preserves V1 defaults across repeated App navigation', async () => {
+    const onRetryHealth = vi.fn();
+    const { unmount } = render(
+      <Header
+        activeView="overview"
+        onViewChange={vi.fn()}
+        apiStatus="ok"
+        dbStatus="ready"
+        onRetryHealth={onRetryHealth}
+      />
+    );
+
+    expect(screen.queryByText('v1.2.1')).not.toBeInTheDocument();
+    expect(screen.getByText('V1 + V2')).toBeInTheDocument();
+    const statusBtn = screen.getByRole('button', {
+      name: /Re-verify API and Neo4j connectivity/i,
+    });
+    expect(statusBtn.tagName).toBe('BUTTON');
+    fireEvent.click(statusBtn);
+    expect(onRetryHealth).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // Full App navigation test: Overview V2 buttons -> V2 tabs; Header -> Legacy V1 defaults
+    const originalScrollTo = window.scrollTo;
+    window.scrollTo = vi.fn();
+    try {
+      const fetchSpy = vi.fn().mockImplementation((url: string) => {
+        if (url.includes('/health')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ status: 'ok', app: 'Network Traffic Analysis' }) });
+        }
+        if (url.includes('/ready')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ status: 'ready', database: 'connected' }) });
+        }
+        if (url.includes('/api/v1/alert-events')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 7, limit: 1, offset: 0 }) });
+        }
+        if (url.includes('/api/v1/correlations/alert-flows')) {
+          if (url.includes('include_unverified=true')) {
+            return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 4, limit: 1, offset: 0 }) });
+          }
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 3, limit: 1, offset: 0 }) });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }) });
+      });
+      globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+      render(<App />);
+      await waitFor(() => {
+        expect(screen.getByTestId('v2-overview-alert-events-count')).toHaveTextContent('7');
+      });
+
+      // Click Open Suricata Events -> lands on V2 Suricata Events tab
+      fireEvent.click(screen.getByRole('button', { name: /Open Suricata Events/i }));
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: 'Suricata Events' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+      });
+
+      // Click Header Alert Explorer -> resets to Legacy Alert Facts default!
+      fireEvent.click(screen.getByRole('button', { name: 'Alert Explorer' }));
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: 'Legacy Alert Facts' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+      });
+
+      // Return to Overview, then click Open Alert-Flow Correlations -> lands on V2 tab
+      fireEvent.click(screen.getByRole('button', { name: 'Overview' }));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Open Alert–Flow Correlations/i })).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Open Alert–Flow Correlations/i }));
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: 'Alert–Flow Correlations' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+      });
+
+      // Click Header Correlations -> resets to Legacy Correlations default!
+      fireEvent.click(screen.getByRole('button', { name: 'Correlations' }));
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: 'Legacy Correlations' })).toHaveAttribute(
+          'aria-selected',
+          'true'
+        );
+      });
+
+      // Verify zero non-GET requests were issued across all navigation
+      const methods = fetchSpy.mock.calls.map(([, opts]) =>
+        ((opts as RequestInit | undefined)?.method ?? 'GET').toUpperCase()
+      );
+      expect(methods.every((m) => m === 'GET')).toBe(true);
+    } finally {
+      window.scrollTo = originalScrollTo;
+    }
   });
 });

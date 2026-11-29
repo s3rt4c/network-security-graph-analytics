@@ -6,26 +6,28 @@ import { PriorityBadge, Tag } from '../components/common/Badge';
 import { Pagination } from '../components/common/Pagination';
 import { Skeleton } from '../components/common/Skeleton';
 import { AlertFlowCorrelationsView } from '../components/correlations/AlertFlowCorrelationsView';
+import type { NavigationContext } from '../App';
 import type { ActiveView } from '../components/layout/Header';
 
-type CorrelationTab = 'legacy' | 'v2';
+export type CorrelationTab = 'legacy' | 'v2';
 
 interface CorrelationsPageProps {
-  onNavigate?: (
-    view: ActiveView,
-    context?: { centerIp?: string; sourceIp?: string; targetIp?: string }
-  ) => void;
+  initialTab?: CorrelationTab;
+  onNavigate?: (view: ActiveView, context?: NavigationContext) => void;
 }
 
-export const CorrelationsPage: React.FC<CorrelationsPageProps> = ({ onNavigate }) => {
-  const [activeTab, setActiveTab] = useState<CorrelationTab>('legacy');
+export const CorrelationsPage: React.FC<CorrelationsPageProps> = ({
+  initialTab = 'legacy',
+  onNavigate,
+}) => {
+  const [activeTab, setActiveTab] = useState<CorrelationTab>(initialTab);
 
   // Legacy V1 traffic–alert correlation state (isolated from V2 view)
   const [correlations, setCorrelations] = useState<TrafficAlertCorrelationResponse[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [offset, setOffset] = useState<number>(0);
   const [limit] = useState<number>(50);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(initialTab === 'legacy');
   const [error, setError] = useState<string | null>(null);
 
   const legacyTabRef = useRef<HTMLButtonElement>(null);

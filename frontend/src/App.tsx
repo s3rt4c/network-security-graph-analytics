@@ -9,6 +9,14 @@ import { CorrelationsPage } from './pages/CorrelationsPage';
 import { PathFinderPage } from './pages/PathFinderPage';
 import { ImportDataPage } from './pages/ImportDataPage';
 
+export interface NavigationContext {
+  centerIp?: string;
+  sourceIp?: string;
+  targetIp?: string;
+  alertTab?: 'legacy' | 'suricata';
+  correlationTab?: 'legacy' | 'v2';
+}
+
 export const App: React.FC = () => {
   const [activeView, setActiveView] = useState<ActiveView>('overview');
 
@@ -20,6 +28,14 @@ export const App: React.FC = () => {
   const [centerIp, setCenterIp] = useState<string | null>(null);
   const [pathSourceIp, setPathSourceIp] = useState<string | null>(null);
   const [pathTargetIp, setPathTargetIp] = useState<string | null>(null);
+  const [alertTabIntent, setAlertTabIntent] = useState<{
+    tab: 'legacy' | 'suricata';
+    nonce: number;
+  }>({ tab: 'legacy', nonce: 0 });
+  const [correlationTabIntent, setCorrelationTabIntent] = useState<{
+    tab: 'legacy' | 'v2';
+    nonce: number;
+  }>({ tab: 'legacy', nonce: 0 });
 
   // Check system health and readiness
   const checkHealth = useCallback(() => {
@@ -52,16 +68,35 @@ export const App: React.FC = () => {
     setCenterIp(null);
     setPathSourceIp(null);
     setPathTargetIp(null);
+    setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
   };
 
-  // Unified navigation handler
-  const handleNavigate = (
-    view: ActiveView,
-    context?: { centerIp?: string; sourceIp?: string; targetIp?: string }
-  ) => {
+  // Top-level Header navigation preserves legacy V1 default sub-tabs
+  const handleHeaderViewChange = (view: ActiveView) => {
+    if (view === 'alerts') {
+      setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    }
+    if (view === 'correlations') {
+      setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    }
+    setActiveView(view);
+  };
+
+  // Unified navigation handler supporting explicit V2 tab launch intents
+  const handleNavigate = (view: ActiveView, context?: NavigationContext) => {
     if (context?.centerIp) setCenterIp(context.centerIp);
     if (context?.sourceIp) setPathSourceIp(context.sourceIp);
     if (context?.targetIp) setPathTargetIp(context.targetIp);
+    if (view === 'alerts') {
+      setAlertTabIntent((prev) => ({ tab: context?.alertTab ?? 'legacy', nonce: prev.nonce + 1 }));
+    }
+    if (view === 'correlations') {
+      setCorrelationTabIntent((prev) => ({
+        tab: context?.correlationTab ?? 'legacy',
+        nonce: prev.nonce + 1,
+      }));
+    }
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -70,7 +105,7 @@ export const App: React.FC = () => {
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', backgroundColor: 'var(--bg-app)' }}>
       <Header
         activeView={activeView}
-        onViewChange={setActiveView}
+        onViewChange={handleHeaderViewChange}
         apiStatus={apiStatus}
         dbStatus={dbStatus}
         onRetryHealth={checkHealth}
@@ -110,8 +145,20 @@ export const App: React.FC = () => {
             onNavigate={handleNavigate}
           />
         )}
-        {activeView === 'alerts' && <AlertExplorerPage onNavigate={handleNavigate} />}
-        {activeView === 'correlations' && <CorrelationsPage onNavigate={handleNavigate} />}
+        {activeView === 'alerts' && (
+          <AlertExplorerPage
+            key={alertTabIntent.nonce}
+            initialTab={alertTabIntent.tab}
+            onNavigate={handleNavigate}
+          />
+        )}
+        {activeView === 'correlations' && (
+          <CorrelationsPage
+            key={correlationTabIntent.nonce}
+            initialTab={correlationTabIntent.tab}
+            onNavigate={handleNavigate}
+          />
+        )}
         {activeView === 'path' && (
           <PathFinderPage
             initialSourceIp={pathSourceIp}

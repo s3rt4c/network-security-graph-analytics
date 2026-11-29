@@ -49,18 +49,25 @@ if str(_REPO_ROOT) not in sys.path:
 
 from src.correlation import CorrelationPolicy
 from src.graph.schema import ensure_schema
-from src.ingestion.suricata_eve_parser import parse_suricata_eve_alert_file
 from src.ingestion.v2_models import format_canonical_decimal
-from src.ingestion.zeek_conn_parser import parse_zeek_conn_file
+from src.services.v2_demo_helpers import (
+    ALLOWED_NEO4J_SCHEMES as _ALLOWED_NEO4J_SCHEMES,
+    DEMO_BRANCH_DOMAIN as _BRANCH_DOMAIN,
+    DEMO_CORP_DOMAIN as _CORP_DOMAIN,
+    DEMO_DIR as _DEMO_DIR,
+    DEMO_DOMAINS,
+    DEMO_RULESET_NS as _DEMO_RULESET_NS,
+    LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
+    assert_database_is_empty as _shared_assert_database_is_empty,
+    cleanup_owned_entities as _shared_cleanup_owned_entities,
+    precompute_demo_entity_ids as _shared_precompute_demo_entity_ids,
+    require_disposable_neo4j_env as _shared_require_disposable_neo4j_env,
+    snapshot_full_disposable_graph as _shared_snapshot_full_disposable_graph,
+    validate_disposable_neo4j_uri as _shared_validate_disposable_neo4j_uri,
+)
 
-_DEMO_DIR = _REPO_ROOT / "tests" / "fixtures" / "demo_v2"
-_CORP_DOMAIN = "demo-v2-corp"
-_BRANCH_DOMAIN = "demo-v2-branch"
-_DEMO_DOMAINS = [_CORP_DOMAIN, _BRANCH_DOMAIN]
-_DEMO_RULESET_NS = "demo-v2-rules"
+_DEMO_DOMAINS = list(DEMO_DOMAINS)
 
-_ALLOWED_NEO4J_SCHEMES = frozenset({"bolt", "neo4j", "bolt+s", "bolt+ssc", "neo4j+s", "neo4j+ssc"})
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _API_HOST = "127.0.0.1"
 _API_PORT = 8000
 _VITE_HOST = "127.0.0.1"
@@ -69,70 +76,17 @@ _ALLOWED_BROWSER_NETLOCS = frozenset({f"{_VITE_HOST}:{_VITE_PORT}", f"{_API_HOST
 
 
 def validate_disposable_neo4j_uri(uri: str) -> str:
-    """Validate that a Neo4j URI targets only a local loopback disposable endpoint.
-
-    Never assumes a URI is disposable merely because its hostname contains 'test' or 'demo'.
-    """
-    if not isinstance(uri, str) or not uri.strip():
-        raise RuntimeError("NEO4J_TEST_URI must be a non-empty Bolt/Neo4j URI.")
-    cleaned = uri.strip()
-    parsed = urlparse(cleaned)
-
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in _ALLOWED_NEO4J_SCHEMES:
-        raise RuntimeError(
-            f"Refusing to run against unsupported NEO4J_TEST_URI scheme {parsed.scheme!r}. "
-            f"Allowed schemes: {sorted(_ALLOWED_NEO4J_SCHEMES)}."
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise RuntimeError(
-            "Refusing NEO4J_TEST_URI with embedded credentials; pass credentials via "
-            "NEO4J_TEST_USERNAME and NEO4J_TEST_PASSWORD."
-        )
-    host = (parsed.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
-        raise RuntimeError(
-            f"Refusing to run destructive smoke validation against non-loopback Neo4j host "
-            f"{parsed.hostname!r} (URI: {cleaned!r}). Only local disposable loopback hosts "
-            f"{sorted(_LOOPBACK_HOSTS)} are permitted."
-        )
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise RuntimeError(f"Invalid port in NEO4J_TEST_URI {cleaned!r}: {exc}") from exc
-    if port is not None and not (1 <= port <= 65535):
-        raise RuntimeError(f"Out-of-range port in NEO4J_TEST_URI {cleaned!r}: {port}")
-
-    return cleaned
+    """Validate that a Neo4j URI targets only a local loopback disposable endpoint."""
+    return _shared_validate_disposable_neo4j_uri(uri)
 
 
 def _require_disposable_neo4j_env() -> Dict[str, str]:
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        raise RuntimeError(
-            "Refusing to run: set RUN_NEO4J_INTEGRATION=1 to confirm disposable Neo4j target."
-        )
-    uri = os.environ.get("NEO4J_TEST_URI")
-    username = os.environ.get("NEO4J_TEST_USERNAME")
-    password = os.environ.get("NEO4J_TEST_PASSWORD")
-    if not uri or not username or not password:
-        raise RuntimeError(
-            "NEO4J_TEST_URI, NEO4J_TEST_USERNAME, and NEO4J_TEST_PASSWORD must all be set."
-        )
-    validated_uri = validate_disposable_neo4j_uri(uri)
-    return {"uri": validated_uri, "username": username, "password": password}
+    return _shared_require_disposable_neo4j_env()
 
 
 def _assert_database_is_empty(driver) -> None:
     """Fail closed if the target Neo4j database already contains any nodes."""
-    with driver.session() as session:
-        rec = session.run("MATCH (n) RETURN count(n) AS total_nodes").single()
-        total_nodes = int(rec["total_nodes"]) if rec is not None else 0
-    if total_nodes != 0:
-        raise RuntimeError(
-            f"Refusing to run browser smoke validation against non-empty Neo4j database "
-            f"({total_nodes} existing node(s) found). Start a fresh disposable container "
-            "(e.g. `docker compose down && docker compose up -d neo4j-test`) before running."
-        )
+    _shared_assert_database_is_empty(driver)
 
 
 def _assert_port_available(host: str, port: int) -> None:
@@ -160,63 +114,7 @@ def _assert_port_available(host: str, port: int) -> None:
 
 def _precompute_demo_entity_ids() -> Dict[str, Any]:
     """Parse fixtures upfront with real parsers to obtain exact deterministic owned entity IDs."""
-    corp_flows, _ = parse_zeek_conn_file(
-        _DEMO_DIR / "corp_conn.log.jsonl",
-        sensor_id="zeek-demo-01",
-        routing_domain_id=_CORP_DOMAIN,
-        source_provenance="phase4e-corp-zeek",
-    )
-    branch_flows, _ = parse_zeek_conn_file(
-        _DEMO_DIR / "branch_conn.log.jsonl",
-        sensor_id="zeek-branch-01",
-        routing_domain_id=_BRANCH_DOMAIN,
-        source_provenance="phase4e-branch-zeek",
-    )
-    rival_flows, _ = parse_zeek_conn_file(
-        _DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
-        sensor_id="zeek-demo-01",
-        routing_domain_id=_CORP_DOMAIN,
-        source_provenance="phase4e-corp-rival-zeek",
-    )
-    corp_alerts, _ = parse_suricata_eve_alert_file(
-        _DEMO_DIR / "corp_eve.jsonl",
-        sensor_id="suricata-demo-01",
-        ruleset_namespace=_DEMO_RULESET_NS,
-        log_source_id="corp-eve-demo-01",
-        routing_domain_id=_CORP_DOMAIN,
-        source_provenance="phase4e-corp-eve",
-    )
-    branch_alerts, _ = parse_suricata_eve_alert_file(
-        _DEMO_DIR / "branch_eve.jsonl",
-        sensor_id="suricata-branch-01",
-        ruleset_namespace=_DEMO_RULESET_NS,
-        log_source_id="branch-eve-demo-01",
-        routing_domain_id=_BRANCH_DOMAIN,
-        source_provenance="phase4e-branch-eve",
-    )
-
-    all_flows = corp_flows + branch_flows + rival_flows
-    all_alerts = corp_alerts + branch_alerts
-
-    scoped_ids: Set[str] = set()
-    for flow in all_flows:
-        scoped_ids.add(flow.src_scoped_id)
-        scoped_ids.add(flow.dst_scoped_id)
-    for alert in all_alerts:
-        scoped_ids.add(alert.src_scoped_id)
-        scoped_ids.add(alert.dst_scoped_id)
-
-    return {
-        "corp_flows": corp_flows,
-        "branch_flows": branch_flows,
-        "corp_alerts": corp_alerts,
-        "branch_alerts": branch_alerts,
-        "event_ids": sorted({a.event_id for a in all_alerts}),
-        "obs_ids": sorted({f.observation_id for f in all_flows}),
-        "def_ids": sorted({a.alert_definition_id for a in all_alerts}),
-        "scoped_ids": sorted(scoped_ids),
-        "domain_ids": sorted(_DEMO_DOMAINS),
-    }
+    return _shared_precompute_demo_entity_ids(demo_dir=_DEMO_DIR)
 
 
 def _cleanup_owned_entities(
@@ -229,114 +127,19 @@ def _cleanup_owned_entities(
     domain_ids: Iterable[str],
 ) -> None:
     """Remove ONLY exact entities owned by this smoke run, preserving any unrelated relationships."""
-    e_list = list(event_ids)
-    o_list = list(obs_ids)
-    d_list = list(def_ids)
-    s_list = list(scoped_ids)
-    dom_list = list(domain_ids)
-
-    with driver.session() as session:
-        if e_list:
-            session.run(
-                "MATCH (ae:AlertEvent) WHERE ae.event_id IN $eids DETACH DELETE ae",
-                eids=e_list,
-            ).consume()
-        if o_list:
-            session.run(
-                "MATCH (fo:FlowObservation) WHERE fo.observation_id IN $oids DETACH DELETE fo",
-                oids=o_list,
-            ).consume()
-        if d_list:
-            session.run(
-                "MATCH (ad:AlertDefinition) WHERE ad.definition_id IN $dids "
-                "AND NOT (()-[:TRIGGERED_RULE]->(ad)) DETACH DELETE ad",
-                dids=d_list,
-            ).consume()
-        if s_list:
-            session.run(
-                "MATCH (ip:IPAddress) WHERE ip.scoped_id IN $sids "
-                "OPTIONAL MATCH (ip)-[r]-() WHERE type(r) <> 'IN_DOMAIN' "
-                "WITH ip, count(r) AS other_rels "
-                "WHERE other_rels = 0 "
-                "DETACH DELETE ip",
-                sids=s_list,
-            ).consume()
-        if dom_list:
-            session.run(
-                "MATCH (rd:RoutingDomain) WHERE rd.domain_id IN $doms "
-                "OPTIONAL MATCH (rd)-[r]-() "
-                "WITH rd, count(r) AS rels "
-                "WHERE rels = 0 "
-                "DELETE rd",
-                doms=dom_list,
-            ).consume()
+    _shared_cleanup_owned_entities(
+        driver,
+        event_ids=event_ids,
+        obs_ids=obs_ids,
+        def_ids=def_ids,
+        scoped_ids=scoped_ids,
+        domain_ids=domain_ids,
+    )
 
 
 def _snapshot_full_disposable_graph(driver) -> Dict[str, Any]:
-    """Capture global label/rel counts, demo entity digests, CORRELATED_WITH props, and schema.
-
-    Because the browser smoke validates exclusive empty disposable database ownership
-    prior to seeding, comparing this snapshot before and after Chromium interaction
-    detects mutations across any label, relationship type, demo entity digest,
-    correlation edge property, or schema object.
-    """
-    with driver.session() as session:
-        label_counts = sorted(
-            (tuple(sorted(rec["lbls"])), int(rec["cnt"]))
-            for rec in session.run(
-                "MATCH (n) RETURN labels(n) AS lbls, count(n) AS cnt"
-            )
-        )
-        rel_counts = sorted(
-            (str(rec["rel_type"]), int(rec["cnt"]))
-            for rec in session.run(
-                "MATCH ()-[r]->() RETURN type(r) AS rel_type, count(r) AS cnt"
-            )
-        )
-        alert_digests = [
-            (str(rec["eid"]), rec["digest"])
-            for rec in session.run(
-                "MATCH (ae:AlertEvent) WHERE ae.routing_domain_id IN $doms "
-                "RETURN ae.event_id AS eid, ae.payload_digest AS digest "
-                "ORDER BY ae.event_id ASC",
-                doms=_DEMO_DOMAINS,
-            )
-        ]
-        flow_digests = [
-            (str(rec["oid"]), rec["digest"])
-            for rec in session.run(
-                "MATCH (fo:FlowObservation) WHERE fo.routing_domain_id IN $doms "
-                "RETURN fo.observation_id AS oid, fo.payload_digest AS digest "
-                "ORDER BY fo.observation_id ASC",
-                doms=_DEMO_DOMAINS,
-            )
-        ]
-        edges = [
-            (str(rec["eid"]), str(rec["oid"]), dict(rec["props"]))
-            for rec in session.run(
-                "MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo:FlowObservation) "
-                "WHERE ae.routing_domain_id IN $doms "
-                "RETURN ae.event_id AS eid, fo.observation_id AS oid, properties(r) AS props "
-                "ORDER BY ae.event_id ASC, fo.observation_id ASC",
-                doms=_DEMO_DOMAINS,
-            )
-        ]
-        constraints = sorted(
-            str(rec["name"]) for rec in session.run("SHOW CONSTRAINTS YIELD name")
-        )
-        indexes = sorted(
-            str(rec["name"]) for rec in session.run("SHOW INDEXES YIELD name")
-        )
-
-        return {
-            "label_counts": label_counts,
-            "rel_counts": rel_counts,
-            "alert_digests": alert_digests,
-            "flow_digests": flow_digests,
-            "edges": edges,
-            "constraints": constraints,
-            "indexes": indexes,
-        }
+    """Capture global label/rel counts, demo entity digests, CORRELATED_WITH props, and schema."""
+    return _shared_snapshot_full_disposable_graph(driver, domains=_DEMO_DOMAINS)
 
 
 def _run_cli(args: List[str], env: Dict[str, str]) -> None:
@@ -719,15 +522,104 @@ def run_browser_smoke() -> None:
 
                 # Vite dev server keeps an open HMR WebSocket, so use domcontentloaded
                 # and wait directly on rendered UI indicators rather than networkidle.
-                page.goto(
-                    f"http://{_VITE_HOST}:{_VITE_PORT}/",
-                    wait_until="domcontentloaded",
-                    timeout=30000,
-                )
+                observed_overview_payloads: List[Tuple[str, Dict[str, Any]]] = []
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["1"]
+                    and parse_qs(urlparse(r.url).query).get("offset") == ["0"],
+                    timeout=20000,
+                ) as ov_alerts_resp_info, page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/correlations/alert-flows"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["1"]
+                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["false"],
+                    timeout=20000,
+                ) as ov_ver_resp_info, page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/correlations/alert-flows"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["1"]
+                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["true"],
+                    timeout=20000,
+                ) as ov_all_resp_info:
+                    page.goto(
+                        f"http://{_VITE_HOST}:{_VITE_PORT}/",
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
                 page.get_by_text("API Liveness").wait_for(timeout=20000)
                 page.get_by_text("Neo4j Connected").wait_for(timeout=20000)
 
-                # Open Correlations view -> Legacy Correlations tab default
+                ov_alerts_resp = ov_alerts_resp_info.value
+                ov_ver_resp = ov_ver_resp_info.value
+                ov_all_resp = ov_all_resp_info.value
+                assert ov_alerts_resp.status == 200
+                assert ov_ver_resp.status == 200
+                assert ov_all_resp.status == 200
+                observed_overview_payloads.append((ov_alerts_resp.url, ov_alerts_resp.json()))
+                observed_overview_payloads.append((ov_ver_resp.url, ov_ver_resp.json()))
+                observed_overview_payloads.append((ov_all_resp.url, ov_all_resp.json()))
+                assert observed_overview_payloads[0][1].get("total") == 7
+                assert observed_overview_payloads[1][1].get("total") == 3
+                assert observed_overview_payloads[2][1].get("total") == 4
+
+                # Phase 5A: Verify Overview V2 summary counts & direct V2 navigation
+                page.get_by_role("heading", name="V2 Zeek–Suricata Investigation").wait_for(
+                    timeout=15000
+                )
+                page.get_by_test_id("v2-overview-alert-events-count").get_by_text(
+                    "7", exact=True
+                ).wait_for(timeout=10000)
+                page.get_by_test_id("v2-overview-verified-correlations-count").get_by_text(
+                    "3", exact=True
+                ).wait_for(timeout=10000)
+                page.get_by_test_id("v2-overview-unverified-correlations-count").get_by_text(
+                    "1", exact=True
+                ).wait_for(timeout=10000)
+
+                # Direct Overview -> Suricata Events (lands straight on V2 Suricata Events tab)
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["50"],
+                    timeout=15000,
+                ) as direct_suri_resp_info:
+                    page.get_by_role("button", name="Open Suricata Events").click()
+                assert direct_suri_resp_info.value.status == 200
+                assert (
+                    page.get_by_role("tab", name="Suricata Events").get_attribute("aria-selected")
+                    == "true"
+                )
+                page.get_by_role("table", name="Suricata AlertEvents").get_by_text(
+                    "SYNTHETIC Demo Strong Match TLS Observation"
+                ).wait_for(timeout=10000)
+
+                # Return to Overview -> Direct Overview -> Alert-Flow Correlations (V2 tab)
+                page.get_by_role("button", name="Overview", exact=True).click()
+                page.get_by_role("heading", name="V2 Zeek–Suricata Investigation").wait_for(
+                    timeout=10000
+                )
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/correlations/alert-flows"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["50"]
+                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["false"],
+                    timeout=15000,
+                ) as direct_corr_resp_info:
+                    page.get_by_role("button", name="Open Alert–Flow Correlations").click()
+                assert direct_corr_resp_info.value.status == 200
+                assert (
+                    page.get_by_role("tab", name="Alert–Flow Correlations").get_attribute(
+                        "aria-selected"
+                    )
+                    == "true"
+                )
+                page.get_by_role("table", name="Persisted alert-flow correlations").get_by_text(
+                    "CDemoCorpStrong01"
+                ).wait_for(timeout=10000)
+
+                # Return to Overview, then verify top-level Header navigation preserves Legacy V1 defaults
+                page.get_by_role("button", name="Overview", exact=True).click()
+                page.get_by_role("heading", name="V2 Zeek–Suricata Investigation").wait_for(
+                    timeout=10000
+                )
+
+                # Open Correlations view via Header -> Legacy Correlations tab default
                 page.get_by_role("button", name="Correlations").click()
                 legacy_tab = page.get_by_role("tab", name="Legacy Correlations")
                 legacy_tab.wait_for(timeout=10000)
