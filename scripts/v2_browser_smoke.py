@@ -620,7 +620,7 @@ def run_browser_smoke() -> None:
                 )
 
                 # Open Correlations view via Header -> Legacy Correlations tab default
-                page.get_by_role("button", name="Correlations").click()
+                page.get_by_role("button", name="Correlations", exact=True).click()
                 legacy_tab = page.get_by_role("tab", name="Legacy Correlations")
                 legacy_tab.wait_for(timeout=10000)
                 assert legacy_tab.get_attribute("aria-selected") == "true"
@@ -789,7 +789,7 @@ def run_browser_smoke() -> None:
                 page.get_by_text("Legacy V1 Correlation Notice:").wait_for(timeout=10000)
 
                 # Phase 4F.2: Navigate to Alert Explorer -> verify Legacy Alert Facts default & V2 Suricata Events triage
-                page.get_by_role("button", name="Alert Explorer").click()
+                page.get_by_role("button", name="Alert Explorer", exact=True).click()
                 legacy_alerts_tab = page.get_by_role("tab", name="Legacy Alert Facts")
                 legacy_alerts_tab.wait_for(timeout=10000)
                 assert legacy_alerts_tab.get_attribute("aria-selected") == "true"
