@@ -2034,7 +2034,7 @@ def test_e2e_08_v2_alert_investigation_graph_live_neo4j(
             assert ef_inc_body["hidden_unverified_correlations"] == 0
             corr_ef = next(e for e in ef_inc_body["edges"] if e["type"] == "CORRELATED_WITH")
             assert corr_ef["verification_status"] == "unverified_incomplete"
-            assert corr_ef["last_incomplete_reason"] == "CANDIDATE_CAP_EXCEEDED"
+            assert corr_ef["last_incomplete_reason"] == "CANDIDATE_SET_TRUNCATED"
 
             # 3. Unlinked Scenario B AlertEvent renders endpoints & rule with 0 FlowObservations
             res_b = client.get(
