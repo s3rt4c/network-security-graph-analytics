@@ -20,7 +20,7 @@ Synthetic Zeek conn.log JSONL + Suricata EVE JSONL (tests/fixtures/demo_v2/)
 > **Scope Clarification:** `scripts/v2_demo.py` provides **one-command V2 dataset preparation** (`seed`, `status`, `cleanup`) against a disposable local Neo4j container using the real ingestion and correlation services. Starting the Neo4j Docker container, the FastAPI backend (`uvicorn`), and the Vite frontend dev server (`npm run dev`) remain separate explicit commands.
 >
 > **Strict Separation from Legacy V1 Quick Demo:**
-> The top-level [README Quick Demo](../README.md#quick-demo-with-synthetic-samples) uses legacy **V1** traffic TSV (`data/samples/sample_traffic_enriched.tsv`) + Snort alert-fact JSON (`data/samples/sample_alerts.json`) + browser **Import Data**. Browser **Import Data** does **not** ingest V2 Zeek `conn.log` JSONL or Suricata EVE JSONL logs—and running V1 browser workspace replacement deletes all active V1 **and** V2 nodes (`FlowObservation`, `AlertEvent`, `AlertDefinition`, `CORRELATED_WITH`) in Neo4j. Use the V2 demo CLI or V2 CLI services documented below for Zeek and Suricata workflows.
+> The [Legacy V1 Capabilities](../README.md#legacy-v1-capabilities) workflow uses legacy **V1** traffic TSV (`data/samples/sample_traffic_enriched.tsv`) + Snort alert-fact JSON (`data/samples/sample_alerts.json`) + browser **Import Data**. Browser **Import Data** does **not** ingest V2 Zeek `conn.log` JSONL or Suricata EVE JSONL logs—and running V1 browser workspace replacement deletes all active V1 **and** V2 nodes (`FlowObservation`, `AlertEvent`, `AlertDefinition`, `CORRELATED_WITH`) in Neo4j. Use the V2 demo CLI or V2 CLI services documented below for Zeek and Suricata workflows.
 
 ---
 

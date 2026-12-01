@@ -2,7 +2,7 @@
 
 # Application Architecture & System Design
 
-This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Traffic & Security Alert Analysis** platform.
+This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics + V2 Zeek–Suricata correlation and investigation).
 
 ---
 
@@ -51,6 +51,15 @@ D. Streaming Suricata Ingestion (python -m src.services.suricata_ingestion)
      - Bounded per-batch UNWIND persistence (write_suricata_alert_events)
      - Immutable :AlertEvent + static :AlertDefinition (:TRIGGERED_RULE / :HAS_SOURCE / :HAS_DESTINATION)
                             │
+E. V2 Correlation & Reconciliation (python -m src.services.correlation_service)
+   - Dual-path candidate retrieval (Path A Community ID + Path B scoped bidirectional endpoints)
+   - src/correlation/engine.py (pure-Python 7-gate evaluation: G1–G7)
+   - src/graph/correlation_repository.py ([:CORRELATED_WITH] persistence, verification_status, stale reconciliation)
+                            │
+F. Interactive V2 Demo Lifecycle CLI (scripts/v2_demo.py)
+   - Orchestrates real V2 ingestion + correlation services (seed / status / cleanup) with loopback,
+     disposable-confirmation, OS file-lock, and manifest/fixture cross-check guards
+                            │
                             ▼
                    Neo4j Graph Database
        ┌─────────────────────────────────────────┐
@@ -91,7 +100,7 @@ src/api/routes/
 [ Web Dashboard & Visualization — frontend/ (React 19 + Cytoscape.js) ]
 frontend/src/
   ├── pages/
-  │   ├── OverviewPage.tsx         (Global metrics, mode banners, distribution grids, endpoint rankings)
+  │   ├── OverviewPage.tsx         (Phase 5A read-only V2 counts & direct navigation + V1 metrics, distributions, rankings)
   │   ├── NetworkExplorerPage.tsx  (V1 IP/L2 Cytoscape graph canvas, parallel edge rendering, edge & IP inspectors)
   │   ├── AlertExplorerPage.tsx    (Accessible tabs separating Legacy V1 AlertFacts & V2 Suricata AlertEvents)
   │   ├── CorrelationsPage.tsx     (Accessible tabs separating Legacy V1 co-occurrence & V2 alert–flow explorer)
@@ -134,6 +143,8 @@ frontend/src/
   - `scoped_ip_id(domain, address)`: Format `{domain}#{canonical_ip}` enabling support for overlapping RFC 1918 private subnets across distinct routing domains.
   - `alert_definition_id(...)`: Stable rule signature identity distinguishing known and unknown generator IDs (`suricata:snort:1:100` vs `suricata:snort:none:100`).
   - `telemetry_event_id(...)`: Unique event identifier for individual packet/flow telemetry events.
+- **`zeek_conn_parser.py`**: `O(1)` streaming Zeek `conn.log` JSONL parser (`stream_zeek_conn_file`, `parse_zeek_conn_file`, `iter_zeek_conn_lines`) with exact `Decimal` timestamps, Community ID v1 derivation, and bounded warning accounting.
+- **`suricata_eve_parser.py`**: `O(1)` streaming Suricata EVE JSONL `event_type="alert"` parser (`stream_suricata_eve_alerts`, `parse_suricata_eve_alert_file`) with RFC 8259 canonical record fingerprinting (`event_id`) and static `alert_definition_id`.
 - **`models.py`**: Immutable domain dataclasses (`TrafficRecord`, `AlertRecord`, `IngestionSummary`, `L2Pair`).
 
 ### 2. Graph Persistence Layer (`src/graph/`)
@@ -203,65 +214,92 @@ frontend/src/
 - **V2 Alert–Flow Correlations Explorer (`CorrelationsPage`, `AlertFlowCorrelationsView`):** Accessible sub-tabbed view preserving the default **Legacy Correlations** (V1 endpoint co-occurrence) tab separately from read-only persisted **Alert–Flow Correlations** (`GET /api/v1/correlations/alert-flows` and `/alert-flows/{event_id}`), with safe `include_unverified=false` default, fail-closed `RoutingDomain`/SHA-256 validation (`utils/correlationHelpers.ts`), server pagination, row quick-inspect actions (**Alert** / **Flow**), and a single accessible three-tab `CorrelationEvidenceModal` (**Correlation Evidence** default | **Suricata AlertEvent** | **Zeek FlowObservation**) that lazily fetches `GET /api/v1/alert-events/{event_id}` and `GET /api/v1/flow-observations/{observation_id}` scoped to the row's `routing_domain_id` with `AbortController` race guards, exact `Decimal` strings, and neutral `Not recorded` fields without triggering live correlation runs or cross-linking into V1 pages.
 - **V2 Suricata Triage & Alert-Centered Investigation Graph (`AlertExplorerPage`, `SuricataEventsView`, `AlertInvestigationGraphModal`, `V2InvestigationGraphCanvas`):** Completely separated from V1 `NetworkExplorerPage` / `CytoscapeCanvas` and V1 `LegacyAlertFactsView`; lets analysts launch a read-only single-alert V2 investigation graph (`GET /api/v1/graph/v2/alert-events/{event_id}`) with distinct solid (`verified`) vs dashed (`unverified_incomplete`) correlation edges, keyboard-accessible node/edge selection lists, zoom/fit/reset controls, neutral unlinked banners, and a visible inspector reusing `AlertEventDetailPanel` and `FlowObservationDetailPanel` with `AbortController` + request-ID race protection.
 
+### 6. Conservative Correlation Engine (`src/correlation/`) & Demo Scripts (`scripts/`)
+- **`src/correlation/models.py` & `engine.py`:** Pure-Python, Neo4j-independent seven-gate correlation model (`G1`–`G7`) evaluating `AlertSnapshot` against candidate `FlowSnapshot` records using `CorrelationPolicy` (`policy_fingerprint`), `SensorPairingPolicy`, `CandidateCompleteness`, and context-independent exact `Decimal` time windows (`STRONG`, `AMBIGUOUS`, `INSUFFICIENT`, `REJECTED`).
+- **`src/services/correlation_service.py`:** Keyset-paginated (`(timestamp_epoch_ns IS NULL ASC, timestamp_epoch_ns ASC, event_id ASC)`), dry-run capable correlation orchestration CLI invoking `Neo4jCorrelationRepository`.
+- **`scripts/v2_demo.py` & `src/services/v2_demo_helpers.py`:** Phase 5A interactive V2 demo lifecycle CLI (`seed`, `status`, `cleanup`) enforcing loopback-only URI checks, default `neo4j` database checks (`db.info()`), disposable confirmation, OS advisory locking, fixture-bundle verification, and owned-only cleanup.
+- **`scripts/v2_browser_smoke.py`:** Fail-closed real-stack E2E smoke test exercising Neo4j + FastAPI + React + headless Playwright Chromium against an empty disposable database.
+
 ---
 
 ## Codebase Directory Layout
 
 ```
-neo4j_project/
+network-security-graph-analytics/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                 # Multi-job CI workflow (unit, frontend, live Neo4j)
+│       └── ci.yml                 # Five-job CI workflow (Python 3.10/3.14 unit, frontend, live Neo4j, Chromium E2E)
 ├── data/
 │   └── samples/
-│       ├── sample_traffic.tsv     # Basic synthetic RFC 1918 traffic export
-│       ├── sample_traffic_enriched.tsv # Enriched synthetic tshark profile export
-│       └── sample_alerts.json     # Synthetic IDS alert array
+│       ├── sample_traffic.tsv     # Basic synthetic RFC 1918 traffic export (V1)
+│       ├── sample_traffic_enriched.tsv # Enriched synthetic tshark profile export (V1)
+│       └── sample_alerts.json     # Synthetic IDS alert array (V1)
 ├── docs/
 │   ├── ARCHITECTURE.md            # System architecture & component design (this file)
-│   ├── TRAFFIC_MODEL.md           # Traffic formats, flow aggregation & graph schema
-│   ├── API.md                     # REST API endpoints & query behavior
+│   ├── V2_END_TO_END_DEMO.md      # Disposable Zeek–Suricata V2 workflow, CLI & browser smoke guide
+│   ├── CORRELATION_MODEL.md       # Phase 4A–4C 7-gate engine, reconciliation & API contracts
+│   ├── ZEEK_INGESTION.md          # Phase 3A streaming Zeek conn.log ingestion & Neo4j storage
+│   ├── SURICATA_INGESTION.md      # Phase 3B streaming Suricata EVE ingestion & identity model
+│   ├── TRAFFIC_MODEL.md           # Legacy V1 traffic formats, flow aggregation & graph schema
+│   ├── API.md                     # REST API endpoints & query behavior (V1 + V2)
 │   ├── IMPORT_SECURITY.md         # Browser import model & security boundaries
 │   ├── MIGRATION.md               # v1.1 -> v1.2 & V2 graph migration guidance
-│   └── images/                    # UI visuals and dashboard screenshots
+│   └── images/                    # UI visuals (legacy V1 + v2/ real-stack screenshots)
+├── scripts/
+│   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)
+│   └── v2_browser_smoke.py        # Real Neo4j + FastAPI + React + Chromium E2E smoke script
 ├── frontend/                      # React 19 + TypeScript + Cytoscape.js SPA
 │   ├── src/
 │   │   ├── api/                   # Typed API client modules
-│   │   ├── components/            # Graph canvas, inspectors, UI widgets
+│   │   ├── components/            # Graph canvases (V1 + V2), inspectors, alerts, correlations, UI widgets
 │   │   ├── pages/                 # Overview, Network, Alerts, Correlations, Path, Import
-│   │   ├── utils/                 # Formatting, correlation validation/helpers & pure utilities
-│   │   └── styles/                # CSS variables & dark cybersecurity theme
+│   │   ├── utils/                 # Formatting, correlation & alert triage validation/helpers
+│   │   └── styles/                # CSS variables & dark/light cybersecurity styling
 │   ├── package.json
 │   └── vite.config.ts
 ├── src/
 │   ├── config.py                  # Environment-based configuration with lazy loading
-│   ├── main.py                    # Application CLI entry point (--migrate support)
+│   ├── main.py                    # Legacy V1 CLI entry point (--migrate support)
 │   ├── api/                       # FastAPI REST API backend
 │   │   ├── app.py                 # FastAPI application factory and error handlers
-│   │   ├── models.py              # Pydantic v2 API response models
-│   │   └── routes/                # Modular route endpoints
-│   ├── services/                  # Business logic services (import validation & correlation runner)
-│   │   └── correlation_service.py # Bounded Phase 4B correlation orchestration service & CLI
+│   │   ├── dependencies.py        # Lifespan driver lifecycle, validators & DI providers
+│   │   ├── models.py              # Pydantic v2 API response models (strict V2 schemas)
+│   │   └── routes/                # Modular route endpoints (health, network, alerts, correlations, observations, graph, import)
+│   ├── correlation/               # Phase 4A Neo4j-independent Zeek–Suricata correlation engine
+│   │   ├── engine.py              # G1–G7 candidate evaluation and decision classifier
+│   │   └── models.py              # Policies, snapshots, completeness, and evidence contracts
+│   ├── services/                  # Business logic & orchestration CLIs
+│   │   ├── zeek_ingestion.py      # Streaming Zeek conn.log -> Neo4j CLI & service
+│   │   ├── suricata_ingestion.py  # Streaming Suricata EVE -> Neo4j CLI & service
+│   │   ├── correlation_service.py # Bounded Phase 4B correlation orchestration service & CLI
+│   │   ├── import_service.py      # Stateless V1 upload validation & staging
+│   │   └── v2_demo_helpers.py     # Fail-closed V2 demo guards, manifest & owned-cleanup helpers
 │   ├── graph/                     # Graph persistence, schema & read repositories
 │   │   ├── schema.py              # V2 schema constraints, indexes & safe migration
 │   │   ├── repository.py          # Neo4j write repository & atomic workspace replacement
 │   │   ├── correlation_repository.py # Bounded Phase 4B reconciliation & Phase 4C correlation reads
-│   │   └── read_repository.py     # Neo4j read repository & ambiguity-safe queries
+│   │   └── read_repository.py     # Neo4j read repository, triage, graph & ambiguity-safe queries
 │   └── ingestion/                 # Parsers, V2 identity models & Community ID
-│       ├── community_id.py        # Core Community ID hash implementation
-│       ├── v2_models.py           # Scoped IP, alert definition, and telemetry event IDs
-│       ├── models.py              # TrafficRecord, AlertRecord, L2Pair domain models
-│       ├── traffic_parser.py      # Dual-mode traffic parser
-│       └── alert_parser.py        # IDS alert parser
+│       ├── community_id.py        # Core Community ID v1 hash implementation
+│       ├── v2_models.py           # Scoped IP, alert definition, observation & lossless Decimal helpers
+│       ├── zeek_conn_parser.py    # Streaming O(1) Zeek conn.log JSONL parser
+│       ├── suricata_eve_parser.py # Streaming O(1) Suricata EVE alert JSONL parser
+│       ├── models.py              # V1 TrafficRecord, AlertRecord, L2Pair domain models
+│       ├── traffic_parser.py      # V1 dual-mode traffic TSV parser
+│       └── alert_parser.py        # V1 Snort/IDS JSON alert parser
 └── tests/
+    ├── fixtures/
+    │   └── demo_v2/               # Deterministic RFC 5737 synthetic Zeek & Suricata demo fixtures
     ├── conftest.py                # Pytest fixtures and mock factories
-    ├── test_alert_parser.py       # Alert parsing tests
-    ├── test_api_*.py              # API endpoint unit tests
-    ├── test_api_live_neo4j.py     # Live API integration tests
+    ├── test_alert_parser.py       # V1 alert parsing tests
+    ├── test_api_*.py              # API endpoint unit & live Neo4j tests
     ├── test_community_id.py       # Community ID adapter unit tests
+    ├── test_correlation_*.py      # Phase 4A–4C correlation engine & Neo4j tests
     ├── test_graph_*.py            # Graph schema, repository, and migration unit tests
     ├── test_neo4j_integration.py  # Live Neo4j integration tests
     ├── test_read_ambiguity.py     # Ambiguity handling and 409 Conflict tests
+    ├── test_suricata_*.py         # Suricata EVE parser & Neo4j persistence tests
     ├── test_traffic_parser.py     # Traffic TSV parsing unit tests
-    └── test_v2_identities.py      # V2 identity primitives unit tests
+    ├── test_v2_*.py               # V2 identities, demo CLI & E2E safety integration tests
+    └── test_zeek_*.py             # Zeek conn.log parser & Neo4j persistence tests
 ```
