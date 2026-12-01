@@ -2212,8 +2212,18 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
     sentinel_ip_scoped = f"{sentinel_domain}#10.77.0.1"
     sentinel_obs_id = hashlib.sha256(f"sentinel-obs-{tag}".encode("utf-8")).hexdigest()
     sentinel_tag = f"sentinel-{tag}"
+    same_dom_ip_scoped = f"{DEMO_CORP_DOMAIN}#198.51.100.250"
+    same_dom_obs_id = hashlib.sha256(f"same-dom-obs-{tag}".encode("utf-8")).hexdigest()
+    same_dom_event_id = hashlib.sha256(f"same-dom-event-{tag}".encode("utf-8")).hexdigest()
 
     bundle = precompute_demo_bundle()
+    shared_preexisting_def_id = bundle["alert_expectations"][bundle["scenario_a"].event_id][
+        "alert_definition_id"
+    ]
+    shared_preexisting_def_exp = bundle["definition_expectations"][shared_preexisting_def_id]
+    external_linked_def_id = bundle["alert_expectations"][bundle["scenario_b"].event_id][
+        "alert_definition_id"
+    ]
     demo_owned = {
         "event_ids": bundle["event_ids"],
         "obs_ids": bundle["all_obs_ids"],
@@ -2231,7 +2241,9 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
         return rc, json.loads(captured.out)
 
     try:
-        # 1. Create unrelated sentinel domain, IPAddress, FlowObservation, and external node
+        # 1. Create unrelated cross-domain sentinel, SAME-DOMAIN unrelated V2 AlertEvent +
+        # FlowObservation inside demo-v2-corp (which would correlate if seed did domain-wide
+        # correlation), AND a pre-existing shared AlertDefinition node.
         with live_driver.session() as session:
             session.run(
                 """
@@ -2247,15 +2259,102 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
                 CREATE (ext:ExternalSentinel {tag: $stag})
                 CREATE (ip)-[:IN_DOMAIN]->(rd)
                 CREATE (fo)-[:HAS_ORIGINATOR]->(ip)
+
+                MERGE (corp_rd:RoutingDomain {domain_id: $corp_dom})
+                ON CREATE SET corp_rd.name = 'Preexisting Demo Corp Domain'
+                CREATE (sd_ip:IPAddress {
+                    scoped_id: $sd_ip,
+                    address: '198.51.100.250',
+                    routing_domain_id: $corp_dom
+                })
+                CREATE (sd_ip)-[:IN_DOMAIN]->(corp_rd)
+                CREATE (sd_fo:FlowObservation {
+                    observation_id: $sd_oid,
+                    routing_domain_id: $corp_dom,
+                    source_type: 'zeek',
+                    sensor_id: 'zeek-sentinel-01',
+                    zeek_uid: 'CSentinelSameDom01',
+                    community_id: '1:sentinelSameDomExactMatch',
+                    src_scoped_id: $sd_ip,
+                    dst_scoped_id: $sd_ip,
+                    protocol: 'TCP',
+                    src_port: 40000,
+                    dst_port: 443,
+                    start_epoch_ns: 1795428000000000000,
+                    end_epoch_ns: 1795428010000000000,
+                    start_ts_decimal: '1795428000.0',
+                    duration_decimal: '10.0',
+                    payload_digest: $sd_fdig
+                })
+                CREATE (sd_fo)-[:HAS_ORIGINATOR]->(sd_ip)
+                CREATE (sd_fo)-[:HAS_RESPONDER]->(sd_ip)
+                CREATE (sd_ae:AlertEvent {
+                    event_id: $sd_eid,
+                    routing_domain_id: $corp_dom,
+                    source_type: 'suricata',
+                    sensor_id: 'suricata-sentinel-01',
+                    community_id: '1:sentinelSameDomExactMatch',
+                    src_scoped_id: $sd_ip,
+                    dst_scoped_id: $sd_ip,
+                    protocol: 'TCP',
+                    src_port: 40000,
+                    dst_port: 443,
+                    sid: 9999901,
+                    timestamp_epoch_ns: 1795428002000000000,
+                    timestamp_epoch_decimal: '1795428002.0',
+                    payload_digest: $sd_edig
+                })
+                CREATE (sd_ae)-[:HAS_SOURCE]->(sd_ip)
+                CREATE (sd_ae)-[:HAS_DESTINATION]->(sd_ip)
+
+                CREATE (pre_ad:AlertDefinition {
+                    definition_id: $pre_def_id,
+                    engine: $pre_engine,
+                    ruleset_namespace: $pre_ns,
+                    gid: $pre_gid,
+                    sid: $pre_sid
+                })
                 """,
                 sdom=sentinel_domain,
                 sip=sentinel_ip_scoped,
                 soid=sentinel_obs_id,
                 sdig=hashlib.sha256(f"sentinel-dig-{tag}".encode("utf-8")).hexdigest(),
                 stag=sentinel_tag,
+                corp_dom=DEMO_CORP_DOMAIN,
+                sd_ip=same_dom_ip_scoped,
+                sd_oid=same_dom_obs_id,
+                sd_fdig=hashlib.sha256(f"sd-fdig-{tag}".encode("utf-8")).hexdigest(),
+                sd_eid=same_dom_event_id,
+                sd_edig=hashlib.sha256(f"sd-edig-{tag}".encode("utf-8")).hexdigest(),
+                pre_def_id=shared_preexisting_def_id,
+                pre_engine=shared_preexisting_def_exp["engine"],
+                pre_ns=shared_preexisting_def_exp["ruleset_namespace"],
+                pre_gid=shared_preexisting_def_exp["gid"],
+                pre_sid=shared_preexisting_def_exp["sid"],
             ).consume()
 
-        # 2-3. Seed baseline demo -> verify 8 flows, 7 alerts, 4 verified relationships
+        # 2. Partial seed failure recovery in real Neo4j: fail step 3 (corp_suricata) after
+        # Zeek flows were committed, verify incomplete manifest & status, then retry to convergence.
+        orig_ingest_suri = v2_demo_mod.ingest_suricata_eve_file
+        monkeypatch.setattr(
+            v2_demo_mod,
+            "ingest_suricata_eve_file",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("injected step 3 failure")),
+        )
+        try:
+            rc_partial, partial_res = _run_cli(["seed"])
+            assert rc_partial == 1
+            assert partial_res["status"] == "error"
+        finally:
+            monkeypatch.setattr(v2_demo_mod, "ingest_suricata_eve_file", orig_ingest_suri)
+
+        rc_partial_st, partial_st = _run_cli(["status"])
+        assert rc_partial_st == 0
+        assert partial_st["state"] == "partially_seeded"
+        assert partial_st["counts"]["flow_observations"] == 8
+        assert partial_st["counts"]["alert_events"] == 0
+
+        # 3. Retry baseline seed -> converges cleanly to 8 flows, 7 alerts, 4 verified relationships
         rc_seed1, seed1 = _run_cli(["seed"])
         assert rc_seed1 == 0
         assert seed1["seed_mode"] == "baseline"
@@ -2267,6 +2366,14 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
             "unverified_incomplete_correlations": 0,
             "routing_domains": 2,
         }
+
+        # Prove same-domain unrelated AlertEvent inside demo-v2-corp was NOT correlated by seed!
+        with live_driver.session() as session:
+            sd_corr_cnt = session.run(
+                "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->() RETURN count(r) AS cnt",
+                eid=same_dom_event_id,
+            ).single()["cnt"]
+            assert sd_corr_cnt == 0
 
         # 4-5. Seed again -> idempotent (0 new nodes/edges)
         rc_seed2, seed2 = _run_cli(["seed"])
@@ -2324,6 +2431,28 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
         assert rc_st2 == 0
         assert st2["state"] == "seeded_with_unverified"
 
+        # Forged manifest (with recomputed valid SHA-256 checksum) targeting sentinel domain -> FAIL CLOSED
+        from src.services.v2_demo_helpers import write_manifest_atomic as _write_manifest
+
+        orig_manifest_bytes = manifest_path.read_bytes()
+        try:
+            forged_data = json.loads(orig_manifest_bytes.decode("utf-8"))
+            forged_data["domain_ids"] = sorted(set(forged_data["domain_ids"]) | {sentinel_domain})
+            _write_manifest(manifest_path, forged_data)
+            rc_forged_clean, forged_clean = _run_cli(["cleanup"])
+            assert rc_forged_clean == 1
+            assert forged_clean["error_type"] == "DemoManifestError"
+
+            # Manifest replay with mismatched neo4j_db_id -> FAIL CLOSED
+            replay_data = json.loads(orig_manifest_bytes.decode("utf-8"))
+            replay_data["neo4j_db_id"] = "replayed-other-container-uuid"
+            _write_manifest(manifest_path, replay_data)
+            rc_replay_clean, replay_clean = _run_cli(["cleanup"])
+            assert rc_replay_clean == 1
+            assert replay_clean["error_type"] == "DemoManifestError"
+        finally:
+            manifest_path.write_bytes(orig_manifest_bytes)
+
         # Collision & missing-manifest fail-closed checks
         manifest_path.rename(manifest_backup)
         try:
@@ -2340,6 +2469,33 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
             assert seed_no_man["status"] == "error"
         finally:
             manifest_backup.rename(manifest_path)
+
+        # External relationship attached to demo AlertEvent -> status conflict & cleanup atomic abort (0 deletions)
+        with live_driver.session() as session:
+            session.run(
+                """
+                MATCH (ext:ExternalSentinel {tag: $stag})
+                MATCH (ae:AlertEvent {event_id: $eid})
+                CREATE (ext)-[:CUSTOM_ANNOTATION]->(ae)
+                """,
+                stag=sentinel_tag,
+                eid=bundle["scenario_a"].event_id,
+            ).consume()
+        try:
+            rc_ext_st, ext_st = _run_cli(["status"])
+            assert rc_ext_st == 1
+            assert ext_st["state"] == "conflict"
+
+            rc_ext_clean, ext_clean = _run_cli(["cleanup"])
+            assert rc_ext_clean == 1
+            assert ext_clean["error_type"] == "DemoCollisionError"
+            assert manifest_path.exists()
+        finally:
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ext:ExternalSentinel {tag: $stag})-[r:CUSTOM_ANNOTATION]->(:AlertEvent) DELETE r",
+                    stag=sentinel_tag,
+                ).consume()
 
         # Corrupt digest on one demo FlowObservation -> status reports conflict & cleanup refuses deletion
         target_oid = bundle["flow_a"].observation_id
@@ -2366,19 +2522,30 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
                     orig=orig_digest,
                 ).consume()
 
-        # 11-13. Valid owned cleanup removes exact demo entities while preserving unrelated sentinels
+        # Attach an external relationship to a NON-preexisting demo AlertDefinition (Scenario B)
+        # to prove cleanup NEVER uses DETACH DELETE on AlertDefinition and preserves it!
+        with live_driver.session() as session:
+            session.run(
+                """
+                MATCH (ext:ExternalSentinel {tag: $stag})
+                MATCH (ad:AlertDefinition {definition_id: $did})
+                CREATE (ext)-[:REFERENCES_RULE]->(ad)
+                """,
+                stag=sentinel_tag,
+                did=external_linked_def_id,
+            ).consume()
+
+        # 11-13. Valid owned cleanup removes exact demo entities while preserving unrelated & shared nodes
         rc_clean1, clean1 = _run_cli(["cleanup"])
         assert rc_clean1 == 0
         assert clean1["already_clean"] is False
         assert clean1["manifest_removed"] is True
         assert clean1["deleted"]["alerts_deleted"] == 7
         assert clean1["deleted"]["flows_deleted"] == 9
-        assert clean1["deleted"]["definitions_deleted"] == 6
-        assert clean1["deleted"]["domains_deleted"] == 2
-
-        _assert_domains_and_rulesets_clean(
-            live_driver, [DEMO_CORP_DOMAIN, DEMO_BRANCH_DOMAIN], [DEMO_RULESET_NS]
-        )
+        # 6 demo definitions minus 1 preexisting shared def (Scenario A) minus 1 externally referenced def (Scenario B) = 4
+        assert clean1["deleted"]["definitions_deleted"] == 4
+        # demo-v2-branch deleted; demo-v2-corp preserved (both preexisting AND still referenced by same-domain sentinel)
+        assert clean1["deleted"]["domains_deleted"] == 1
 
         with live_driver.session() as session:
             sentinel_check = session.run(
@@ -2387,18 +2554,44 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
                 OPTIONAL MATCH (ip:IPAddress {scoped_id: $sip})
                 OPTIONAL MATCH (fo:FlowObservation {observation_id: $soid})
                 OPTIONAL MATCH (ext:ExternalSentinel {tag: $stag})
-                RETURN count(rd) AS rd_cnt, count(ip) AS ip_cnt,
-                       count(fo) AS fo_cnt, count(ext) AS ext_cnt
+                OPTIONAL MATCH (sd_ae:AlertEvent {event_id: $sd_eid})
+                OPTIONAL MATCH (sd_fo:FlowObservation {observation_id: $sd_oid})
+                OPTIONAL MATCH (sd_ip:IPAddress {scoped_id: $sd_ip})
+                OPTIONAL MATCH (corp_rd:RoutingDomain {domain_id: $corp_dom})
+                OPTIONAL MATCH (pre_ad:AlertDefinition {definition_id: $pre_def_id})
+                OPTIONAL MATCH (ext)-[ref_rel:REFERENCES_RULE]->(ext_ad:AlertDefinition {definition_id: $ext_def_id})
+                RETURN count(DISTINCT rd) AS rd_cnt,
+                       count(DISTINCT ip) AS ip_cnt,
+                       count(DISTINCT fo) AS fo_cnt,
+                       count(DISTINCT ext) AS ext_cnt,
+                       count(DISTINCT sd_ae) AS sd_ae_cnt,
+                       count(DISTINCT sd_fo) AS sd_fo_cnt,
+                       count(DISTINCT sd_ip) AS sd_ip_cnt,
+                       count(DISTINCT corp_rd) AS corp_rd_cnt,
+                       count(DISTINCT pre_ad) AS pre_ad_cnt,
+                       count(DISTINCT ref_rel) AS ext_ref_rel_cnt
                 """,
                 sdom=sentinel_domain,
                 sip=sentinel_ip_scoped,
                 soid=sentinel_obs_id,
                 stag=sentinel_tag,
+                sd_eid=same_dom_event_id,
+                sd_oid=same_dom_obs_id,
+                sd_ip=same_dom_ip_scoped,
+                corp_dom=DEMO_CORP_DOMAIN,
+                pre_def_id=shared_preexisting_def_id,
+                ext_def_id=external_linked_def_id,
             ).single()
             assert sentinel_check["rd_cnt"] == 1
             assert sentinel_check["ip_cnt"] == 1
             assert sentinel_check["fo_cnt"] == 1
             assert sentinel_check["ext_cnt"] == 1
+            assert sentinel_check["sd_ae_cnt"] == 1
+            assert sentinel_check["sd_fo_cnt"] == 1
+            assert sentinel_check["sd_ip_cnt"] == 1
+            assert sentinel_check["corp_rd_cnt"] == 1
+            assert sentinel_check["pre_ad_cnt"] == 1
+            assert sentinel_check["ext_ref_rel_cnt"] == 1
 
         # 14-15. Repeat cleanup safely & verify status is empty
         rc_clean2, clean2 = _run_cli(["cleanup"])
@@ -2424,11 +2617,23 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
                 WITH 1 AS _
                 OPTIONAL MATCH (rd:RoutingDomain {domain_id: $sdom}) DETACH DELETE rd
                 WITH 1 AS _
+                OPTIONAL MATCH (sd_ae:AlertEvent {event_id: $sd_eid}) DETACH DELETE sd_ae
+                WITH 1 AS _
+                OPTIONAL MATCH (sd_fo:FlowObservation {observation_id: $sd_oid}) DETACH DELETE sd_fo
+                WITH 1 AS _
+                OPTIONAL MATCH (sd_ip:IPAddress {scoped_id: $sd_ip}) DETACH DELETE sd_ip
+                WITH 1 AS _
                 OPTIONAL MATCH (ext:ExternalSentinel {tag: $stag}) DETACH DELETE ext
                 """,
                 soid=sentinel_obs_id,
                 sip=sentinel_ip_scoped,
                 sdom=sentinel_domain,
+                sd_eid=same_dom_event_id,
+                sd_oid=same_dom_obs_id,
+                sd_ip=same_dom_ip_scoped,
                 stag=sentinel_tag,
             ).consume()
         _cleanup_owned_entities(live_driver, **demo_owned)
+        _assert_domains_and_rulesets_clean(
+            live_driver, [DEMO_CORP_DOMAIN, DEMO_BRANCH_DOMAIN], [DEMO_RULESET_NS]
+        )

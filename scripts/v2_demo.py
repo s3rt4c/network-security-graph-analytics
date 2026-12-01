@@ -13,12 +13,17 @@ Accepted argument ordering:
   python scripts/v2_demo.py cleanup [--confirm-disposable-target] [--manifest-path PATH] [--json]
 
 Safety guards:
-- Loopback-only Neo4j URIs (localhost, 127.0.0.1, ::1); rejects remote/cloud/credential URIs.
-- Rejects non-default NEO4J_DATABASE values (only 'neo4j' permitted).
+- Loopback-only Neo4j URIs (localhost, 127.0.0.1, ::1); rejects remote/cloud/credential/path URIs.
+- Rejects non-default NEO4J_DATABASE values (only 'neo4j' permitted) and verifies active
+  Neo4j database name via read-only `CALL db.info()`.
 - Mutating commands (`seed`, `cleanup`) require explicit disposable confirmation via
-  V2_DEMO_ALLOW_DISPOSABLE_DB=1 or `--confirm-disposable-target`.
-- Uses a cryptographic-digest-verified ownership manifest (`.v2_demo_manifest.json`)
-  and fails closed on identity/digest collisions or unowned matching-ID nodes.
+  V2_DEMO_ALLOW_DISPOSABLE_DB=1 or `--confirm-disposable-target` and hold a non-blocking
+  OS-level exclusive lock to prevent concurrent seed/cleanup races.
+- Local ownership manifest (`.v2_demo_manifest.json`) is trusted local state guarded by a
+  canonical SHA-256 integrity checksum (NOT a cryptographic signature), bound to the Neo4j
+  URI, database name, Neo4j database UUID (`neo4j_db_id`), and fixture bundle fingerprint;
+  every target ID and digest is cross-checked against real parser-computed fixtures and
+  re-verified inside the cleanup write transaction.
 - `status` executes strictly read-only `session.execute_read()` queries and never calls `ensure_schema()`.
 """
 
@@ -62,8 +67,11 @@ from src.services.v2_demo_helpers import (
     DEMO_RIVAL_ZEEK_PROVENANCE,
     DEMO_RULESET_NS,
     DemoCollisionError,
+    DemoConcurrencyError,
     DemoManifestError,
     cleanup_owned_entities,
+    demo_lifecycle_lock,
+    inspect_database_identity,
     load_and_validate_manifest,
     precompute_demo_bundle,
     validate_demo_target_database,
@@ -118,18 +126,28 @@ def _record_to_dict(rec: Any) -> Dict[str, Any]:
     return {k: rec[k] for k in rec.keys()}
 
 
+def _verify_live_database_name(db_name: Optional[str], expected_database: str) -> None:
+    """Fail closed if Neo4j reports an active database name other than `expected_database`."""
+    if db_name is not None and db_name.strip().lower() != expected_database:
+        raise RuntimeError(
+            f"Refusing to operate against active Neo4j database {db_name!r} "
+            f"(expected {expected_database!r})."
+        )
+
+
 def _inspect_demo_db_state_in_tx(
     tx,
     *,
     bundle: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Read strictly demo-scoped entity metadata and correlation counts inside execute_read()."""
+    """Read strictly demo-scoped entity metadata, external links, and correlation counts in execute_read()."""
     flow_rows = [
         _record_to_dict(r)
         for r in tx.run(
             "MATCH (fo:FlowObservation) "
             "WHERE fo.observation_id IN $obs_ids "
             "RETURN fo.observation_id AS observation_id, "
+            "       labels(fo) AS node_labels, "
             "       fo.payload_digest AS payload_digest, "
             "       fo.routing_domain_id AS routing_domain_id, "
             "       fo.sensor_id AS sensor_id, "
@@ -144,6 +162,7 @@ def _inspect_demo_db_state_in_tx(
             "MATCH (ae:AlertEvent) "
             "WHERE ae.event_id IN $event_ids "
             "RETURN ae.event_id AS event_id, "
+            "       labels(ae) AS node_labels, "
             "       ae.payload_digest AS payload_digest, "
             "       ae.routing_domain_id AS routing_domain_id, "
             "       ae.sensor_id AS sensor_id, "
@@ -199,6 +218,43 @@ def _inspect_demo_db_state_in_tx(
             obs_ids=bundle["all_obs_ids"],
         )
     ]
+    ext_alert_rels = [
+        _record_to_dict(r)
+        for r in tx.run(
+            "MATCH (ae:AlertEvent)-[ext_r]-(other) "
+            "WHERE ae.event_id IN $event_ids "
+            "  AND NOT ("
+            "      (startNode(ext_r) = ae AND type(ext_r) IN ['HAS_SOURCE', 'HAS_DESTINATION'] "
+            "       AND other:IPAddress AND other.scoped_id IN $all_scoped_ids) "
+            "      OR (startNode(ext_r) = ae AND type(ext_r) = 'TRIGGERED_RULE' "
+            "          AND other:AlertDefinition AND other.definition_id IN $def_ids) "
+            "      OR (startNode(ext_r) = ae AND type(ext_r) = 'CORRELATED_WITH' "
+            "          AND other:FlowObservation AND other.observation_id IN $obs_ids)"
+            "  ) "
+            "RETURN ae.event_id AS entity_id, type(ext_r) AS rel_type, labels(other) AS other_labels",
+            event_ids=bundle["event_ids"],
+            all_scoped_ids=bundle["all_scoped_ids"],
+            def_ids=bundle["def_ids"],
+            obs_ids=bundle["all_obs_ids"],
+        )
+    ]
+    ext_flow_rels = [
+        _record_to_dict(r)
+        for r in tx.run(
+            "MATCH (fo:FlowObservation)-[ext_r]-(other) "
+            "WHERE fo.observation_id IN $obs_ids "
+            "  AND NOT ("
+            "      (startNode(ext_r) = fo AND type(ext_r) IN ['HAS_ORIGINATOR', 'HAS_RESPONDER'] "
+            "       AND other:IPAddress AND other.scoped_id IN $all_scoped_ids) "
+            "      OR (endNode(ext_r) = fo AND type(ext_r) = 'CORRELATED_WITH' "
+            "          AND other:AlertEvent AND other.event_id IN $event_ids)"
+            "  ) "
+            "RETURN fo.observation_id AS entity_id, type(ext_r) AS rel_type, labels(other) AS other_labels",
+            obs_ids=bundle["all_obs_ids"],
+            all_scoped_ids=bundle["all_scoped_ids"],
+            event_ids=bundle["event_ids"],
+        )
+    ]
 
     flows_by_id: Dict[str, Dict[str, Any]] = {}
     for row in flow_rows:
@@ -248,6 +304,18 @@ def _inspect_demo_db_state_in_tx(
         if edge.get("event_id") == ef_event_id:
             ef_edges.append(edge)
 
+    external_rel_issues: List[str] = []
+    for row in ext_alert_rels:
+        external_rel_issues.append(
+            f"AlertEvent '{row.get('entity_id')}' has unexpected external relationship "
+            f"{row.get('rel_type')!r} to {row.get('other_labels')!r}"
+        )
+    for row in ext_flow_rels:
+        external_rel_issues.append(
+            f"FlowObservation '{row.get('entity_id')}' has unexpected external relationship "
+            f"{row.get('rel_type')!r} to {row.get('other_labels')!r}"
+        )
+
     return {
         "flows_by_id": flows_by_id,
         "alerts_by_id": alerts_by_id,
@@ -258,6 +326,7 @@ def _inspect_demo_db_state_in_tx(
         "unverified_incomplete_correlations": unverified_count,
         "unknown_status_correlations": unknown_status_count,
         "ef_edges": ef_edges,
+        "external_rel_issues": external_rel_issues,
     }
 
 
@@ -269,6 +338,11 @@ def _find_fixture_collisions(
     issues: List[str] = []
 
     for oid, actual in db_state["flows_by_id"].items():
+        node_labels = actual.get("node_labels")
+        if node_labels is not None and list(node_labels) != ["FlowObservation"]:
+            issues.append(
+                f"FlowObservation '{oid}' has unexpected extra labels {node_labels!r}"
+            )
         exp = bundle["flow_expectations"][oid]
         for field in (
             "payload_digest",
@@ -284,6 +358,11 @@ def _find_fixture_collisions(
                 )
 
     for eid, actual in db_state["alerts_by_id"].items():
+        node_labels = actual.get("node_labels")
+        if node_labels is not None and list(node_labels) != ["AlertEvent"]:
+            issues.append(
+                f"AlertEvent '{eid}' has unexpected extra labels {node_labels!r}"
+            )
         exp = bundle["alert_expectations"][eid]
         for field in (
             "payload_digest",
@@ -365,6 +444,18 @@ def _scenario_ids_summary(bundle: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
+def _merge_sorted_unique(existing: Sequence[str], additions: Sequence[str]) -> List[str]:
+    return sorted(set(existing) | set(additions))
+
+
+def _is_valid_scenario_e_incomplete(ef_edges: Sequence[Dict[str, Any]]) -> bool:
+    return (
+        len(ef_edges) == 1
+        and ef_edges[0].get("verification_status") == "unverified_incomplete"
+        and ef_edges[0].get("last_incomplete_reason") == "CANDIDATE_SET_TRUNCATED"
+    )
+
+
 def run_seed(
     *,
     include_unverified: bool = False,
@@ -378,331 +469,395 @@ def run_seed(
     )
     bundle = precompute_demo_bundle()
 
-    driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
-    manifest_created_or_updated = False
-    current_manifest: Optional[Dict[str, Any]] = None
-    completed_steps: List[str] = []
-    current_step = "preflight"
+    with demo_lifecycle_lock(
+        neo4j_uri=cfg["uri"],
+        neo4j_database=cfg["database"],
+        manifest_path=manifest_path,
+    ):
+        driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+        manifest_created_or_updated = False
+        current_manifest: Optional[Dict[str, Any]] = None
+        completed_steps: List[str] = []
+        current_step = "preflight"
 
-    try:
-        driver.verify_connectivity()
+        try:
+            driver.verify_connectivity()
+            db_id, db_name = inspect_database_identity(driver, database=cfg["database"])
+            _verify_live_database_name(db_name, cfg["database"])
 
-        with driver.session() as session:
-            db_state = session.execute_read(
-                lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+            with driver.session(database=cfg["database"]) as session:
+                db_state = session.execute_read(
+                    lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+                )
+
+            collision_issues = _find_fixture_collisions(db_state, bundle)
+            if collision_issues:
+                raise DemoCollisionError(
+                    "Pre-existing entity collision detected: " + "; ".join(collision_issues)
+                )
+
+            if db_state["external_rel_issues"]:
+                raise DemoCollisionError(
+                    "Unexpected external relationships on demo entities: "
+                    + "; ".join(db_state["external_rel_issues"])
+                )
+
+            existing_manifest: Optional[Dict[str, Any]] = None
+            if Path(manifest_path).exists() or Path(manifest_path).is_symlink():
+                existing_manifest = load_and_validate_manifest(
+                    manifest_path,
+                    expected_uri=cfg["uri"],
+                    expected_database=cfg["database"],
+                    expected_db_id=db_id,
+                    expected_bundle=bundle,
+                )
+
+            ownership_issues = _verify_existing_nodes_owned_by_manifest(db_state, existing_manifest)
+            if ownership_issues:
+                raise DemoCollisionError("; ".join(ownership_issues))
+
+            rival_id = bundle["rival_flow"].observation_id
+            rival_exists_in_db = rival_id in db_state["flows_by_id"]
+            rival_in_manifest = (
+                existing_manifest is not None and rival_id in existing_manifest["flow_digests"]
             )
 
-        collision_issues = _find_fixture_collisions(db_state, bundle)
-        if collision_issues:
-            raise DemoCollisionError(
-                "Pre-existing entity collision detected: " + "; ".join(collision_issues)
+            if not include_unverified and (rival_exists_in_db or rival_in_manifest):
+                raise DemoCollisionError(
+                    "Rival flow CDemoCorpLifecycleRival02 is already present from `--include-unverified` "
+                    "mode. Re-run with `seed --include-unverified` or run `cleanup` first."
+                )
+
+            if include_unverified and rival_exists_in_db and len(db_state["ef_edges"]) == 0:
+                raise DemoCollisionError(
+                    "Rival flow CDemoCorpLifecycleRival02 already exists while Scenario E AlertEvent "
+                    "has 0 persisted CORRELATED_WITH edges (for example, Scenario F complete "
+                    "reevaluation already removed the stale edge). Run `cleanup` and re-run "
+                    "`seed --include-unverified`."
+                )
+
+            # Ensure schema BEFORE creating or modifying the local manifest file so
+            # MigrationRequiredError leaves no orphan manifest on disk.
+            ensure_schema(driver)
+
+            preexisting_defs = (
+                list(existing_manifest["preexisting_definition_ids"])
+                if existing_manifest is not None
+                else sorted(db_state["defs_by_id"].keys())
+            )
+            preexisting_ips = (
+                list(existing_manifest["preexisting_scoped_ip_ids"])
+                if existing_manifest is not None
+                else list(db_state["existing_ips"])
+            )
+            preexisting_domains = (
+                list(existing_manifest["preexisting_domain_ids"])
+                if existing_manifest is not None
+                else list(db_state["existing_domains"])
             )
 
-        existing_manifest: Optional[Dict[str, Any]] = None
-        if manifest_path.exists():
-            existing_manifest = load_and_validate_manifest(
-                manifest_path,
-                expected_uri=cfg["uri"],
-                expected_database=cfg["database"],
+            # Preserve any already-owned entities from a prior run or partial seed, and expand
+            # ownership incrementally RIGHT BEFORE each ingestion step starts so steps that have
+            # not yet executed are never prematurely claimed.
+            owned_flow_digests: Dict[str, str] = (
+                dict(existing_manifest["flow_digests"]) if existing_manifest is not None else {}
+            )
+            owned_alert_digests: Dict[str, str] = (
+                dict(existing_manifest["alert_digests"]) if existing_manifest is not None else {}
+            )
+            owned_def_ids: List[str] = (
+                list(existing_manifest["definition_ids"]) if existing_manifest is not None else []
+            )
+            owned_scoped_ids: List[str] = (
+                list(existing_manifest["scoped_ip_ids"]) if existing_manifest is not None else []
+            )
+            owned_domain_ids: List[str] = (
+                list(existing_manifest["domain_ids"]) if existing_manifest is not None else []
             )
 
-        ownership_issues = _verify_existing_nodes_owned_by_manifest(db_state, existing_manifest)
-        if ownership_issues:
-            raise DemoCollisionError("; ".join(ownership_issues))
+            seed_mode = "with_unverified" if include_unverified else "baseline"
+            manifest_payload: Dict[str, Any] = {
+                "fixture_fingerprint": bundle["fixture_fingerprint"],
+                "neo4j_uri": cfg["uri"],
+                "neo4j_database": cfg["database"],
+                "neo4j_db_id": db_id,
+                "seed_mode": seed_mode,
+                "complete": False,
+                "failed_step": None,
+                "completed_steps": [],
+                "flow_digests": owned_flow_digests,
+                "alert_digests": owned_alert_digests,
+                "definition_ids": owned_def_ids,
+                "scoped_ip_ids": owned_scoped_ids,
+                "domain_ids": owned_domain_ids,
+                "preexisting_definition_ids": preexisting_defs,
+                "preexisting_scoped_ip_ids": preexisting_ips,
+                "preexisting_domain_ids": preexisting_domains,
+            }
 
-        rival_id = bundle["rival_flow"].observation_id
-        rival_exists_in_db = rival_id in db_state["flows_by_id"]
-        rival_in_manifest = (
-            existing_manifest is not None and rival_id in existing_manifest["flow_digests"]
-        )
+            def _persist_manifest_step_claim(
+                *,
+                flows: Sequence[Any] = (),
+                alerts: Sequence[Any] = (),
+                domains: Sequence[str] = (),
+            ) -> None:
+                nonlocal current_manifest, manifest_created_or_updated
+                for f in flows:
+                    oid = f.observation_id
+                    owned_flow_digests[oid] = bundle["flow_expectations"][oid]["payload_digest"]
+                for a in alerts:
+                    eid = a.event_id
+                    owned_alert_digests[eid] = bundle["alert_expectations"][eid]["payload_digest"]
+                step_defs = [
+                    bundle["alert_expectations"][a.event_id]["alert_definition_id"] for a in alerts
+                ]
+                step_ips = [
+                    *(f.src_scoped_id for f in flows),
+                    *(f.dst_scoped_id for f in flows),
+                    *(a.src_scoped_id for a in alerts),
+                    *(a.dst_scoped_id for a in alerts),
+                ]
+                manifest_payload["flow_digests"] = dict(sorted(owned_flow_digests.items()))
+                manifest_payload["alert_digests"] = dict(sorted(owned_alert_digests.items()))
+                manifest_payload["definition_ids"] = _merge_sorted_unique(
+                    manifest_payload["definition_ids"], step_defs
+                )
+                manifest_payload["scoped_ip_ids"] = _merge_sorted_unique(
+                    manifest_payload["scoped_ip_ids"], step_ips
+                )
+                manifest_payload["domain_ids"] = _merge_sorted_unique(
+                    manifest_payload["domain_ids"], domains
+                )
+                manifest_payload["completed_steps"] = list(completed_steps)
+                current_manifest = write_manifest_atomic(manifest_path, manifest_payload)
+                manifest_created_or_updated = True
 
-        if not include_unverified and (rival_exists_in_db or rival_in_manifest):
-            raise DemoCollisionError(
-                "Rival flow CDemoCorpLifecycleRival02 is already present from `--include-unverified` "
-                "mode. Re-run with `seed --include-unverified` or run `cleanup` first."
+            def _checkpoint(step: str) -> None:
+                nonlocal current_manifest, manifest_created_or_updated
+                completed_steps.append(step)
+                manifest_payload["completed_steps"] = list(completed_steps)
+                current_manifest = write_manifest_atomic(manifest_path, manifest_payload)
+                manifest_created_or_updated = True
+
+            current_step = "corp_zeek"
+            _persist_manifest_step_claim(flows=bundle["corp_flows"], domains=[DEMO_CORP_DOMAIN])
+            corp_zeek_res = ingest_zeek_conn_file(
+                DEMO_DIR / "corp_conn.log.jsonl",
+                sensor_id=DEMO_CORP_ZEEK_SENSOR,
+                routing_domain_id=DEMO_CORP_DOMAIN,
+                source_provenance=DEMO_CORP_ZEEK_PROVENANCE,
+                driver=driver,
             )
+            _checkpoint(current_step)
 
-        if include_unverified and rival_exists_in_db and len(db_state["ef_edges"]) == 0:
-            raise DemoCollisionError(
-                "Rival flow CDemoCorpLifecycleRival02 already exists while Scenario E AlertEvent "
-                "has 0 persisted CORRELATED_WITH edges (for example, Scenario F complete "
-                "reevaluation already removed the stale edge). Run `cleanup` and re-run "
-                "`seed --include-unverified`."
+            current_step = "branch_zeek"
+            _persist_manifest_step_claim(flows=bundle["branch_flows"], domains=[DEMO_BRANCH_DOMAIN])
+            branch_zeek_res = ingest_zeek_conn_file(
+                DEMO_DIR / "branch_conn.log.jsonl",
+                sensor_id=DEMO_BRANCH_ZEEK_SENSOR,
+                routing_domain_id=DEMO_BRANCH_DOMAIN,
+                source_provenance=DEMO_BRANCH_ZEEK_PROVENANCE,
+                driver=driver,
             )
+            _checkpoint(current_step)
 
-        # Ensure schema BEFORE creating or modifying the local manifest file so
-        # MigrationRequiredError leaves no orphan manifest on disk.
-        ensure_schema(driver)
+            current_step = "corp_suricata"
+            _persist_manifest_step_claim(alerts=bundle["corp_alerts"], domains=[DEMO_CORP_DOMAIN])
+            corp_suri_res = ingest_suricata_eve_file(
+                DEMO_DIR / "corp_eve.jsonl",
+                sensor_id=DEMO_CORP_SURICATA_SENSOR,
+                ruleset_namespace=DEMO_RULESET_NS,
+                log_source_id=DEMO_CORP_LOG_SOURCE_ID,
+                routing_domain_id=DEMO_CORP_DOMAIN,
+                source_provenance=DEMO_CORP_EVE_PROVENANCE,
+                driver=driver,
+            )
+            _checkpoint(current_step)
 
-        preexisting_defs = (
-            list(existing_manifest["preexisting_definition_ids"])
-            if existing_manifest is not None
-            else sorted(db_state["defs_by_id"].keys())
-        )
-        preexisting_ips = (
-            list(existing_manifest["preexisting_scoped_ip_ids"])
-            if existing_manifest is not None
-            else list(db_state["existing_ips"])
-        )
-        preexisting_domains = (
-            list(existing_manifest["preexisting_domain_ids"])
-            if existing_manifest is not None
-            else list(db_state["existing_domains"])
-        )
+            current_step = "branch_suricata"
+            _persist_manifest_step_claim(alerts=bundle["branch_alerts"], domains=[DEMO_BRANCH_DOMAIN])
+            branch_suri_res = ingest_suricata_eve_file(
+                DEMO_DIR / "branch_eve.jsonl",
+                sensor_id=DEMO_BRANCH_SURICATA_SENSOR,
+                ruleset_namespace=DEMO_RULESET_NS,
+                log_source_id=DEMO_BRANCH_LOG_SOURCE_ID,
+                routing_domain_id=DEMO_BRANCH_DOMAIN,
+                source_provenance=DEMO_BRANCH_EVE_PROVENANCE,
+                driver=driver,
+            )
+            _checkpoint(current_step)
 
-        target_obs_ids = (
-            bundle["all_obs_ids"] if include_unverified else bundle["baseline_obs_ids"]
-        )
-        target_scoped_ids = (
-            bundle["all_scoped_ids"] if include_unverified else bundle["baseline_scoped_ids"]
-        )
-        target_flow_digests = {
-            oid: bundle["flow_expectations"][oid]["payload_digest"] for oid in target_obs_ids
-        }
-        target_alert_digests = {
-            eid: bundle["alert_expectations"][eid]["payload_digest"]
-            for eid in bundle["event_ids"]
-        }
+            # Scope correlation strictly to explicit demo event_ids so unrelated AlertEvents
+            # residing in demo-v2-corp / demo-v2-branch are never evaluated or mutated.
+            current_step = "corp_correlate"
+            if include_unverified and rival_exists_in_db:
+                corp_target_ids = [
+                    a.event_id
+                    for a in bundle["corp_alerts"]
+                    if a.event_id != bundle["scenario_e"].event_id
+                ]
+            else:
+                corp_target_ids = [a.event_id for a in bundle["corp_alerts"]]
+            corp_corr_res = run_alert_flow_correlation(
+                event_ids=corp_target_ids,
+                driver=driver,
+            )
+            _checkpoint(current_step)
 
-        seed_mode = "with_unverified" if include_unverified else "baseline"
-        manifest_payload: Dict[str, Any] = {
-            "neo4j_uri": cfg["uri"],
-            "neo4j_database": cfg["database"],
-            "seed_mode": seed_mode,
-            "complete": False,
-            "failed_step": None,
-            "completed_steps": [],
-            "flow_digests": target_flow_digests,
-            "alert_digests": target_alert_digests,
-            "definition_ids": list(bundle["def_ids"]),
-            "scoped_ip_ids": list(target_scoped_ids),
-            "domain_ids": list(bundle["domain_ids"]),
-            "preexisting_definition_ids": preexisting_defs,
-            "preexisting_scoped_ip_ids": preexisting_ips,
-            "preexisting_domain_ids": preexisting_domains,
-        }
-        current_manifest = write_manifest_atomic(manifest_path, manifest_payload)
-        manifest_created_or_updated = True
+            current_step = "branch_correlate"
+            branch_target_ids = [a.event_id for a in bundle["branch_alerts"]]
+            branch_corr_res = run_alert_flow_correlation(
+                event_ids=branch_target_ids,
+                driver=driver,
+            )
+            _checkpoint(current_step)
 
-        def _checkpoint(step: str) -> None:
-            nonlocal current_manifest
-            completed_steps.append(step)
+            rival_zeek_res = None
+            incomplete_corr_res = None
+            if include_unverified:
+                current_step = "rival_zeek"
+                _persist_manifest_step_claim(flows=bundle["rival_flows"], domains=[DEMO_CORP_DOMAIN])
+                rival_zeek_res = ingest_zeek_conn_file(
+                    DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
+                    sensor_id=DEMO_CORP_ZEEK_SENSOR,
+                    routing_domain_id=DEMO_CORP_DOMAIN,
+                    source_provenance=DEMO_RIVAL_ZEEK_PROVENANCE,
+                    driver=driver,
+                )
+                _checkpoint(current_step)
+
+                current_step = "incomplete_correlate"
+                incomplete_corr_res = run_alert_flow_correlation(
+                    policy=CorrelationPolicy(candidate_cap=1),
+                    event_ids=[bundle["scenario_e"].event_id],
+                    driver=driver,
+                )
+                _checkpoint(current_step)
+
+            current_step = "post_seed_verify"
+            with driver.session(database=cfg["database"]) as session:
+                final_state = session.execute_read(
+                    lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+                )
+
+            if final_state["external_rel_issues"]:
+                raise DemoCollisionError(
+                    "Post-seed verification detected unexpected external relationships: "
+                    + "; ".join(final_state["external_rel_issues"])
+                )
+
+            expected_flows = 9 if include_unverified else 8
+            expected_verified = 3 if include_unverified else 4
+            expected_unverified = 1 if include_unverified else 0
+
+            actual_counts = {
+                "flow_observations": len(final_state["flows_by_id"]),
+                "alert_events": len(final_state["alerts_by_id"]),
+                "alert_definitions": len(final_state["defs_by_id"]),
+                "verified_correlations": final_state["verified_correlations"],
+                "unverified_incomplete_correlations": final_state[
+                    "unverified_incomplete_correlations"
+                ],
+                "routing_domains": len(final_state["existing_domains"]),
+            }
+
+            if (
+                actual_counts["flow_observations"] != expected_flows
+                or actual_counts["alert_events"] != 7
+                or actual_counts["alert_definitions"] != 6
+                or actual_counts["verified_correlations"] != expected_verified
+                or actual_counts["unverified_incomplete_correlations"] != expected_unverified
+                or final_state["unknown_status_correlations"] != 0
+                or actual_counts["routing_domains"] != 2
+            ):
+                raise RuntimeError(
+                    f"Post-seed count verification failed: actual={actual_counts}, "
+                    f"expected flows={expected_flows}, alerts=7, definitions=6, "
+                    f"verified={expected_verified}, unverified_incomplete={expected_unverified}, domains=2."
+                )
+
+            if include_unverified and not _is_valid_scenario_e_incomplete(final_state["ef_edges"]):
+                raise RuntimeError(
+                    f"Scenario E unverified_incomplete verification failed: {final_state['ef_edges']!r}"
+                )
+
+            manifest_payload["complete"] = True
+            manifest_payload["failed_step"] = None
             manifest_payload["completed_steps"] = list(completed_steps)
             current_manifest = write_manifest_atomic(manifest_path, manifest_payload)
 
-        current_step = "corp_zeek"
-        corp_zeek_res = ingest_zeek_conn_file(
-            DEMO_DIR / "corp_conn.log.jsonl",
-            sensor_id=DEMO_CORP_ZEEK_SENSOR,
-            routing_domain_id=DEMO_CORP_DOMAIN,
-            source_provenance=DEMO_CORP_ZEEK_PROVENANCE,
-            driver=driver,
-        )
-        _checkpoint(current_step)
-
-        current_step = "branch_zeek"
-        branch_zeek_res = ingest_zeek_conn_file(
-            DEMO_DIR / "branch_conn.log.jsonl",
-            sensor_id=DEMO_BRANCH_ZEEK_SENSOR,
-            routing_domain_id=DEMO_BRANCH_DOMAIN,
-            source_provenance=DEMO_BRANCH_ZEEK_PROVENANCE,
-            driver=driver,
-        )
-        _checkpoint(current_step)
-
-        current_step = "corp_suricata"
-        corp_suri_res = ingest_suricata_eve_file(
-            DEMO_DIR / "corp_eve.jsonl",
-            sensor_id=DEMO_CORP_SURICATA_SENSOR,
-            ruleset_namespace=DEMO_RULESET_NS,
-            log_source_id=DEMO_CORP_LOG_SOURCE_ID,
-            routing_domain_id=DEMO_CORP_DOMAIN,
-            source_provenance=DEMO_CORP_EVE_PROVENANCE,
-            driver=driver,
-        )
-        _checkpoint(current_step)
-
-        current_step = "branch_suricata"
-        branch_suri_res = ingest_suricata_eve_file(
-            DEMO_DIR / "branch_eve.jsonl",
-            sensor_id=DEMO_BRANCH_SURICATA_SENSOR,
-            ruleset_namespace=DEMO_RULESET_NS,
-            log_source_id=DEMO_BRANCH_LOG_SOURCE_ID,
-            routing_domain_id=DEMO_BRANCH_DOMAIN,
-            source_provenance=DEMO_BRANCH_EVE_PROVENANCE,
-            driver=driver,
-        )
-        _checkpoint(current_step)
-
-        current_step = "corp_correlate"
-        if include_unverified and rival_exists_in_db:
-            non_ef_corp_ids = [
-                a.event_id
-                for a in bundle["corp_alerts"]
-                if a.event_id != bundle["scenario_e"].event_id
-            ]
-            corp_corr_res = run_alert_flow_correlation(
-                event_ids=non_ef_corp_ids,
-                driver=driver,
-            )
-        else:
-            corp_corr_res = run_alert_flow_correlation(
-                routing_domain_id=DEMO_CORP_DOMAIN,
-                driver=driver,
-            )
-        _checkpoint(current_step)
-
-        current_step = "branch_correlate"
-        branch_corr_res = run_alert_flow_correlation(
-            routing_domain_id=DEMO_BRANCH_DOMAIN,
-            driver=driver,
-        )
-        _checkpoint(current_step)
-
-        rival_zeek_res = None
-        incomplete_corr_res = None
-        if include_unverified:
-            current_step = "rival_zeek"
-            rival_zeek_res = ingest_zeek_conn_file(
-                DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
-                sensor_id=DEMO_CORP_ZEEK_SENSOR,
-                routing_domain_id=DEMO_CORP_DOMAIN,
-                source_provenance=DEMO_RIVAL_ZEEK_PROVENANCE,
-                driver=driver,
-            )
-            _checkpoint(current_step)
-
-            current_step = "incomplete_correlate"
-            incomplete_corr_res = run_alert_flow_correlation(
-                policy=CorrelationPolicy(candidate_cap=1),
-                event_ids=[bundle["scenario_e"].event_id],
-                driver=driver,
-            )
-            _checkpoint(current_step)
-
-        current_step = "post_seed_verify"
-        with driver.session() as session:
-            final_state = session.execute_read(
-                lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
-            )
-
-        expected_flows = 9 if include_unverified else 8
-        expected_verified = 3 if include_unverified else 4
-        expected_unverified = 1 if include_unverified else 0
-
-        actual_counts = {
-            "flow_observations": len(final_state["flows_by_id"]),
-            "alert_events": len(final_state["alerts_by_id"]),
-            "alert_definitions": len(final_state["defs_by_id"]),
-            "verified_correlations": final_state["verified_correlations"],
-            "unverified_incomplete_correlations": final_state[
-                "unverified_incomplete_correlations"
-            ],
-            "routing_domains": len(final_state["existing_domains"]),
-        }
-
-        if (
-            actual_counts["flow_observations"] != expected_flows
-            or actual_counts["alert_events"] != 7
-            or actual_counts["alert_definitions"] != 6
-            or actual_counts["verified_correlations"] != expected_verified
-            or actual_counts["unverified_incomplete_correlations"] != expected_unverified
-            or final_state["unknown_status_correlations"] != 0
-            or actual_counts["routing_domains"] != 2
-        ):
-            raise RuntimeError(
-                f"Post-seed count verification failed: actual={actual_counts}, "
-                f"expected flows={expected_flows}, alerts=7, definitions=6, "
-                f"verified={expected_verified}, unverified_incomplete={expected_unverified}, domains=2."
-            )
-
-        if include_unverified:
-            ef_edges = final_state["ef_edges"]
-            if (
-                len(ef_edges) != 1
-                or ef_edges[0].get("verification_status") != "unverified_incomplete"
-                or ef_edges[0].get("last_incomplete_reason") != "CANDIDATE_SET_TRUNCATED"
+            return {
+                "command": "seed",
+                "status": "ok",
+                "seed_mode": seed_mode,
+                "include_unverified": include_unverified,
+                "neo4j_uri": cfg["uri"],
+                "neo4j_database": cfg["database"],
+                "manifest_path": str(Path(manifest_path)),
+                "manifest_digest": current_manifest["manifest_digest"],
+                "completed_steps": list(completed_steps),
+                "counts": actual_counts,
+                "step_summaries": {
+                    "corp_zeek_created": corp_zeek_res.persistence_summary.created_count,
+                    "corp_zeek_duplicate_matched": corp_zeek_res.persistence_summary.duplicate_matched_count,
+                    "branch_zeek_created": branch_zeek_res.persistence_summary.created_count,
+                    "branch_zeek_duplicate_matched": branch_zeek_res.persistence_summary.duplicate_matched_count,
+                    "corp_suricata_created": corp_suri_res.persistence_summary.created_count,
+                    "corp_suricata_duplicate_matched": corp_suri_res.persistence_summary.duplicate_matched_count,
+                    "branch_suricata_created": branch_suri_res.persistence_summary.created_count,
+                    "branch_suricata_duplicate_matched": branch_suri_res.persistence_summary.duplicate_matched_count,
+                    "corp_correlations_created": corp_corr_res.correlations_created,
+                    "corp_correlations_unchanged": corp_corr_res.correlations_unchanged,
+                    "branch_correlations_created": branch_corr_res.correlations_created,
+                    "branch_correlations_unchanged": branch_corr_res.correlations_unchanged,
+                    "rival_zeek_created": (
+                        rival_zeek_res.persistence_summary.created_count
+                        if rival_zeek_res is not None
+                        else 0
+                    ),
+                    "rival_zeek_duplicate_matched": (
+                        rival_zeek_res.persistence_summary.duplicate_matched_count
+                        if rival_zeek_res is not None
+                        else 0
+                    ),
+                    "incomplete_evaluations": (
+                        incomplete_corr_res.incomplete_evaluations
+                        if incomplete_corr_res is not None
+                        else 0
+                    ),
+                    "incomplete_reason": (
+                        "CANDIDATE_SET_TRUNCATED" if include_unverified else None
+                    ),
+                },
+                "scenarios": _scenario_ids_summary(bundle),
+            }
+        except Exception as exc:
+            if manifest_created_or_updated and current_manifest is not None:
+                try:
+                    failed_payload = dict(current_manifest)
+                    failed_payload["complete"] = False
+                    failed_payload["failed_step"] = current_step
+                    failed_payload["completed_steps"] = list(completed_steps)
+                    write_manifest_atomic(manifest_path, failed_payload)
+                except Exception as manifest_exc:
+                    logger.warning("Could not persist partial seed marker to manifest: %s", manifest_exc)
+            if isinstance(
+                exc,
+                (
+                    DemoCollisionError,
+                    DemoConcurrencyError,
+                    DemoManifestError,
+                    MigrationRequiredError,
+                    ObservationConflictError,
+                    AlertEventConflictError,
+                    RuntimeError,
+                    ValueError,
+                ),
             ):
-                raise RuntimeError(
-                    f"Scenario E unverified_incomplete verification failed: {ef_edges!r}"
-                )
-
-        manifest_payload["complete"] = True
-        manifest_payload["failed_step"] = None
-        manifest_payload["completed_steps"] = list(completed_steps)
-        current_manifest = write_manifest_atomic(manifest_path, manifest_payload)
-
-        return {
-            "command": "seed",
-            "status": "ok",
-            "seed_mode": seed_mode,
-            "include_unverified": include_unverified,
-            "neo4j_uri": cfg["uri"],
-            "neo4j_database": cfg["database"],
-            "manifest_path": str(Path(manifest_path)),
-            "manifest_digest": current_manifest["manifest_digest"],
-            "completed_steps": list(completed_steps),
-            "counts": actual_counts,
-            "step_summaries": {
-                "corp_zeek_created": corp_zeek_res.persistence_summary.created_count,
-                "corp_zeek_duplicate_matched": corp_zeek_res.persistence_summary.duplicate_matched_count,
-                "branch_zeek_created": branch_zeek_res.persistence_summary.created_count,
-                "branch_zeek_duplicate_matched": branch_zeek_res.persistence_summary.duplicate_matched_count,
-                "corp_suricata_created": corp_suri_res.persistence_summary.created_count,
-                "corp_suricata_duplicate_matched": corp_suri_res.persistence_summary.duplicate_matched_count,
-                "branch_suricata_created": branch_suri_res.persistence_summary.created_count,
-                "branch_suricata_duplicate_matched": branch_suri_res.persistence_summary.duplicate_matched_count,
-                "corp_correlations_created": corp_corr_res.correlations_created,
-                "corp_correlations_unchanged": corp_corr_res.correlations_unchanged,
-                "branch_correlations_created": branch_corr_res.correlations_created,
-                "branch_correlations_unchanged": branch_corr_res.correlations_unchanged,
-                "rival_zeek_created": (
-                    rival_zeek_res.persistence_summary.created_count
-                    if rival_zeek_res is not None
-                    else 0
-                ),
-                "rival_zeek_duplicate_matched": (
-                    rival_zeek_res.persistence_summary.duplicate_matched_count
-                    if rival_zeek_res is not None
-                    else 0
-                ),
-                "incomplete_evaluations": (
-                    incomplete_corr_res.incomplete_evaluations
-                    if incomplete_corr_res is not None
-                    else 0
-                ),
-                "incomplete_reason": (
-                    "CANDIDATE_SET_TRUNCATED" if include_unverified else None
-                ),
-            },
-            "scenarios": _scenario_ids_summary(bundle),
-        }
-    except Exception as exc:
-        if manifest_created_or_updated and current_manifest is not None:
-            try:
-                failed_payload = dict(current_manifest)
-                failed_payload["complete"] = False
-                failed_payload["failed_step"] = current_step
-                failed_payload["completed_steps"] = list(completed_steps)
-                write_manifest_atomic(manifest_path, failed_payload)
-            except Exception as manifest_exc:
-                logger.warning("Could not persist partial seed marker to manifest: %s", manifest_exc)
-        if isinstance(
-            exc,
-            (
-                DemoCollisionError,
-                DemoManifestError,
-                MigrationRequiredError,
-                ObservationConflictError,
-                AlertEventConflictError,
-                RuntimeError,
-                ValueError,
-            ),
-        ):
-            raise
-        raise RuntimeError(f"Seed failed at step '{current_step}': {exc}") from exc
-    finally:
-        driver.close()
+                raise
+            raise RuntimeError(f"Seed failed at step '{current_step}': {exc}") from exc
+        finally:
+            driver.close()
 
 
 def run_status(
@@ -713,28 +868,32 @@ def run_status(
     cfg = _resolve_neo4j_env(require_confirmation=False, confirm_flag=False)
     bundle = precompute_demo_bundle()
 
-    manifest: Optional[Dict[str, Any]] = None
-    manifest_error: Optional[str] = None
-    manifest_exists = Path(manifest_path).exists()
-    if manifest_exists:
-        try:
-            manifest = load_and_validate_manifest(
-                manifest_path,
-                expected_uri=cfg["uri"],
-                expected_database=cfg["database"],
-            )
-        except DemoManifestError as exc:
-            manifest_error = str(exc)
+    resolved_manifest = Path(manifest_path)
+    manifest_exists = resolved_manifest.exists() or resolved_manifest.is_symlink()
 
     driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
     try:
         try:
             driver.verify_connectivity()
-            with driver.session() as session:
+            db_id, db_name = inspect_database_identity(driver, database=cfg["database"])
+            with driver.session(database=cfg["database"]) as session:
                 db_state = session.execute_read(
                     lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
                 )
         except (ServiceUnavailable, AuthError, ConnectionError, OSError) as exc:
+            manifest_valid = False
+            manifest_error = None
+            if manifest_exists:
+                try:
+                    load_and_validate_manifest(
+                        resolved_manifest,
+                        expected_uri=cfg["uri"],
+                        expected_database=cfg["database"],
+                        expected_bundle=bundle,
+                    )
+                    manifest_valid = True
+                except DemoManifestError as m_exc:
+                    manifest_error = str(m_exc)
             return (
                 {
                     "command": "status",
@@ -743,7 +902,7 @@ def run_status(
                     "neo4j_uri": cfg["uri"],
                     "neo4j_database": cfg["database"],
                     "manifest_exists": manifest_exists,
-                    "manifest_valid": manifest is not None,
+                    "manifest_valid": manifest_valid,
                     "manifest_error": manifest_error,
                     "error": f"Neo4j database unavailable: {exc}",
                     "counts": None,
@@ -751,6 +910,20 @@ def run_status(
                 },
                 1,
             )
+
+        manifest: Optional[Dict[str, Any]] = None
+        manifest_error: Optional[str] = None
+        if manifest_exists:
+            try:
+                manifest = load_and_validate_manifest(
+                    resolved_manifest,
+                    expected_uri=cfg["uri"],
+                    expected_database=cfg["database"],
+                    expected_db_id=db_id,
+                    expected_bundle=bundle,
+                )
+            except DemoManifestError as exc:
+                manifest_error = str(exc)
 
         counts = {
             "flow_observations": len(db_state["flows_by_id"]),
@@ -765,9 +938,14 @@ def run_status(
         }
 
         conflict_reasons: List[str] = []
+        if db_name is not None and db_name.strip().lower() != cfg["database"]:
+            conflict_reasons.append(
+                f"Active Neo4j database is {db_name!r}, expected {cfg['database']!r}."
+            )
         if manifest_error is not None:
             conflict_reasons.append(manifest_error)
         conflict_reasons.extend(_find_fixture_collisions(db_state, bundle))
+        conflict_reasons.extend(db_state["external_rel_issues"])
         if manifest_error is None:
             conflict_reasons.extend(_verify_existing_nodes_owned_by_manifest(db_state, manifest))
         if db_state["unknown_status_correlations"] > 0:
@@ -798,6 +976,7 @@ def run_status(
             and counts["verified_correlations"] == 3
             and counts["unverified_incomplete_correlations"] == 1
             and counts["routing_domains"] == 2
+            and _is_valid_scenario_e_incomplete(db_state["ef_edges"])
             and manifest is not None
             and manifest["complete"]
             and manifest["seed_mode"] == "with_unverified"
@@ -828,7 +1007,7 @@ def run_status(
             "neo4j_uri": cfg["uri"],
             "neo4j_database": cfg["database"],
             "manifest_exists": manifest_exists,
-            "manifest_path": str(Path(manifest_path)),
+            "manifest_path": str(resolved_manifest),
             "manifest_valid": manifest is not None,
             "manifest_complete": manifest["complete"] if manifest is not None else False,
             "seed_mode": manifest["seed_mode"] if manifest is not None else None,
@@ -855,115 +1034,157 @@ def run_cleanup(
     bundle = precompute_demo_bundle()
     resolved_manifest = Path(manifest_path)
 
-    driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
-    try:
-        driver.verify_connectivity()
+    with demo_lifecycle_lock(
+        neo4j_uri=cfg["uri"],
+        neo4j_database=cfg["database"],
+        manifest_path=resolved_manifest,
+    ):
+        driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+        try:
+            driver.verify_connectivity()
+            db_id, db_name = inspect_database_identity(driver, database=cfg["database"])
+            _verify_live_database_name(db_name, cfg["database"])
 
-        with driver.session() as session:
-            db_state = session.execute_read(
-                lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+            with driver.session(database=cfg["database"]) as session:
+                db_state = session.execute_read(
+                    lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+                )
+
+            manifest_present = resolved_manifest.exists() or resolved_manifest.is_symlink()
+            if not manifest_present:
+                if db_state["flows_by_id"] or db_state["alerts_by_id"]:
+                    raise DemoManifestError(
+                        f"Ownership manifest '{resolved_manifest}' is missing while "
+                        f"{len(db_state['flows_by_id'])} FlowObservation and "
+                        f"{len(db_state['alerts_by_id'])} AlertEvent node(s) matching demo IDs "
+                        "exist in Neo4j. Refusing unverified deletion."
+                    )
+                return {
+                    "command": "cleanup",
+                    "status": "ok",
+                    "already_clean": True,
+                    "neo4j_uri": cfg["uri"],
+                    "neo4j_database": cfg["database"],
+                    "manifest_path": str(resolved_manifest),
+                    "manifest_removed": False,
+                    "deleted": {
+                        "alerts_deleted": 0,
+                        "flows_deleted": 0,
+                        "definitions_deleted": 0,
+                        "ips_deleted": 0,
+                        "domains_deleted": 0,
+                    },
+                }
+
+            manifest = load_and_validate_manifest(
+                resolved_manifest,
+                expected_uri=cfg["uri"],
+                expected_database=cfg["database"],
+                expected_db_id=db_id,
+                expected_bundle=bundle,
             )
 
-        if not resolved_manifest.exists():
-            if db_state["flows_by_id"] or db_state["alerts_by_id"]:
-                raise DemoManifestError(
-                    f"Ownership manifest '{resolved_manifest}' is missing while "
-                    f"{len(db_state['flows_by_id'])} FlowObservation and "
-                    f"{len(db_state['alerts_by_id'])} AlertEvent node(s) matching demo IDs "
-                    "exist in Neo4j. Refusing unverified deletion."
+            collision_issues = _find_fixture_collisions(db_state, bundle)
+            if collision_issues:
+                raise DemoCollisionError(
+                    "Cleanup preflight refused due to entity mismatch: "
+                    + "; ".join(collision_issues)
                 )
+
+            if db_state["external_rel_issues"]:
+                raise DemoCollisionError(
+                    "Cleanup preflight refused due to unexpected external relationships: "
+                    + "; ".join(db_state["external_rel_issues"])
+                )
+
+            ownership_issues = _verify_existing_nodes_owned_by_manifest(db_state, manifest)
+            if ownership_issues:
+                raise DemoCollisionError(
+                    "Cleanup preflight refused due to ownership mismatch: "
+                    + "; ".join(ownership_issues)
+                )
+
+            # Build full immutable deletion rows strictly from parser-computed bundle expectations
+            # intersected with validated manifest IDs.
+            flow_expectation_rows = [
+                {
+                    "id": oid,
+                    "payload_digest": bundle["flow_expectations"][oid]["payload_digest"],
+                    "routing_domain_id": bundle["flow_expectations"][oid]["routing_domain_id"],
+                    "sensor_id": bundle["flow_expectations"][oid]["sensor_id"],
+                    "source_type": bundle["flow_expectations"][oid]["source_type"],
+                    "source_provenance": bundle["flow_expectations"][oid]["source_provenance"],
+                }
+                for oid in sorted(manifest["flow_digests"].keys())
+            ]
+            alert_expectation_rows = [
+                {
+                    "id": eid,
+                    "payload_digest": bundle["alert_expectations"][eid]["payload_digest"],
+                    "routing_domain_id": bundle["alert_expectations"][eid]["routing_domain_id"],
+                    "sensor_id": bundle["alert_expectations"][eid]["sensor_id"],
+                    "source_type": bundle["alert_expectations"][eid]["source_type"],
+                    "source_provenance": bundle["alert_expectations"][eid]["source_provenance"],
+                    "log_source_id": bundle["alert_expectations"][eid]["log_source_id"],
+                    "ruleset_namespace": bundle["alert_expectations"][eid]["ruleset_namespace"],
+                }
+                for eid in sorted(manifest["alert_digests"].keys())
+            ]
+            def_expectation_rows = [
+                dict(bundle["definition_expectations"][did])
+                for did in sorted(manifest["definition_ids"])
+            ]
+
+            deleted = cleanup_owned_entities(
+                driver,
+                event_ids=manifest["alert_digests"].keys(),
+                obs_ids=manifest["flow_digests"].keys(),
+                def_ids=manifest["definition_ids"],
+                scoped_ids=manifest["scoped_ip_ids"],
+                domain_ids=manifest["domain_ids"],
+                flow_digests=flow_expectation_rows,
+                alert_digests=alert_expectation_rows,
+                definition_expectations=def_expectation_rows,
+                skip_def_ids=manifest["preexisting_definition_ids"],
+                skip_scoped_ids=manifest["preexisting_scoped_ip_ids"],
+                skip_domain_ids=manifest["preexisting_domain_ids"],
+                allowed_scoped_ids=bundle["all_scoped_ids"],
+                allowed_def_ids=bundle["def_ids"],
+                allowed_domain_ids=bundle["domain_ids"],
+                strict_safety_checks=True,
+                database=cfg["database"],
+            )
+
+            with driver.session(database=cfg["database"]) as session:
+                remaining_state = session.execute_read(
+                    lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
+                )
+
+            residual_flows = [
+                oid for oid in manifest["flow_digests"] if oid in remaining_state["flows_by_id"]
+            ]
+            residual_alerts = [
+                eid for eid in manifest["alert_digests"] if eid in remaining_state["alerts_by_id"]
+            ]
+            if residual_flows or residual_alerts:
+                raise RuntimeError(
+                    "Cleanup failed post-deletion verification: residual owned entities remain "
+                    f"(flows={residual_flows}, alerts={residual_alerts})."
+                )
+
+            resolved_manifest.unlink()
             return {
                 "command": "cleanup",
                 "status": "ok",
-                "already_clean": True,
+                "already_clean": False,
                 "neo4j_uri": cfg["uri"],
                 "neo4j_database": cfg["database"],
                 "manifest_path": str(resolved_manifest),
-                "manifest_removed": False,
-                "deleted": {
-                    "alerts_deleted": 0,
-                    "flows_deleted": 0,
-                    "definitions_deleted": 0,
-                    "ips_deleted": 0,
-                    "domains_deleted": 0,
-                },
+                "manifest_removed": True,
+                "deleted": deleted,
             }
-
-        manifest = load_and_validate_manifest(
-            resolved_manifest,
-            expected_uri=cfg["uri"],
-            expected_database=cfg["database"],
-        )
-
-        # Verify all existing nodes matching manifest IDs match expected digests & metadata
-        # before deleting anything.
-        collision_issues = _find_fixture_collisions(db_state, bundle)
-        if collision_issues:
-            raise DemoCollisionError(
-                "Cleanup preflight refused due to entity mismatch: "
-                + "; ".join(collision_issues)
-            )
-
-        ownership_issues = _verify_existing_nodes_owned_by_manifest(db_state, manifest)
-        if ownership_issues:
-            raise DemoCollisionError(
-                "Cleanup preflight refused due to ownership mismatch: "
-                + "; ".join(ownership_issues)
-            )
-
-        flow_digest_rows = [
-            {"id": oid, "payload_digest": digest}
-            for oid, digest in sorted(manifest["flow_digests"].items())
-        ]
-        alert_digest_rows = [
-            {"id": eid, "payload_digest": digest}
-            for eid, digest in sorted(manifest["alert_digests"].items())
-        ]
-
-        deleted = cleanup_owned_entities(
-            driver,
-            event_ids=manifest["alert_digests"].keys(),
-            obs_ids=manifest["flow_digests"].keys(),
-            def_ids=manifest["definition_ids"],
-            scoped_ids=manifest["scoped_ip_ids"],
-            domain_ids=manifest["domain_ids"],
-            flow_digests=flow_digest_rows,
-            alert_digests=alert_digest_rows,
-            skip_def_ids=manifest["preexisting_definition_ids"],
-            skip_scoped_ids=manifest["preexisting_scoped_ip_ids"],
-            skip_domain_ids=manifest["preexisting_domain_ids"],
-        )
-
-        with driver.session() as session:
-            remaining_state = session.execute_read(
-                lambda tx: _inspect_demo_db_state_in_tx(tx, bundle=bundle)
-            )
-
-        residual_flows = [
-            oid for oid in manifest["flow_digests"] if oid in remaining_state["flows_by_id"]
-        ]
-        residual_alerts = [
-            eid for eid in manifest["alert_digests"] if eid in remaining_state["alerts_by_id"]
-        ]
-        if residual_flows or residual_alerts:
-            raise RuntimeError(
-                "Cleanup failed post-deletion verification: residual owned entities remain "
-                f"(flows={residual_flows}, alerts={residual_alerts})."
-            )
-
-        resolved_manifest.unlink()
-        return {
-            "command": "cleanup",
-            "status": "ok",
-            "already_clean": False,
-            "neo4j_uri": cfg["uri"],
-            "neo4j_database": cfg["database"],
-            "manifest_path": str(resolved_manifest),
-            "manifest_removed": True,
-            "deleted": deleted,
-        }
-    finally:
-        driver.close()
+        finally:
+            driver.close()
 
 
 def _format_human_seed(res: Dict[str, Any]) -> str:

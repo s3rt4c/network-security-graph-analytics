@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { getHealth, getReady } from './api/system';
 import { Header } from './components/layout/Header';
 import type { ActiveView } from './components/layout/Header';
@@ -23,6 +23,17 @@ export const App: React.FC = () => {
   // System status
   const [apiStatus, setApiStatus] = useState<'ok' | 'error' | 'loading'>('loading');
   const [dbStatus, setDbStatus] = useState<'ready' | 'error' | 'loading'>('loading');
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const healthRequestIdRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      healthRequestIdRef.current += 1;
+    };
+  }, []);
 
   // Cross-view investigation context
   const [centerIp, setCenterIp] = useState<string | null>(null);
@@ -37,24 +48,39 @@ export const App: React.FC = () => {
     nonce: number;
   }>({ tab: 'legacy', nonce: 0 });
 
-  // Check system health and readiness
+  // Check system health and readiness (request-ID guarded against stale out-of-order responses)
   const checkHealth = useCallback(() => {
-    getHealth()
-      .then((res) => {
-        setApiStatus(res.status === 'ok' ? 'ok' : 'error');
-      })
-      .catch(() => {
-        setApiStatus('error');
-      });
+    const requestId = ++healthRequestIdRef.current;
 
-    getReady()
-      .then((res) => {
-        setDbStatus(res.status === 'ready' && res.database === 'connected' ? 'ready' : 'error');
-      })
-      .catch(() => {
+    Promise.allSettled([getHealth(), getReady()]).then(([healthRes, readyRes]) => {
+      if (!isMountedRef.current || requestId !== healthRequestIdRef.current) {
+        return;
+      }
+
+      if (healthRes.status === 'fulfilled') {
+        setApiStatus(healthRes.value.status === 'ok' ? 'ok' : 'error');
+      } else {
+        setApiStatus('error');
+      }
+
+      if (readyRes.status === 'fulfilled') {
+        setDbStatus(
+          readyRes.value.status === 'ready' && readyRes.value.database === 'connected'
+            ? 'ready'
+            : 'error'
+        );
+      } else {
         setDbStatus('error');
-      });
+      }
+
+      setIsCheckingHealth(false);
+    });
   }, []);
+
+  const handleManualHealthRetry = useCallback(() => {
+    setIsCheckingHealth(true);
+    checkHealth();
+  }, [checkHealth]);
 
   useEffect(() => {
     checkHealth();
@@ -108,7 +134,8 @@ export const App: React.FC = () => {
         onViewChange={handleHeaderViewChange}
         apiStatus={apiStatus}
         dbStatus={dbStatus}
-        onRetryHealth={checkHealth}
+        isCheckingHealth={isCheckingHealth}
+        onRetryHealth={handleManualHealthRetry}
       />
 
       {/* Database Offline Warning Banner */}
@@ -127,8 +154,10 @@ export const App: React.FC = () => {
             <strong>Neo4j Database Unavailable (HTTP 503):</strong> The FastAPI backend is running, but the Neo4j instance is unreachable or unconfigured. Queries will fail until Neo4j is available.
           </div>
           <button
+            type="button"
             className="btn-secondary"
-            onClick={checkHealth}
+            onClick={handleManualHealthRetry}
+            disabled={isCheckingHealth}
             style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem', flexShrink: 0 }}
           >
             Retry Connection

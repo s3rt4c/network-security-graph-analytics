@@ -21,7 +21,6 @@ import type {
 } from '../api/types';
 import { Skeleton } from '../components/common/Skeleton';
 import { Tag } from '../components/common/Badge';
-import { formatSafeCount } from '../utils/alertTriageHelpers';
 import {
   formatObservedBytes,
   formatObservedPackets,
@@ -60,16 +59,9 @@ function parseSafeCountBigInt(value: SafeCount | null | undefined): bigint | nul
   return null;
 }
 
-function computeUnverifiedIncompleteCount(
-  allCorrelationsTotal: SafeCount | null,
-  verifiedCorrelationsTotal: SafeCount | null
-): string | null {
-  const allBig = parseSafeCountBigInt(allCorrelationsTotal);
-  const verifiedBig = parseSafeCountBigInt(verifiedCorrelationsTotal);
-  if (allBig === null || verifiedBig === null) {
-    return null;
-  }
-  return (allBig > verifiedBig ? allBig - verifiedBig : 0n).toString();
+function formatSafeCountExact(value: SafeCount | null | undefined): string | null {
+  const parsed = parseSafeCountBigInt(value);
+  return parsed !== null ? parsed.toString() : null;
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
@@ -84,7 +76,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   // V2 Zeek-Suricata Read-Only Summary (Phase 5A)
   const [v2AlertEventsTotal, setV2AlertEventsTotal] = useState<SafeCount | null>(null);
   const [v2VerifiedTotal, setV2VerifiedTotal] = useState<SafeCount | null>(null);
-  const [v2AllTotal, setV2AllTotal] = useState<SafeCount | null>(null);
+  const [v2UnverifiedIncompleteTotal, setV2UnverifiedIncompleteTotal] = useState<SafeCount | null>(
+    null
+  );
   const [v2Loading, setV2Loading] = useState<boolean>(true);
   const [v2Error, setV2Error] = useState<string | null>(null);
   const [v2RetryNonce, setV2RetryNonce] = useState<number>(0);
@@ -121,10 +115,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
         controller.signal
       ),
       listAlertFlowCorrelations(
-        { limit: 1, offset: 0, include_unverified: true },
+        {
+          limit: 1,
+          offset: 0,
+          include_unverified: true,
+          verification_status: 'unverified_incomplete',
+        },
         controller.signal
       ),
-    ]).then(([alertsRes, verifiedRes, allCorrRes]) => {
+    ]).then(([alertsRes, verifiedRes, unverifiedIncompleteRes]) => {
       if (
         controller.signal.aborted ||
         !isMountedRef.current ||
@@ -157,14 +156,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
         );
       }
 
-      if (allCorrRes.status === 'fulfilled') {
-        setV2AllTotal(allCorrRes.value.total);
+      if (unverifiedIncompleteRes.status === 'fulfilled') {
+        setV2UnverifiedIncompleteTotal(unverifiedIncompleteRes.value.total);
       } else {
-        setV2AllTotal(null);
+        setV2UnverifiedIncompleteTotal(null);
         errors.push(
-          allCorrRes.reason instanceof Error
-            ? allCorrRes.reason.message
-            : 'Failed to load unverified correlation count'
+          unverifiedIncompleteRes.reason instanceof Error
+            ? unverifiedIncompleteRes.reason.message
+            : 'Failed to load unverified incomplete correlation count'
         );
       }
 
@@ -184,7 +183,9 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
     setV2RetryNonce((prev) => prev + 1);
   };
 
-  const v2UnverifiedIncompleteTotal = computeUnverifiedIncompleteCount(v2AllTotal, v2VerifiedTotal);
+  const formattedV2AlertEventsTotal = formatSafeCountExact(v2AlertEventsTotal);
+  const formattedV2VerifiedTotal = formatSafeCountExact(v2VerifiedTotal);
+  const formattedV2UnverifiedIncompleteTotal = formatSafeCountExact(v2UnverifiedIncompleteTotal);
 
   // Initial load for counts and analytics summary
   useEffect(() => {
@@ -426,8 +427,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             >
               {v2Loading ? (
                 <Skeleton height="28px" width="60px" />
-              ) : v2AlertEventsTotal !== null ? (
-                formatSafeCount(v2AlertEventsTotal)
+              ) : formattedV2AlertEventsTotal !== null ? (
+                formattedV2AlertEventsTotal
               ) : (
                 '—'
               )}
@@ -454,8 +455,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             >
               {v2Loading ? (
                 <Skeleton height="28px" width="60px" />
-              ) : v2VerifiedTotal !== null ? (
-                formatSafeCount(v2VerifiedTotal)
+              ) : formattedV2VerifiedTotal !== null ? (
+                formattedV2VerifiedTotal
               ) : (
                 '—'
               )}
@@ -482,8 +483,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
             >
               {v2Loading ? (
                 <Skeleton height="28px" width="60px" />
-              ) : v2UnverifiedIncompleteTotal !== null ? (
-                v2UnverifiedIncompleteTotal
+              ) : formattedV2UnverifiedIncompleteTotal !== null ? (
+                formattedV2UnverifiedIncompleteTotal
               ) : (
                 '—'
               )}

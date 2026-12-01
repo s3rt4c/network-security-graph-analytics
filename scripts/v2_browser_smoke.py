@@ -536,9 +536,11 @@ def run_browser_smoke() -> None:
                 ) as ov_ver_resp_info, page.expect_response(
                     lambda r: urlparse(r.url).path == "/api/v1/correlations/alert-flows"
                     and parse_qs(urlparse(r.url).query).get("limit") == ["1"]
-                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["true"],
+                    and parse_qs(urlparse(r.url).query).get("include_unverified") == ["true"]
+                    and parse_qs(urlparse(r.url).query).get("verification_status")
+                    == ["unverified_incomplete"],
                     timeout=20000,
-                ) as ov_all_resp_info:
+                ) as ov_unv_resp_info:
                     page.goto(
                         f"http://{_VITE_HOST}:{_VITE_PORT}/",
                         wait_until="domcontentloaded",
@@ -549,16 +551,16 @@ def run_browser_smoke() -> None:
 
                 ov_alerts_resp = ov_alerts_resp_info.value
                 ov_ver_resp = ov_ver_resp_info.value
-                ov_all_resp = ov_all_resp_info.value
+                ov_unv_resp = ov_unv_resp_info.value
                 assert ov_alerts_resp.status == 200
                 assert ov_ver_resp.status == 200
-                assert ov_all_resp.status == 200
+                assert ov_unv_resp.status == 200
                 observed_overview_payloads.append((ov_alerts_resp.url, ov_alerts_resp.json()))
                 observed_overview_payloads.append((ov_ver_resp.url, ov_ver_resp.json()))
-                observed_overview_payloads.append((ov_all_resp.url, ov_all_resp.json()))
+                observed_overview_payloads.append((ov_unv_resp.url, ov_unv_resp.json()))
                 assert observed_overview_payloads[0][1].get("total") == 7
                 assert observed_overview_payloads[1][1].get("total") == 3
-                assert observed_overview_payloads[2][1].get("total") == 4
+                assert observed_overview_payloads[2][1].get("total") == 1
 
                 # Phase 5A: Verify Overview V2 summary counts & direct V2 navigation
                 page.get_by_role("heading", name="V2 Zeek–Suricata Investigation").wait_for(

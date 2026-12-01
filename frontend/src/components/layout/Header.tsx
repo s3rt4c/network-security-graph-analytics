@@ -8,6 +8,7 @@ interface HeaderProps {
   onViewChange: (view: ActiveView) => void;
   apiStatus: 'ok' | 'error' | 'loading';
   dbStatus: 'ready' | 'error' | 'loading';
+  isCheckingHealth?: boolean;
   onRetryHealth?: () => void;
 }
 
@@ -16,6 +17,7 @@ export const Header: React.FC<HeaderProps> = ({
   onViewChange,
   apiStatus,
   dbStatus,
+  isCheckingHealth = false,
   onRetryHealth,
 }) => {
   const navItems: { id: ActiveView; label: string }[] = [
@@ -26,6 +28,21 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'path', label: 'Path Finder' },
     { id: 'import', label: 'Import Data' },
   ];
+
+  const isChecking =
+    isCheckingHealth || apiStatus === 'loading' || dbStatus === 'loading';
+  const apiLabel =
+    apiStatus === 'ok'
+      ? 'API Liveness'
+      : apiStatus === 'loading'
+        ? 'API Checking...'
+        : 'API Offline';
+  const dbLabel =
+    dbStatus === 'ready'
+      ? 'Neo4j Connected'
+      : dbStatus === 'loading'
+        ? 'Neo4j Checking...'
+        : 'Neo4j 503';
 
   return (
     <header
@@ -73,9 +90,16 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Accessible Connectivity Status Trigger */}
         <button
           type="button"
+          className="header-focus-target"
           onClick={onRetryHealth}
-          aria-label="Re-verify API and Neo4j connectivity"
-          title="Click to re-verify connectivity"
+          disabled={isChecking || !onRetryHealth}
+          aria-busy={isChecking}
+          aria-label={`${apiLabel}, ${dbLabel}. Re-verify API and Neo4j connectivity`}
+          title={
+            isChecking
+              ? 'Checking API and Neo4j connectivity...'
+              : 'Click to re-verify connectivity'
+          }
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -86,16 +110,8 @@ export const Header: React.FC<HeaderProps> = ({
             border: '1px solid transparent',
           }}
         >
-          <StatusPill
-            label={apiStatus === 'ok' ? 'API Liveness' : apiStatus === 'loading' ? 'API Checking...' : 'API Offline'}
-            status={apiStatus}
-            onDark
-          />
-          <StatusPill
-            label={dbStatus === 'ready' ? 'Neo4j Connected' : dbStatus === 'loading' ? 'Neo4j Checking...' : 'Neo4j 503'}
-            status={dbStatus}
-            onDark
-          />
+          <StatusPill label={apiLabel} status={apiStatus} onDark />
+          <StatusPill label={dbLabel} status={dbStatus} onDark />
         </button>
       </div>
 
@@ -117,6 +133,9 @@ export const Header: React.FC<HeaderProps> = ({
           return (
             <button
               key={item.id}
+              type="button"
+              className="header-focus-target"
+              aria-current={isActive ? 'page' : undefined}
               onClick={() => onViewChange(item.id)}
               style={{
                 padding: '0.55rem 0',
