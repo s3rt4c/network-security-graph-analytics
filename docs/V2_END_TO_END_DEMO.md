@@ -1,6 +1,6 @@
 [← Back to README](../README.md)
 
-# V2 Zeek–Suricata End-to-End Workflow Validation & Synthetic Demo (Phase 4E)
+# V2 Zeek–Suricata End-to-End Workflow Validation & Synthetic Demo (Phases 4E–5A)
 
 ---
 
@@ -10,16 +10,17 @@ This guide documents how to reproduce and verify the complete V2 Zeek–Suricata
 
 ```text
 Synthetic Zeek conn.log JSONL + Suricata EVE JSONL (tests/fixtures/demo_v2/)
-  └─▶ Streaming V2 parsers & Neo4j ingestion CLIs (src.services.zeek_ingestion, src.services.suricata_ingestion)
+  └─▶ One-Command V2 Dataset Preparation CLI (scripts/v2_demo.py) -> real V2 services
         └─▶ Neo4j (:FlowObservation), (:AlertEvent), (:AlertDefinition), (:IPAddress), (:RoutingDomain)
-              └─▶ Phase 4A/4B Correlation Runner (src.services.correlation_service)
-                    └─▶ Persisted (:AlertEvent)-[:CORRELATED_WITH]->(:FlowObservation) edges
-                          └─▶ FastAPI Read-Only V2 Query API (src.api.app:app)
-                                └─▶ React Phase 4D Alert–Flow Correlations Explorer (frontend/)
+              └─▶ Persisted (:AlertEvent)-[:CORRELATED_WITH]->(:FlowObservation) edges
+                    └─▶ FastAPI Read-Only V2 Query API (src.api.app:app)
+                          └─▶ React V2 Overview Entrypoint, Suricata Triage, Graph & Correlation Explorers
 ```
 
+> **Scope Clarification:** `scripts/v2_demo.py` provides **one-command V2 dataset preparation** (`seed`, `status`, `cleanup`) against a disposable local Neo4j container using the real ingestion and correlation services. Starting the Neo4j Docker container, the FastAPI backend (`uvicorn`), and the Vite frontend dev server (`npm run dev`) remain separate explicit commands.
+>
 > **Strict Separation from Legacy V1 Quick Demo:**
-> The top-level [README Quick Demo](../README.md#quick-demo-with-synthetic-samples) uses legacy **V1** traffic TSV (`data/samples/sample_traffic_enriched.tsv`) + Snort alert-fact JSON (`data/samples/sample_alerts.json`) + browser **Import Data**. Browser **Import Data** does **not** ingest V2 Zeek `conn.log` JSONL or Suricata EVE JSONL logs. Use the V2 CLI services documented below for Zeek and Suricata V2 workflows.
+> The top-level [README Quick Demo](../README.md#quick-demo-with-synthetic-samples) uses legacy **V1** traffic TSV (`data/samples/sample_traffic_enriched.tsv`) + Snort alert-fact JSON (`data/samples/sample_alerts.json`) + browser **Import Data**. Browser **Import Data** does **not** ingest V2 Zeek `conn.log` JSONL or Suricata EVE JSONL logs—and running V1 browser workspace replacement deletes all active V1 **and** V2 nodes (`FlowObservation`, `AlertEvent`, `AlertDefinition`, `CORRELATED_WITH`) in Neo4j. Use the V2 demo CLI or V2 CLI services documented below for Zeek and Suricata workflows.
 
 ---
 
@@ -32,7 +33,7 @@ Synthetic Zeek conn.log JSONL + Suricata EVE JSONL (tests/fixtures/demo_v2/)
 
 ---
 
-## 3. Disposable Neo4j Setup
+## 3. Quick Start: Disposable Neo4j & One-Command V2 Dataset Preparation
 
 Start the disposable Neo4j 5.26.29 test container defined in [compose.yaml](../compose.yaml):
 
@@ -43,9 +44,10 @@ docker compose up -d neo4j-test
 Wait until the container healthcheck reports `healthy` (`17474` HTTP, `17687` Bolt).
 
 > **Safety Notice:**
-> - Credentials in [compose.yaml](../compose.yaml) (`neo4j` / `phase6-test-password`) are **strictly test-only defaults for disposable local containers** and must never be used in production.
-> - **Never** point `NEO4J_TEST_URI` at a remote, shared, or production database, and **never** run unrestricted cleanup commands such as `MATCH (n) DETACH DELETE n` against an unverified or shared Neo4j database.
-> - Both `scripts/v2_browser_smoke.py` and `tests/test_v2_end_to_end_integration.py` enforce fail-closed loopback-only URI checks (`localhost`, `127.0.0.1`, `::1`). In addition, `scripts/v2_browser_smoke.py` refuses to execute against any non-empty database (`MATCH (n) RETURN count(n)` must equal `0`) and refuses to proceed if local ports `127.0.0.1:8000` or `127.0.0.1:5173` are already occupied.
+> - Credentials in [compose.yaml](../compose.yaml) (`neo4j` / `phase6-test-password`) are **strictly test-only defaults for disposable local containers** and must never be used in production. Never commit live credentials to source.
+> - **Never** point `NEO4J_URI` or `NEO4J_TEST_URI` at a remote, shared, or production database, and **never** run unrestricted cleanup commands such as `MATCH (n) DETACH DELETE n`.
+> - `scripts/v2_demo.py` enforces loopback-only URI checks (`localhost`, `127.0.0.1`, `::1`, rejecting embedded credentials/paths/queries), rejects non-default `NEO4J_DATABASE` names and verifies the active Neo4j database name via read-only `CALL db.info()`, requires explicit disposable confirmation (`V2_DEMO_ALLOW_DISPOSABLE_DB=1` or `--confirm-disposable-target`) for mutating `seed` and `cleanup` commands, acquires a non-blocking cross-process OS lock during mutations, fails closed on pre-existing ID/digest/external-relationship collisions, and tracks owned entities in a local ownership manifest (`.v2_demo_manifest.json`, gitignored). The manifest uses a canonical SHA-256 integrity checksum (**not** an authenticated cryptographic signature; the manifest is trusted local state) bound to the Neo4j URI, database name, Neo4j database UUID (`neo4j_db_id`), and fixture fingerprint, and `cleanup` additionally cross-checks every target ID and immutable property against the real parser-computed fixtures inside the write transaction before deleting.
+> - Both `scripts/v2_browser_smoke.py` and `tests/test_v2_end_to_end_integration.py` enforce fail-closed loopback-only URI checks. In addition, `scripts/v2_browser_smoke.py` refuses to execute against any non-empty database (`MATCH (n) RETURN count(n)` must equal `0`) and refuses to proceed if local ports `127.0.0.1:8000` or `127.0.0.1:5173` are already occupied.
 
 Configure session-local environment variables (do not commit credentials to `.env` if shared):
 
@@ -54,6 +56,7 @@ Configure session-local environment variables (do not commit credentials to `.en
 export NEO4J_URI="bolt://localhost:17687"
 export NEO4J_USERNAME="neo4j"
 export NEO4J_PASSWORD="phase6-test-password"
+export V2_DEMO_ALLOW_DISPOSABLE_DB="1"
 export DATA_IMPORT_ENABLED="false"
 ```
 
@@ -62,7 +65,45 @@ export DATA_IMPORT_ENABLED="false"
 $env:NEO4J_URI = "bolt://localhost:17687"
 $env:NEO4J_USERNAME = "neo4j"
 $env:NEO4J_PASSWORD = "phase6-test-password"
+$env:V2_DEMO_ALLOW_DISPOSABLE_DB = "1"
 $env:DATA_IMPORT_ENABLED = "false"
+```
+
+Seed the full V2 demo dataset (including Scenario E's `unverified_incomplete` `CANDIDATE_SET_TRUNCATED` lifecycle) and verify read-only status:
+
+```bash
+# Seed all 9 FlowObservations, 7 AlertEvents, 6 AlertDefinitions, 3 verified + 1 unverified_incomplete link:
+python scripts/v2_demo.py seed --include-unverified
+
+# Or seed only the baseline dataset (8 FlowObservations, 7 AlertEvents, 6 AlertDefinitions, 4 verified links):
+# python scripts/v2_demo.py seed
+
+# Read-only status inspection (zero writes, zero schema DDL):
+python scripts/v2_demo.py status
+```
+
+Accepted CLI argument ordering supports flags before or after the subcommand (plus `--json` for machine-readable output and `--manifest-path PATH` to override the default `.v2_demo_manifest.json` location):
+- `python scripts/v2_demo.py seed [--include-unverified] [--confirm-disposable-target] [--manifest-path PATH] [--json]`
+- `python scripts/v2_demo.py status [--manifest-path PATH] [--json]`
+- `python scripts/v2_demo.py cleanup [--confirm-disposable-target] [--manifest-path PATH] [--json]`
+
+Next, start the FastAPI backend and React Vite frontend in two separate terminals:
+
+```bash
+# Terminal 1 — FastAPI read-oriented backend
+uvicorn src.api.app:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — React + Vite frontend dev server
+cd frontend && npm run dev
+```
+
+Open `http://localhost:5173`: the **Overview** page shows the **V2 Zeek–Suricata Investigation** summary (`7` Suricata `AlertEvent`s, `3` verified persisted correlations, `1` unverified incomplete link when `--include-unverified` was used) with one-click **Open Suricata Events** and **Open Alert–Flow Correlations** buttons.
+
+When finished, run owned-only cleanup (removes only verified demo-owned entities while preserving any unrelated V1/V2 records):
+
+```bash
+python scripts/v2_demo.py cleanup
+docker compose down
 ```
 
 ---
@@ -99,7 +140,9 @@ All fixtures reside under [`tests/fixtures/demo_v2/`](../tests/fixtures/demo_v2/
 
 ---
 
-## 5. Ingestion & Correlation CLI Commands
+## 5. Advanced Reference: Manual Ingestion & Correlation CLI Commands
+
+(When using `python scripts/v2_demo.py seed`, the steps below are already executed automatically via the real services. Retain these manual commands as reference for custom datasets or step-by-step troubleshooting.)
 
 Run each V2 service CLI from the repository root (note: V2 ingestion automatically runs `ensure_schema(driver)` and refuses unmigrated legacy databases with `MigrationRequiredError`; on Windows PowerShell, replace `\` line continuations with PowerShell backticks `` ` `` or run each command on a single line):
 
@@ -154,6 +197,7 @@ python -m src.services.correlation_service --routing-domain-id demo-v2-branch
 - **`demo-v2-branch` ingestion:** 1 Zeek `FlowObservation`, 2 Suricata `AlertEvent` nodes
 - **`demo-v2-corp` correlation summary:** `alerts_evaluated: 5`, `strong: 3`, `ambiguous: 1`, `rejected: 1`, `correlations_created: 3`, `has_more: false`
 - **`demo-v2-branch` correlation summary:** `alerts_evaluated: 2`, `strong: 1`, `rejected: 1`, `correlations_created: 1`, `has_more: false`
+- **Combined dataset summary:** Baseline = `8` `FlowObservation`s, `7` `AlertEvent`s, `6` `AlertDefinition`s, `4` `verified` `CORRELATED_WITH` edges (`0` `unverified_incomplete`). With `--include-unverified` (Scenario E rival flow + `--candidate-cap 1`) = `9` `FlowObservation`s, `7` `AlertEvent`s, `6` `AlertDefinition`s, `3` `verified` + `1` `unverified_incomplete` (`CANDIDATE_SET_TRUNCATED`).
 
 ---
 
@@ -241,7 +285,7 @@ cd frontend && npm run dev
 ```
 
 Manual walkthrough at `http://localhost:5173`:
-1. Confirm header pills display **API Liveness** and **Neo4j Connected**.
+1. Confirm header pills display **API Liveness** and **Neo4j Connected**, and confirm the **V2 Zeek–Suricata Investigation** card on **Overview** shows `7` Suricata AlertEvents, `3` verified persisted correlations, and `1` unverified incomplete persisted link (when `--include-unverified` was seeded). You can jump directly to V2 views using **Open Suricata Events** or **Open Alert–Flow Correlations** (while top-bar navigation keeps Legacy V1 tabs as defaults).
 2. Click **Correlations** in the top navigation bar; confirm **Legacy Correlations** is selected by default.
 3. Click the **Alert–Flow Correlations** tab.
 4. Observe persisted `verified` rows (`CDemoCorpStrong01`, `CDemoCorpIsoFlow01`, `CDemoBranchIsoFlow01`); notice `unverified_incomplete` edges remain hidden under the safe default.
@@ -325,8 +369,10 @@ WITH ip, count(r) AS other_rels
 WHERE other_rels = 0
 DETACH DELETE ip;
 MATCH (ad:AlertDefinition {ruleset_namespace: 'demo-v2-rules'})
-WHERE NOT (()-[:TRIGGERED_RULE]->(ad))
-DETACH DELETE ad;
+OPTIONAL MATCH (ad)-[r]-()
+WITH ad, count(r) AS rels
+WHERE rels = 0
+DELETE ad;
 MATCH (rd:RoutingDomain)
 WHERE rd.domain_id IN ['demo-v2-corp', 'demo-v2-branch']
 OPTIONAL MATCH (rd)-[r]-()
@@ -357,7 +403,8 @@ docker compose down
 - **Read-Only V2 UI & CLI-Driven V2 Ingestion:** The V2 browser interface, `/api/v1/correlations/alert-flows*`, `/api/v1/alert-events`, `/api/v1/alert-events/{event_id}`, `/api/v1/flow-observations/{observation_id}`, and `/api/v1/graph/v2/alert-events/{event_id}` endpoints are strictly read-only. Zeek and Suricata V2 ingestion and Phase 4B correlation runs remain CLI/service operations; the legacy browser **Import Data** workflow does not ingest V2 logs.
 - **Persisted vs Real-Time Verification:** `verification_status` reflects the last stored Phase 4B evaluation, and `has_persisted_correlation` in the triage list only indicates persisted edge presence (never evaluation completeness or a security verdict).
 - **Phase 4C–4G.1 Scope:** `/api/v1/correlations/alert-flows*` remains compact correlation edge metadata; `/api/v1/alert-events` enables independent V2 Suricata `AlertEvent` triage; `/api/v1/graph/v2/alert-events/{event_id}` renders a strictly bounded single-alert investigation graph (defaulting to verified `CORRELATED_WITH` links with explicit opt-in `include_unverified=true` and `max_correlations` cap); while forensic modals/inspectors lazily retrieve persisted `AlertEvent`/`AlertDefinition` and `FlowObservation` details via `/api/v1/alert-events/{event_id}` and `/api/v1/flow-observations/{observation_id}` (still omitting unpersisted Phase 4A candidate arrays, raw `*_epoch_ns`, and internal `elementId` values). Unrestricted multi-hop shared-IP expansion remains out of scope for Phase 4G.1.
-- **Read Committed Isolation:** Neo4j Read Committed isolation does not provide cross-query snapshot isolation; concurrent ingestion and multi-query API reads inside `execute_read` can observe committed changes between queries.
+- **Read Committed Isolation & Multi-Transaction Demo Seeding:** Neo4j Read Committed isolation does not provide cross-query snapshot isolation; concurrent ingestion and multi-query API reads inside `execute_read` can observe committed changes between queries. Likewise, `scripts/v2_demo.py seed` executes multiple real ingestion and correlation transactions (each batch commits atomically, not the whole multi-step seed as one transaction); partial failures leave an incomplete local manifest checkpoint so `seed` can be retried idempotently or `cleanup` can remove owned entities.
+- **Demo Manifest Local-State Trust Model:** `.v2_demo_manifest.json` uses an unkeyed canonical SHA-256 integrity checksum to detect accidental corruption/truncation (not a cryptographic signature against a local attacker with filesystem write access). Safety against deleting unrelated graph nodes does not rely solely on the checksum: every manifest ID and digest is cross-checked against the real parser-computed demo fixtures, the live Neo4j database UUID (`neo4j_db_id`), and immutable node properties plus external-relationship checks inside the cleanup write transaction. An OS-level advisory lock prevents concurrent `v2_demo.py` processes on the same host from racing, though external processes modifying Neo4j directly during `seed` remain outside CLI lock scope.
 - **Authentication / RBAC:** Multi-user authentication and role-based access control are not implemented in Phases 3A–4G.1; `routing_domain_id` scoping is a data filter, not an authentication boundary. This synthetic demonstration is for engineering evaluation and is not a production-hardened deployment.
 - **Small Synthetic Dataset:** Validates semantic correctness and workflow wiring, not production performance or high-volume telemetry throughput.
 - **Vite Development Server in Browser Smoke:** `scripts/v2_browser_smoke.py` and the CI `v2-browser-smoke` job exercise the Vite development server proxy against local `uvicorn`, not a hardened production reverse-proxy deployment serving static built assets.

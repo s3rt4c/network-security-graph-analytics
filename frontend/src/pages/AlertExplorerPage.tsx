@@ -1,23 +1,25 @@
 import React, { useId, useRef, useState } from 'react';
 import { LegacyAlertFactsView } from '../components/alerts/LegacyAlertFactsView';
 import { SuricataEventsView } from '../components/alerts/SuricataEventsView';
+import type { NavigationContext } from '../App';
 import type { ActiveView } from '../components/layout/Header';
 
-type AlertExplorerTab = 'legacy' | 'suricata';
+export type AlertExplorerTab = 'legacy' | 'suricata';
 
 interface AlertExplorerPageProps {
-  onNavigate?: (
-    view: ActiveView,
-    context?: { centerIp?: string; sourceIp?: string; targetIp?: string }
-  ) => void;
+  initialTab?: AlertExplorerTab;
+  onNavigate?: (view: ActiveView, context?: NavigationContext) => void;
 }
 
 /**
  * Top-level Alert Explorer wrapper cleanly separating Legacy V1 AlertFacts (default)
  * from V2 discrete Suricata AlertEvent triage & forensic inspection.
  */
-export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({ onNavigate }) => {
-  const [activeTab, setActiveTab] = useState<AlertExplorerTab>('legacy');
+export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
+  initialTab = 'legacy',
+  onNavigate,
+}) => {
+  const [activeTab, setActiveTab] = useState<AlertExplorerTab>(initialTab);
   const idPrefix = useId();
   const legacyTabRef = useRef<HTMLButtonElement>(null);
   const suricataTabRef = useRef<HTMLButtonElement>(null);

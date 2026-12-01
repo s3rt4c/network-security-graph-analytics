@@ -1447,4 +1447,66 @@ describe('CorrelationsPage Component', () => {
     ).toHaveAttribute('aria-selected', 'true');
     expect(within(reopenedDialog).getByText(EVIDENCE_DIGEST_2)).toBeInTheDocument();
   });
+
+  it('supports initialTab="v2" without initial Legacy V1 fetches while preserving default Legacy V1 tab and keyboard navigation', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/v1/correlations/alert-flows')) {
+        return mockJsonResponse({
+          items: [makeV2Record({ zeek_uid: 'CzeekDirectEntryV2' })],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        });
+      }
+      return mockJsonResponse({
+        items: [LEGACY_V1_CORRELATION],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { unmount } = render(<CorrelationsPage initialTab="v2" />);
+
+    const v2Tab = screen.getByRole('tab', { name: /Alert–Flow Correlations/i });
+    const legacyTab = screen.getByRole('tab', { name: /Legacy Correlations/i });
+    expect(v2Tab).toHaveAttribute('aria-selected', 'true');
+    expect(legacyTab).toHaveAttribute('aria-selected', 'false');
+    expect(await screen.findByText('CzeekDirectEntryV2')).toBeInTheDocument();
+
+    const calledUrlsWithV2Tab = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(
+      calledUrlsWithV2Tab.some((u) => u.includes('/api/v1/correlations/alert-flows'))
+    ).toBe(true);
+    expect(
+      calledUrlsWithV2Tab.some((u) => u.includes('/api/v1/correlations/traffic-alerts'))
+    ).toBe(false);
+
+    // Keyboard tablist navigation continues working from direct-entry V2 tab
+    fireEvent.keyDown(v2Tab, { key: 'ArrowLeft' });
+    expect(legacyTab).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('ET SCAN Potential SSH Scan')).toBeInTheDocument();
+
+    fireEvent.keyDown(legacyTab, { key: 'End' });
+    expect(v2Tab).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(v2Tab, { key: 'Home' });
+    expect(legacyTab).toHaveAttribute('aria-selected', 'true');
+
+    // Fresh default mount without initialTab stays on Legacy Correlations and skips V2 fetch
+    unmount();
+    fetchMock.mockClear();
+    render(<CorrelationsPage />);
+    expect(screen.getByRole('tab', { name: /Legacy Correlations/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    await waitFor(() => {
+      const defaultUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+      expect(defaultUrls.some((u) => u.includes('/api/v1/correlations/traffic-alerts'))).toBe(true);
+      expect(
+        defaultUrls.some((u) => u.includes('/api/v1/correlations/alert-flows'))
+      ).toBe(false);
+    });
+  });
 });

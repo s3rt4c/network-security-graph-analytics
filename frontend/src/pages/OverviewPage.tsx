@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   listIPs,
   listLayer2,
@@ -8,13 +8,16 @@ import {
 } from '../api/network';
 import type { EndpointAnalyticsSortBy } from '../api/network';
 import { listAlertFacts } from '../api/alerts';
-import { listTrafficAlertCorrelations } from '../api/correlations';
+import { listAlertFlowCorrelations, listTrafficAlertCorrelations } from '../api/correlations';
+import { listAlertEvents } from '../api/observations';
+import type { NavigationContext } from '../App';
 import type {
   ActiveView,
 } from '../components/layout/Header';
 import type {
   TrafficAnalyticsSummaryResponse,
   EndpointAnalyticsResponse,
+  SafeCount,
 } from '../api/types';
 import { Skeleton } from '../components/common/Skeleton';
 import { Tag } from '../components/common/Badge';
@@ -29,10 +32,36 @@ import {
   AlertTriangle,
   Route,
   ArrowRight,
+  ShieldAlert,
+  RefreshCw,
 } from 'lucide-react';
 
 interface OverviewPageProps {
-  onNavigate: (view: ActiveView, context?: { centerIp?: string; sourceIp?: string; targetIp?: string }) => void;
+  onNavigate: (view: ActiveView, context?: NavigationContext) => void;
+}
+
+function parseSafeCountBigInt(value: SafeCount | null | undefined): bigint | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      return null;
+    }
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+  }
+  return null;
+}
+
+function formatSafeCountExact(value: SafeCount | null | undefined): string | null {
+  const parsed = parseSafeCountBigInt(value);
+  return parsed !== null ? parsed.toString() : null;
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
@@ -44,6 +73,19 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
+  // V2 Zeek-Suricata Read-Only Summary (Phase 5A)
+  const [v2AlertEventsTotal, setV2AlertEventsTotal] = useState<SafeCount | null>(null);
+  const [v2VerifiedTotal, setV2VerifiedTotal] = useState<SafeCount | null>(null);
+  const [v2UnverifiedIncompleteTotal, setV2UnverifiedIncompleteTotal] = useState<SafeCount | null>(
+    null
+  );
+  const [v2Loading, setV2Loading] = useState<boolean>(true);
+  const [v2Error, setV2Error] = useState<string | null>(null);
+  const [v2RetryNonce, setV2RetryNonce] = useState<number>(0);
+
+  const isMountedRef = useRef<boolean>(true);
+  const v2RequestIdRef = useRef<number>(0);
+
   // Traffic Analytics (Phase 7D)
   const [analyticsSummary, setAnalyticsSummary] = useState<TrafficAnalyticsSummaryResponse | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState<boolean>(true);
@@ -53,6 +95,97 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   const [endpoints, setEndpoints] = useState<EndpointAnalyticsResponse[]>([]);
   const [endpointSort, setEndpointSort] = useState<EndpointAnalyticsSortBy>('fan_out');
   const [endpointsLoading, setEndpointsLoading] = useState<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  // Independent read-only V2 telemetry count loader (never breaks V1 Overview on failure)
+  useEffect(() => {
+    const controller = new AbortController();
+    const requestId = ++v2RequestIdRef.current;
+
+    Promise.allSettled([
+      listAlertEvents({ limit: 1, offset: 0 }, controller.signal),
+      listAlertFlowCorrelations(
+        { limit: 1, offset: 0, include_unverified: false },
+        controller.signal
+      ),
+      listAlertFlowCorrelations(
+        {
+          limit: 1,
+          offset: 0,
+          include_unverified: true,
+          verification_status: 'unverified_incomplete',
+        },
+        controller.signal
+      ),
+    ]).then(([alertsRes, verifiedRes, unverifiedIncompleteRes]) => {
+      if (
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        requestId !== v2RequestIdRef.current
+      ) {
+        return;
+      }
+
+      const errors: string[] = [];
+
+      if (alertsRes.status === 'fulfilled') {
+        setV2AlertEventsTotal(alertsRes.value.total);
+      } else {
+        setV2AlertEventsTotal(null);
+        errors.push(
+          alertsRes.reason instanceof Error
+            ? alertsRes.reason.message
+            : 'Failed to load Suricata AlertEvent count'
+        );
+      }
+
+      if (verifiedRes.status === 'fulfilled') {
+        setV2VerifiedTotal(verifiedRes.value.total);
+      } else {
+        setV2VerifiedTotal(null);
+        errors.push(
+          verifiedRes.reason instanceof Error
+            ? verifiedRes.reason.message
+            : 'Failed to load verified correlation count'
+        );
+      }
+
+      if (unverifiedIncompleteRes.status === 'fulfilled') {
+        setV2UnverifiedIncompleteTotal(unverifiedIncompleteRes.value.total);
+      } else {
+        setV2UnverifiedIncompleteTotal(null);
+        errors.push(
+          unverifiedIncompleteRes.reason instanceof Error
+            ? unverifiedIncompleteRes.reason.message
+            : 'Failed to load unverified incomplete correlation count'
+        );
+      }
+
+      setV2Error(errors.length > 0 ? errors[0] : null);
+      setV2Loading(false);
+    });
+
+    return () => {
+      v2RequestIdRef.current += 1;
+      controller.abort();
+    };
+  }, [v2RetryNonce]);
+
+  const handleRetryV2 = () => {
+    setV2Loading(true);
+    setV2Error(null);
+    setV2RetryNonce((prev) => prev + 1);
+  };
+
+  const formattedV2AlertEventsTotal = formatSafeCountExact(v2AlertEventsTotal);
+  const formattedV2VerifiedTotal = formatSafeCountExact(v2VerifiedTotal);
+  const formattedV2UnverifiedIncompleteTotal = formatSafeCountExact(v2UnverifiedIncompleteTotal);
 
   // Initial load for counts and analytics summary
   useEffect(() => {
@@ -188,6 +321,180 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
           {error} (Ensure backend API is running on port 8000 and Neo4j is connected)
         </div>
       )}
+
+      {/* V2 Zeek-Suricata Telemetry Summary & Direct Entrypoint */}
+      <section
+        className="card"
+        aria-label="V2 Zeek–Suricata Investigation"
+        style={{
+          padding: '1.35rem 1.5rem',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '1rem',
+          borderLeft: '4px solid var(--accent-primary)',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '1rem',
+          }}
+        >
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <ShieldAlert size={18} color="var(--accent-primary)" aria-hidden="true" />
+              <h3 style={{ fontSize: '1.15rem', fontWeight: 600 }}>
+                V2 Zeek–Suricata Investigation
+              </h3>
+            </div>
+            <p style={{ fontSize: '0.84rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+              Read-only persisted Suricata AlertEvent and Zeek FlowObservation correlation counts.
+              Persisted counts reflect prior correlation runs only and do not imply all ingested
+              alerts have been evaluated by the correlation engine.
+            </p>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.6rem' }}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => onNavigate('alerts', { alertTab: 'suricata' })}
+              style={{ fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+            >
+              <span>Open Suricata Events</span>
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => onNavigate('correlations', { correlationTab: 'v2' })}
+              style={{ fontSize: '0.8rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+            >
+              <span>Open Alert–Flow Correlations</span>
+              <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {v2Error && (
+          <div
+            className="warning-banner"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>V2 telemetry summary unavailable: {v2Error}</span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleRetryV2}
+              style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              <span>Retry V2 Summary</span>
+            </button>
+          </div>
+        )}
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+            gap: '0.9rem',
+          }}
+        >
+          <div
+            style={{
+              padding: '0.95rem 1.1rem',
+              borderRadius: 'var(--radius-sm)',
+              backgroundColor: 'var(--bg-surface-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Total Suricata AlertEvents
+            </div>
+            <div
+              data-testid="v2-overview-alert-events-count"
+              style={{ fontSize: '1.65rem', fontWeight: 600, color: 'var(--text-primary)', fontFamily: 'var(--font-family-mono)', marginTop: '0.3rem' }}
+            >
+              {v2Loading ? (
+                <Skeleton height="28px" width="60px" />
+              ) : formattedV2AlertEventsTotal !== null ? (
+                formattedV2AlertEventsTotal
+              ) : (
+                '—'
+              )}
+            </div>
+            <p style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+              Ingested discrete Suricata alert occurrences (linked and unlinked)
+            </p>
+          </div>
+
+          <div
+            style={{
+              padding: '0.95rem 1.1rem',
+              borderRadius: 'var(--radius-sm)',
+              backgroundColor: 'var(--bg-surface-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Verified Persisted Correlations
+            </div>
+            <div
+              data-testid="v2-overview-verified-correlations-count"
+              style={{ fontSize: '1.65rem', fontWeight: 600, color: 'var(--accent-emerald)', fontFamily: 'var(--font-family-mono)', marginTop: '0.3rem' }}
+            >
+              {v2Loading ? (
+                <Skeleton height="28px" width="60px" />
+              ) : formattedV2VerifiedTotal !== null ? (
+                formattedV2VerifiedTotal
+              ) : (
+                '—'
+              )}
+            </div>
+            <p style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+              Stored CORRELATED_WITH relationships with verification_status=&quot;verified&quot;
+            </p>
+          </div>
+
+          <div
+            style={{
+              padding: '0.95rem 1.1rem',
+              borderRadius: 'var(--radius-sm)',
+              backgroundColor: 'var(--bg-surface-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <div style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Unverified Incomplete Persisted Links
+            </div>
+            <div
+              data-testid="v2-overview-unverified-correlations-count"
+              style={{ fontSize: '1.65rem', fontWeight: 600, color: 'var(--accent-amber)', fontFamily: 'var(--font-family-mono)', marginTop: '0.3rem' }}
+            >
+              {v2Loading ? (
+                <Skeleton height="28px" width="60px" />
+              ) : formattedV2UnverifiedIncompleteTotal !== null ? (
+                formattedV2UnverifiedIncompleteTotal
+              ) : (
+                '—'
+              )}
+            </div>
+            <p style={{ fontSize: '0.77rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+              Prior links preserved when latest reevaluation was incomplete (hidden by default)
+            </p>
+          </div>
+        </div>
+      </section>
 
       {/* Semantic Notice */}
       <div className="info-banner">

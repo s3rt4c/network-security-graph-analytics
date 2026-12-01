@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { getHealth, getReady } from './api/system';
 import { Header } from './components/layout/Header';
 import type { ActiveView } from './components/layout/Header';
@@ -9,36 +9,78 @@ import { CorrelationsPage } from './pages/CorrelationsPage';
 import { PathFinderPage } from './pages/PathFinderPage';
 import { ImportDataPage } from './pages/ImportDataPage';
 
+export interface NavigationContext {
+  centerIp?: string;
+  sourceIp?: string;
+  targetIp?: string;
+  alertTab?: 'legacy' | 'suricata';
+  correlationTab?: 'legacy' | 'v2';
+}
+
 export const App: React.FC = () => {
   const [activeView, setActiveView] = useState<ActiveView>('overview');
 
   // System status
   const [apiStatus, setApiStatus] = useState<'ok' | 'error' | 'loading'>('loading');
   const [dbStatus, setDbStatus] = useState<'ready' | 'error' | 'loading'>('loading');
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const healthRequestIdRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      healthRequestIdRef.current += 1;
+    };
+  }, []);
 
   // Cross-view investigation context
   const [centerIp, setCenterIp] = useState<string | null>(null);
   const [pathSourceIp, setPathSourceIp] = useState<string | null>(null);
   const [pathTargetIp, setPathTargetIp] = useState<string | null>(null);
+  const [alertTabIntent, setAlertTabIntent] = useState<{
+    tab: 'legacy' | 'suricata';
+    nonce: number;
+  }>({ tab: 'legacy', nonce: 0 });
+  const [correlationTabIntent, setCorrelationTabIntent] = useState<{
+    tab: 'legacy' | 'v2';
+    nonce: number;
+  }>({ tab: 'legacy', nonce: 0 });
 
-  // Check system health and readiness
+  // Check system health and readiness (request-ID guarded against stale out-of-order responses)
   const checkHealth = useCallback(() => {
-    getHealth()
-      .then((res) => {
-        setApiStatus(res.status === 'ok' ? 'ok' : 'error');
-      })
-      .catch(() => {
-        setApiStatus('error');
-      });
+    const requestId = ++healthRequestIdRef.current;
 
-    getReady()
-      .then((res) => {
-        setDbStatus(res.status === 'ready' && res.database === 'connected' ? 'ready' : 'error');
-      })
-      .catch(() => {
+    Promise.allSettled([getHealth(), getReady()]).then(([healthRes, readyRes]) => {
+      if (!isMountedRef.current || requestId !== healthRequestIdRef.current) {
+        return;
+      }
+
+      if (healthRes.status === 'fulfilled') {
+        setApiStatus(healthRes.value.status === 'ok' ? 'ok' : 'error');
+      } else {
+        setApiStatus('error');
+      }
+
+      if (readyRes.status === 'fulfilled') {
+        setDbStatus(
+          readyRes.value.status === 'ready' && readyRes.value.database === 'connected'
+            ? 'ready'
+            : 'error'
+        );
+      } else {
         setDbStatus('error');
-      });
+      }
+
+      setIsCheckingHealth(false);
+    });
   }, []);
+
+  const handleManualHealthRetry = useCallback(() => {
+    setIsCheckingHealth(true);
+    checkHealth();
+  }, [checkHealth]);
 
   useEffect(() => {
     checkHealth();
@@ -52,16 +94,35 @@ export const App: React.FC = () => {
     setCenterIp(null);
     setPathSourceIp(null);
     setPathTargetIp(null);
+    setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
   };
 
-  // Unified navigation handler
-  const handleNavigate = (
-    view: ActiveView,
-    context?: { centerIp?: string; sourceIp?: string; targetIp?: string }
-  ) => {
+  // Top-level Header navigation preserves legacy V1 default sub-tabs
+  const handleHeaderViewChange = (view: ActiveView) => {
+    if (view === 'alerts') {
+      setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    }
+    if (view === 'correlations') {
+      setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
+    }
+    setActiveView(view);
+  };
+
+  // Unified navigation handler supporting explicit V2 tab launch intents
+  const handleNavigate = (view: ActiveView, context?: NavigationContext) => {
     if (context?.centerIp) setCenterIp(context.centerIp);
     if (context?.sourceIp) setPathSourceIp(context.sourceIp);
     if (context?.targetIp) setPathTargetIp(context.targetIp);
+    if (view === 'alerts') {
+      setAlertTabIntent((prev) => ({ tab: context?.alertTab ?? 'legacy', nonce: prev.nonce + 1 }));
+    }
+    if (view === 'correlations') {
+      setCorrelationTabIntent((prev) => ({
+        tab: context?.correlationTab ?? 'legacy',
+        nonce: prev.nonce + 1,
+      }));
+    }
     setActiveView(view);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -70,10 +131,11 @@ export const App: React.FC = () => {
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', backgroundColor: 'var(--bg-app)' }}>
       <Header
         activeView={activeView}
-        onViewChange={setActiveView}
+        onViewChange={handleHeaderViewChange}
         apiStatus={apiStatus}
         dbStatus={dbStatus}
-        onRetryHealth={checkHealth}
+        isCheckingHealth={isCheckingHealth}
+        onRetryHealth={handleManualHealthRetry}
       />
 
       {/* Database Offline Warning Banner */}
@@ -92,8 +154,10 @@ export const App: React.FC = () => {
             <strong>Neo4j Database Unavailable (HTTP 503):</strong> The FastAPI backend is running, but the Neo4j instance is unreachable or unconfigured. Queries will fail until Neo4j is available.
           </div>
           <button
+            type="button"
             className="btn-secondary"
-            onClick={checkHealth}
+            onClick={handleManualHealthRetry}
+            disabled={isCheckingHealth}
             style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem', flexShrink: 0 }}
           >
             Retry Connection
@@ -110,8 +174,20 @@ export const App: React.FC = () => {
             onNavigate={handleNavigate}
           />
         )}
-        {activeView === 'alerts' && <AlertExplorerPage onNavigate={handleNavigate} />}
-        {activeView === 'correlations' && <CorrelationsPage onNavigate={handleNavigate} />}
+        {activeView === 'alerts' && (
+          <AlertExplorerPage
+            key={alertTabIntent.nonce}
+            initialTab={alertTabIntent.tab}
+            onNavigate={handleNavigate}
+          />
+        )}
+        {activeView === 'correlations' && (
+          <CorrelationsPage
+            key={correlationTabIntent.nonce}
+            initialTab={correlationTabIntent.tab}
+            onNavigate={handleNavigate}
+          />
+        )}
         {activeView === 'path' && (
           <PathFinderPage
             initialSourceIp={pathSourceIp}

@@ -53,6 +53,11 @@ code, pre, .font-mono {
   outline-offset: 2px;
 }
 
+.header-focus-target:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
 /* Visually hidden utility for accessible screen-reader announcements */
 .sr-only {
   position: absolute;

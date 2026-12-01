@@ -11,7 +11,7 @@ This document outlines the browser data import workflow, architecture, security 
 The browser data import workflow enables users to upload custom network traffic TSVs and Snort/IDS alert JSON files directly through the web UI to populate the active Neo4j analysis workspace.
 
 ### Key Operational Characteristics:
-- **Single Active Workspace:** The application operates on a single active analysis workspace. Importing a new dataset atomically replaces the current graph data.
+- **Single Active Workspace:** The application operates on a single active analysis workspace. Importing a new dataset atomically replaces the current graph data across **both** legacy V1 and V2 entities (`:IPAddress`, `:Layer2Identifier`, `:AlertFact`, `:RoutingDomain`, `:FlowObservation`, `:AlertEvent`, `:AlertDefinition`, and `:CORRELATED_WITH` relationships).
 - **Disabled by Default:** Browser mutation endpoints are disabled by default (`DATA_IMPORT_ENABLED=false`). They must be explicitly enabled via environment configuration.
 - **Stateless Validation Pre-Flight:** Uploads can be pre-validated (`POST /api/v1/import/validate`) to inspect diagnostics, format detection, and parse statistics before executing database mutations.
 - **Atomic Replacement & Rollback:** Graph data replacement (`POST /api/v1/import`) runs inside managed transactions (`session.execute_write`). If ingestion fails at any stage, the transaction rolls back, preserving previous graph state.
@@ -32,7 +32,7 @@ Configured `CORS_ORIGINS` in `.env` govern browser cross-origin resource sharing
 File uploads are restricted by `DATA_IMPORT_MAX_FILE_SIZE_MB` (default: 10 MiB per file). Requests exceeding this limit are rejected immediately with HTTP `413 Payload Too Large`.
 
 ### 4. Dedicated Neo4j Instance Recommendation
-Because workspace replacement executes destructive clearing of application-owned nodes (`:IPAddress`, `:Layer2Identifier`, `:AlertFact`), it is strongly recommended to run the platform against a dedicated Neo4j database or disposable Docker container (`compose.yaml`).
+Because workspace replacement executes destructive clearing of all application-owned V1 and V2 nodes (`:IPAddress`, `:Layer2Identifier`, `:AlertFact`, `:RoutingDomain`, `:FlowObservation`, `:AlertEvent`, and `:AlertDefinition` along with their relationships including `:CORRELATED_WITH`), it is strongly recommended to run the platform against a dedicated Neo4j database or disposable Docker container (`compose.yaml`). Do not run legacy V1 browser workspace replacement if you intend to keep existing V2 Zeek/Suricata telemetry and persisted correlations in the same database.
 
 ### 5. Historical Credentials Warning
 > **Warning:** Commits from the original prototype contained hardcoded credentials. Those historical credentials must be considered **compromised** and must never be reused in any environment. Active application configuration is loaded exclusively from environment variables via `.env`.

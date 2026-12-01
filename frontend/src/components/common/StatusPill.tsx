@@ -21,7 +21,7 @@ export const StatusPill: React.FC<StatusPillProps> = ({ label, status, detail, o
   }
 
   return (
-    <div
+    <span
       style={{
         display: 'inline-flex',
         alignItems: 'center',
@@ -33,6 +33,7 @@ export const StatusPill: React.FC<StatusPillProps> = ({ label, status, detail, o
       title={detail || label}
     >
       <span
+        aria-hidden="true"
         style={{
           width: '6px',
           height: '6px',
@@ -42,6 +43,6 @@ export const StatusPill: React.FC<StatusPillProps> = ({ label, status, detail, o
         }}
       />
       <span>{label}</span>
-    </div>
+    </span>
   );
 };

@@ -47,6 +47,7 @@ spark-warehouse/
 # Neo4j local data
 neo4j_data/
 plugins/
+.v2_demo_manifest.json
 
 # Data files — network captures and alerts may contain sensitive traffic
 # Do NOT commit raw PCAP, large CSV, or production alert data.
