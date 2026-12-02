@@ -20,7 +20,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 - **Streaming Telemetry Ingestion (V2):** Parses Zeek `conn.log` JSONL (`FlowObservation`) and Suricata EVE JSONL `alert` events (`AlertEvent`, `AlertDefinition`) in bounded memory (`O(1)` parser, `O(batch_size)` database writes), rejecting conflicting re-submissions by immutable SHA-256 identity.
 - **Domain-Scoped Graph Modeling in Neo4j:** Models `RoutingDomain`-scoped `IPAddress` nodes (`{domain}#{canonical_ip}`), discrete `FlowObservation` records, `AlertEvent` occurrences, and static `AlertDefinition` rules as typed graph relationships so multi-flow, overlapping RFC 1918, and alert-to-flow links remain separable without losing directionality or evidence fields.
 - **Conservative Alert–Flow Correlation & Lifecycle Tracking:** Evaluates `(AlertEvent, FlowObservation)` candidates through seven deterministic gates (`G1`–`G7`), persists `CORRELATED_WITH` edges only for complete unique `STRONG` matches, flags prior edges `unverified_incomplete` when reevaluation cannot establish candidate completeness, and reconciles stale edges when complete reevaluation no longer supports them.
-- **Read-Only Analyst Investigation UI:** Provides an Overview V2 telemetry summary, independent Suricata `AlertEvent` triage (covering both linked and unlinked alerts), persisted `Alert–Flow Correlations` filtering (`verified` only by default), forensic `AlertEvent` and `FlowObservation` drawers, and a strictly bounded alert-centered Cytoscape.js investigation graph.
+- **Read-Only Analyst Investigation UI:** Provides an Overview V2 telemetry summary, independent Suricata `AlertEvent` triage (covering both linked and unlinked alerts), persisted `Alert–Flow Correlations` filtering (`verified` only by default), forensic `AlertEvent` and `FlowObservation` inspectors, and a strictly bounded alert-centered Cytoscape.js investigation graph.
 
 ---
 
@@ -47,27 +47,33 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 
 ```mermaid
 flowchart TD
-    ZLog["Zeek conn.log JSONL"] --> ZParse["Streaming Zeek Parser (O(1) RAM)"]
-    SLog["Suricata EVE JSONL"] --> SParse["Streaming Suricata Parser (O(1) RAM)"]
-
-    ZParse --> ZWrite["FlowObservation Persistence (Batched UNWIND)"]
-    SParse --> SWrite["AlertEvent & AlertDefinition Persistence (Batched UNWIND)"]
+    subgraph Ingestion["1. Streaming Telemetry Ingestion (CLI / Services)"]
+        ZLog["Zeek conn.log JSONL"] --> ZParse["Streaming Zeek Parser (O(1) RAM)"]
+        SLog["Suricata EVE JSONL"] --> SParse["Streaming Suricata Parser (O(1) RAM)"]
+        ZParse --> ZWrite["FlowObservation Persistence (Batched UNWIND)"]
+        SParse --> SWrite["AlertEvent & AlertDefinition Persistence (Batched UNWIND)"]
+    end
 
     ZWrite --> Neo4j[("Neo4j 5.x Graph Database")]
     SWrite --> Neo4j
 
-    Neo4j --> Cand["Dual-Path Candidate Retrieval (CID + Scoped Endpoints)"]
-    Cand --> Engine["Conservative 7-Gate Correlation Engine (G1-G7)"]
-    Engine --> Persist["CORRELATED_WITH Persistence & Verification Reconciliation"]
+    subgraph Correlation["2. Conservative Correlation & Reconciliation (CLI / Service)"]
+        Cand["Dual-Path Candidate Retrieval (CID + Scoped Endpoints)"] --> Engine["Conservative 7-Gate Correlation Engine (G1-G7)"]
+        Engine --> Persist["Persist AlertEvent-CORRELATED_WITH-FlowObservation & Reconcile Verification"]
+    end
+
+    Neo4j --> Cand
     Persist --> Neo4j
 
-    Neo4j --> API["Read-Only FastAPI V2 API (session.execute_read)"]
-    API --> UI["React 19 + TypeScript Investigation UI"]
+    subgraph Investigation["3. Read-Only Investigation Stack (HTTP GET Only)"]
+        API["Read-Only FastAPI V2 API (session.execute_read)"] --> UI["React 19 + TypeScript Investigation UI"]
+        UI --> Triage["Suricata Events Triage"]
+        UI --> Evidence["Persisted Correlation Evidence"]
+        UI --> Graph["Bounded Cytoscape Investigation Graph"]
+        UI --> Details["Forensic AlertEvent & FlowObservation Panels"]
+    end
 
-    UI --> Triage["Suricata Events Triage"]
-    UI --> Evidence["Persisted Correlation Evidence"]
-    UI --> Graph["Bounded Cytoscape Investigation Graph"]
-    UI --> Details["Forensic AlertEvent & FlowObservation Panels"]
+    Neo4j --> API
 ```
 
 > **Architectural Boundaries:**
@@ -116,7 +122,7 @@ When two overlapping Zeek flows (`CDemoCorpAmbig01` and `CDemoCorpAmbig02`) shar
 ### Prerequisites
 
 - Python `3.10+` with backend dependencies installed (`pip install -r requirements.txt`)
-- Node.js `>=20.19.0` with frontend dependencies installed (`cd frontend && npm ci`)
+- Node.js `>=20.19.0` with frontend dependencies installed (`npm --prefix frontend ci`)
 - Docker Engine + Docker Compose (or another dedicated disposable local Neo4j 5.x instance on loopback)
 - Available local ports `17474`, `17687`, `8000`, and `5173` (see note below if `8000` is unavailable)
 
@@ -157,10 +163,14 @@ $env:DATA_IMPORT_ENABLED = "false"
 Run in the same configured shell:
 
 ```bash
-# Seed 9 FlowObservations, 7 AlertEvents, 6 AlertDefinitions, 3 verified + 1 unverified_incomplete link
+# Seed full demo dataset (9 FlowObservations, 7 AlertEvents, 6 AlertDefinitions,
+# 3 verified + 1 unverified_incomplete link with CANDIDATE_SET_TRUNCATED):
 python scripts/v2_demo.py seed --include-unverified
 
-# Inspect state read-only (zero writes, zero schema DDL)
+# Or seed baseline only (8 FlowObservations, 7 AlertEvents, 6 AlertDefinitions, 4 verified links):
+# python scripts/v2_demo.py seed
+
+# Inspect state read-only (zero writes, zero schema DDL):
 python scripts/v2_demo.py status
 ```
 
@@ -186,11 +196,11 @@ cd frontend && npm run dev
 npm --prefix frontend run dev
 ```
 
-Open `http://localhost:5173` in your browser. If local port `8000` is occupied or reserved (for example by Windows WinNAT/Hyper-V port exclusions), run Uvicorn on a free loopback port (such as `18000`) with `CORS_ORIGINS=http://localhost:5173` and start Vite with `VITE_API_BASE_URL=http://127.0.0.1:18000`.
+Open `http://localhost:5173` in your browser (use `python -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000` if `uvicorn` is not on `PATH`). If local port `8000` is occupied or reserved (for example by Windows WinNAT/Hyper-V port exclusions), run Uvicorn on a free loopback port (such as `18000`) with `CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173` and start Vite with `VITE_API_BASE_URL=http://127.0.0.1:18000`.
 
 ### 5. Cleanup (Owned Demo Entities Only)
 
-In a shell with the same `NEO4J_*` and `V2_DEMO_ALLOW_DISPOSABLE_DB=1` variables:
+In a shell with the same `NEO4J_*` and `V2_DEMO_ALLOW_DISPOSABLE_DB=1` variables (cleanup requires confirmed disposable target ownership and verifies `.v2_demo_manifest.json` against the Neo4j URI, `neo4j` database name, live database UUID, and parser-computed fixture digests before deleting only demo-owned entities):
 
 ```bash
 python scripts/v2_demo.py cleanup
@@ -257,7 +267,7 @@ Lazily retrieves `GET /api/v1/flow-observations/{observation_id}` on tab switch,
 
 ### Seven-Gate Decision Model (`G1`–`G7`)
 
-1. **G1 — RoutingDomain Equality:** Requires exact `routing_domain_id` match (`allow_default_domain=False` rejects `"default"`).
+1. **G1 — RoutingDomain Equality:** Requires exact `routing_domain_id` match (`allow_default_domain=False` classifies `"default"` as `INSUFFICIENT`).
 2. **G2 — Sensor Compatibility:** Enforces `ANY_IN_DOMAIN` (default), `SAME_SENSOR_ID`, or `EXPLICIT_PAIRS` with optional exact `Decimal` clock offsets.
 3. **G3 — Bidirectional Endpoints:** Matches `FORWARD`, `REVERSE`, or `SYMMETRIC` alignment within matching IPv4/IPv6 families.
 4. **G4 — Protocol Compatibility:** Canonical comparison including IPv6 ICMP aliases (`ICMP` ↔ `IPv6-ICMP` / `ICMPV6`).
@@ -294,6 +304,7 @@ Every pull request and push to `main` runs a five-job [GitHub Actions CI workflo
 - **Read Committed Isolation:** Multi-query API reads and bounded keyset pagination execute within `session.execute_read()` under Neo4j Read Committed isolation; schedule ingestion and correlation reconciliation sequentially for deterministic sweeps.
 - **Bounded V2 Graph Traversal:** `GET /api/v1/graph/v2/alert-events/{event_id}` caps returned `CORRELATED_WITH` edges (`1..50`, default `25`) and intentionally never expands outward through shared `IPAddress` nodes into unrelated alerts.
 - **Gated Legacy Workspace Replacement Warning:** Browser **Import Data** (`DATA_IMPORT_ENABLED=true`, disabled by default) replaces the active workspace across **both** V1 and V2 Neo4j labels. Keep `DATA_IMPORT_ENABLED=false` during V2 workflows.
+- **Demo Lifecycle Lock & Ownership Scope:** `scripts/v2_demo.py` uses an OS-level advisory lock to prevent concurrent demo CLI runs on the same host, but external Neo4j writers remain outside CLI lock scope. Demo `cleanup` requires explicit disposable-target confirmation and only deletes entities verified against the local ownership manifest (`.v2_demo_manifest.json`, bound to the Neo4j URI, `neo4j` database name, live database UUID, and parser-computed fixture digests).
 - **Synthetic Test Data Only:** All bundled datasets (`tests/fixtures/demo_v2/` and `data/samples/`) are 100% synthetic RFC 5737 / RFC 1918 / RFC 3849 fixtures. See [Import & Security Model](docs/IMPORT_SECURITY.md).
 
 ---
