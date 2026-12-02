@@ -83,6 +83,8 @@ def _sample_cypher_flow_record(**overrides):
             "local_orig": True,
             "local_resp": False,
             "source_provenance": "phase4e-corp-zeek",
+            "flow_labels": ["FlowObservation"],
+            "has_duplicate_observation_id": False,
             "orig_endpoints": [
                 {
                     "scoped_id": "demo-v2-corp#192.0.2.10",
@@ -101,6 +103,9 @@ def _sample_cypher_flow_record(**overrides):
             ],
             "has_reversed_originator": False,
             "has_reversed_responder": False,
+            "has_reversed_correlation": False,
+            "has_non_alert_correlation": False,
+            "has_mismatched_correlation_domain": False,
             "has_corrupt_correlation_status": False,
         }
     )
@@ -623,3 +628,110 @@ def test_g_safe_paginated_response_lossless_precision_and_sub_ns_valid_boundary(
         SafePaginatedResponse[FlowObservationTriageItemResponse](
             items=[], total=-1, limit=50, offset=0
         )
+
+
+def test_h_review_hardening_integrity_ipv6_scope_and_corrupt_correlation_fail_closed():
+    """Review hardening regressions: IPv6 scope IDs fail 422; missing endpoints, extra labels, corrupt metadata, duplicate IDs, and corrupt CORRELATED_WITH links fail closed 500."""
+    _, client, mock_repo = _client_with_mock_repo()
+    mock_repo.list_flow_observations.return_value = ([], 0)
+
+    # IPv4-mapped IPv6 canonicalizes to ::ffff:c000:201 matching parser storage
+    res_v4_mapped = client.get(
+        "/api/v1/flow-observations",
+        params={"src_ip": "::ffff:192.0.2.1", "dst_ip": "0:0:0:0:0:ffff:198.51.100.2"},
+    )
+    assert res_v4_mapped.status_code == 200
+    assert mock_repo.list_flow_observations.call_args.kwargs["src_ip"] == "::ffff:c000:201"
+    assert mock_repo.list_flow_observations.call_args.kwargs["dst_ip"] == "::ffff:c633:6402"
+    mock_repo.list_flow_observations.reset_mock()
+
+    # IPv6 zone/scope identifiers (%) rejected fail-closed with 422 (matching frontend validator)
+    for bad_scope_ip in ("fe80::1%eth0", "fe80::1%1", "fe80::1%eth0#bad"):
+        assert client.get("/api/v1/flow-observations", params={"src_ip": bad_scope_ip}).status_code == 422
+        assert client.get("/api/v1/flow-observations", params={"dst_ip": bad_scope_ip}).status_code == 422
+    mock_repo.list_flow_observations.assert_not_called()
+
+    # Model also fails closed if a persisted row contains a '%' IPv6 zone identifier
+    mock_repo.list_flow_observations.return_value = (
+        [_sample_flow_triage_row(src_ip="fe80::1%eth0", dst_ip="fe80::2")],
+        1,
+    )
+    assert client.get("/api/v1/flow-observations").status_code == 500
+
+    # Repository Cypher includes post-LIMIT integrity projections without elementId
+    mock_driver = MagicMock()
+    mock_session = MagicMock()
+    mock_tx = MagicMock()
+    mock_driver.session.return_value.__enter__.return_value = mock_session
+    mock_session.execute_read.side_effect = lambda fn: fn(mock_tx)
+    repo = Neo4jReadRepository(mock_driver)
+
+    with pytest.raises(ValueError, match="zone/scope"):
+        repo.list_flow_observations(src_ip="fe80::1%eth0", triage_compact=True)
+    with pytest.raises(ValueError, match="zone/scope"):
+        repo.list_flow_observations(dst_ip="fe80::1%1", triage_compact=True)
+
+    c_ok = MagicMock()
+    c_ok.single.return_value = {"total": 1}
+    mock_tx.run.side_effect = [c_ok, [_sample_cypher_flow_record()]]
+    repo.list_flow_observations(triage_compact=True)
+    page_cypher = mock_tx.run.call_args_list[1].args[0]
+    assert "elementId(" not in page_cypher
+    for expected_proj in (
+        "labels(fo) AS flow_labels",
+        "WHERE dup <> fo",
+        "AS has_duplicate_observation_id",
+        "MATCH (fo)-[:CORRELATED_WITH]->()",
+        "AS has_reversed_correlation",
+        "WHERE NOT other:AlertEvent",
+        "AS has_non_alert_correlation",
+        "AND r.routing_domain_id <> fo.routing_domain_id",
+        "AS has_mismatched_correlation_domain",
+    ):
+        assert expected_proj in page_cypher
+        assert page_cypher.index("LIMIT $limit") < page_cypher.index(expected_proj)
+
+    # Every confirmed repository corruption case fails closed with sanitized HTTP 500
+    app = create_app()
+    app.dependency_overrides[get_read_repository] = lambda: repo
+    repo_client = TestClient(app, raise_server_exceptions=False)
+
+    hardening_corrupt_records = [
+        {"orig_endpoints": []},
+        {"orig_endpoints": None},
+        {"resp_endpoints": []},
+        {"resp_endpoints": None},
+        {
+            "orig_endpoints": [
+                {
+                    "scoped_id": "demo-v2-corp#192.0.2.10",
+                    "address": "192.0.2.10",
+                    "routing_domain_id": "demo-v2-corp",
+                    "labels": ["IPAddress", "AlertEvent"],
+                }
+            ]
+        },
+        {"flow_labels": ["FlowObservation", "AlertEvent"]},
+        {"source_provenance": 12345},
+        {"source_provenance": "   "},
+        {"source_provenance": " untrimmed "},
+        {"end_ts": 999},
+        {"end_ts": "   "},
+        {
+            "start_epoch_decimal": "1795428020",
+            "start_epoch_ns": 1795428020000000000,
+            "end_epoch_decimal": "1795428010",
+            "end_epoch_ns": 1795428010000000000,
+        },
+        {"has_duplicate_observation_id": True},
+        {"has_reversed_correlation": True},
+        {"has_non_alert_correlation": True},
+        {"has_mismatched_correlation_domain": True},
+    ]
+    for override in hardening_corrupt_records:
+        c_rec = MagicMock()
+        c_rec.single.return_value = {"total": 1}
+        mock_tx.run.side_effect = [c_rec, [_sample_cypher_flow_record(**override)]]
+        res = repo_client.get("/api/v1/flow-observations")
+        assert res.status_code == 500, f"Expected 500 for {override}, got {res.status_code}"
+        assert res.json() == {"detail": "Internal server error"}

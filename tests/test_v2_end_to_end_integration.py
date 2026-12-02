@@ -2968,13 +2968,99 @@ def test_e2e_10_v2_zeek_flow_triage_list_filters_isolation_and_integrity(
             assert bad_status_res.status_code == 500
             assert bad_status_res.json() == {"detail": "Internal server error"}
 
-            # Restore lifecycle status and test duplicate HAS_ORIGINATOR on flow_branch -> fails closed 500
+            # Restore lifecycle status and test IPv6 zone ID 422, corrupt CORRELATED_WITH,
+            # corrupt source_provenance, duplicate HAS_ORIGINATOR, and missing HAS_ORIGINATOR -> fail closed
+            assert (
+                client.get(
+                    "/api/v1/flow-observations",
+                    params={"routing_domain_id": corp_domain, "src_ip": "fe80::1%eth0"},
+                ).status_code
+                == 422
+            )
+
             with live_driver.session() as session:
                 session.run(
                     "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
                     "SET r.verification_status = 'unverified_incomplete'",
                     eid=alert_ef.event_id,
                     oid=flow_lifecycle.observation_id,
+                ).consume()
+                # Reversed CORRELATED_WITH from FlowObservation -> AlertEvent fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}), (ae:AlertEvent {event_id: $eid}) "
+                    "CREATE (fo)-[:CORRELATED_WITH {verification_status: 'verified'}]->(ae)",
+                    oid=flow_only_unlinked.observation_id,
+                    eid=alert_ef.event_id,
+                ).consume()
+            rev_corr_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "src_ip": "203.0.113.70"},
+            )
+            assert rev_corr_res.status_code == 500
+            assert rev_corr_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[r:CORRELATED_WITH]->() DELETE r",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+                # Non-AlertEvent CORRELATED_WITH into FlowObservation fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[:HAS_ORIGINATOR]->(ip:IPAddress) "
+                    "CREATE (ip)-[:CORRELATED_WITH {verification_status: 'verified'}]->(fo)",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+            non_alert_corr_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "src_ip": "203.0.113.70"},
+            )
+            assert non_alert_corr_res.status_code == 500
+            assert non_alert_corr_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ip:IPAddress)-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) DELETE r",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+                # Contradictory r.routing_domain_id on same-domain CORRELATED_WITH fails closed 500
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.routing_domain_id = $wrong_dom",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                    wrong_dom=branch_domain,
+                ).consume()
+            bad_rel_dom_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert bad_rel_dom_res.status_code == 500
+            assert bad_rel_dom_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.routing_domain_id = $corp_dom",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                    corp_dom=corp_domain,
+                ).consume()
+                # Blank source_provenance on flow_branch fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}) SET fo.source_provenance = '   '",
+                    oid=flow_branch.observation_id,
+                ).consume()
+            bad_prov_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain},
+            )
+            assert bad_prov_res.status_code == 500
+            assert bad_prov_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}) SET fo.source_provenance = 'phase5c-branch-zeek'",
+                    oid=flow_branch.observation_id,
                 ).consume()
                 session.run(
                     "MATCH (fo:FlowObservation {observation_id: $oid})-[:HAS_ORIGINATOR]->(orig:IPAddress) "
@@ -2987,6 +3073,19 @@ def test_e2e_10_v2_zeek_flow_triage_list_filters_isolation_and_integrity(
             )
             assert dup_orig_res.status_code == 500
             assert dup_orig_res.json() == {"detail": "Internal server error"}
+
+            # Missing HAS_ORIGINATOR on flow_branch also fails closed 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[r:HAS_ORIGINATOR]->() DELETE r",
+                    oid=flow_branch.observation_id,
+                ).consume()
+            missing_orig_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain},
+            )
+            assert missing_orig_res.status_code == 500
+            assert missing_orig_res.json() == {"detail": "Internal server error"}
     finally:
         _cleanup_owned_entities(live_driver, **owned)
 

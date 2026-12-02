@@ -391,15 +391,67 @@ describe('Observations Detail API Client (V2)', () => {
     expect(res.items[0].start_epoch_decimal).toBe('1795428180.000000001');
   });
 
-  it('validates IPv4/IPv6, Community ID, protocol, and FlowObservation error translation fail-closed', () => {
-    expect(validateOptionalIpInput('', 'Source IP')).toBeNull();
-    expect(validateOptionalIpInput('192.0.2.10', 'Source IP')).toBeNull();
-    expect(validateOptionalIpInput('2001:db8::1', 'Source IP')).toBeNull();
-    expect(validateOptionalIpInput('::ffff:192.0.2.1', 'Source IP')).toBeNull();
-    expect(validateOptionalIpInput('   ', 'Source IP')).toBeTruthy();
-    expect(validateOptionalIpInput('256.0.0.1', 'Source IP')).toBeTruthy();
-    expect(validateOptionalIpInput('01.02.03.04', 'Source IP')).toBeTruthy();
-    expect(validateOptionalIpInput('2001:db8:::1', 'Source IP')).toBeTruthy();
+  it('validates IPv4/IPv6, Community ID, protocol, UTC BigInt boundaries, and FlowObservation error translation fail-closed', () => {
+    for (const validIp of [
+      '',
+      '192.0.2.10',
+      '0.0.0.0',
+      '255.255.255.255',
+      '::',
+      '::1',
+      '2001:db8::1',
+      '2001:0db8:0000:0000:0000:0000:0000:0001',
+      '2001:DB8::AbCd',
+      '::ffff:192.0.2.1',
+      '0:0:0:0:0:ffff:192.0.2.1',
+      '2001:db8::192.0.2.1',
+      '1:2:3:4:5::192.0.2.1',
+      '1:2:3:4:5:6:192.0.2.1',
+      '1:2:3:4:5:6:7::',
+      '::1:2:3:4:5:6:7',
+      '1:2:3:4:5:6:7:8',
+      '::192.0.2.1',
+    ]) {
+      expect(validateOptionalIpInput(validIp, 'Source IP')).toBeNull();
+    }
+
+    for (const invalidIp of [
+      '   ',
+      '256.0.0.1',
+      '01.02.03.04',
+      '192.0.2.01',
+      '192.0.2',
+      '192.0.2.1.1',
+      'fe80::1%eth0',
+      'fe80::1%1',
+      '2001:db8:::1',
+      '2001::db8::1',
+      '1:2:3:4:5:6::192.0.2.1',
+      '1:2:3:4:5:6:7:8:9',
+      '1:2:3:4:5:6:7',
+      ':1:2:3:4:5:6:7',
+      '1:2:3:4:5:6:7:',
+      '::ffff:01.02.03.04',
+      '1:2:3:4:5:6:7::1',
+      '::1:2:3:4:5:6:7:8',
+    ]) {
+      expect(validateOptionalIpInput(invalidIp, 'Source IP')).toBeTruthy();
+    }
+
+    expect(parseUtcTimestampToEpochNs('1970-01-01T00:00:00Z', 'Start Time').ns).toBe('0');
+    expect(parseUtcTimestampToEpochNs('1969-12-31T23:59:59.500Z', 'Start Time').ns).toBe('-500000000');
+    expect(parseUtcTimestampToEpochNs('1677-09-21T00:12:43.145224192Z', 'Start Time').ns).toBe(
+      '-9223372036854775808'
+    );
+    expect(parseUtcTimestampToEpochNs('1677-09-21T00:12:43.145224191Z', 'Start Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2262-04-11T23:47:16.854775807Z', 'End Time').ns).toBe(
+      '9223372036854775807'
+    );
+    expect(parseUtcTimestampToEpochNs('2262-04-11T23:47:16.854775808Z', 'End Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2026-02-29T00:00:00Z', 'Start Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2024-02-29T00:00:00Z', 'Start Time').ns).toBe(
+      '1709164800000000000'
+    );
 
     expect(validateCommunityIdInput('   ')).toBeTruthy();
     expect(normalizeCommunityIdInput('  1:AbC==  ')).toBe('1:AbC==');

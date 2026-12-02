@@ -160,6 +160,11 @@ def validate_optional_canonical_ip(ip_str: Optional[str], field_name: str) -> Op
             status_code=422,
             detail=f"Invalid {field_name}: must not be empty when specified",
         )
+    if "%" in cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {field_name} format (IPv6 zone/scope identifiers are not supported): '{ip_str}'",
+        )
     try:
         return str(ipaddress.ip_address(cleaned))
     except ValueError:

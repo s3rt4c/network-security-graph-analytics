@@ -903,6 +903,11 @@ class FlowObservationTriageItemResponse(BaseModel):
 
     @model_validator(mode="after")
     def _check_canonical_ips_and_matching_families(self) -> "FlowObservationTriageItemResponse":
+        if "%" in self.src_ip or "%" in self.dst_ip:
+            raise ValueError(
+                f"IPv6 zone/scope identifiers are not supported on FlowObservation endpoints: "
+                f"({self.src_ip!r}, {self.dst_ip!r})"
+            )
         src_ip_obj = ipaddress.ip_address(self.src_ip)
         dst_ip_obj = ipaddress.ip_address(self.dst_ip)
         canon_src = str(src_ip_obj)

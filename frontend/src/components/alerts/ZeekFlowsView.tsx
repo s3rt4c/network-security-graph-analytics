@@ -24,6 +24,14 @@ import { Skeleton } from '../common/Skeleton';
 import { FlowObservationDetailModal } from './FlowObservationDetailModal';
 
 const PAGE_LIMIT = 50;
+const NON_NEG_INT_STR_RE = /^\d+$/;
+
+function isValidSafeCount(value: unknown): value is SafeCount {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+  return typeof value === 'string' && NON_NEG_INT_STR_RE.test(value);
+}
 
 export interface ZeekFlowSearchPrefill {
   routingDomainId: string;
@@ -130,11 +138,13 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
   const requestIdRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const copyTimerRef = useRef<number | null>(null);
+  const copyReqIdRef = useRef<number>(0);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      copyReqIdRef.current += 1;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -169,6 +179,25 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
         ) {
           return;
         }
+        if (
+          !res ||
+          !Array.isArray(res.items) ||
+          !isValidSafeCount(res.total) ||
+          !isValidSafeCount(res.offset)
+        ) {
+          setItems([]);
+          setTotal(0);
+          setResponseOffset(0);
+          setError({
+            status: null,
+            title: 'Malformed Zeek FlowObservations Response',
+            message:
+              'The API returned an unexpected payload structure while loading Zeek FlowObservations. Retry or inspect backend logs.',
+            canRetry: true,
+          });
+          setLoading(false);
+          return;
+        }
         setItems(res.items);
         setTotal(res.total);
         setResponseOffset(res.offset);
@@ -200,6 +229,7 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
   }, [appliedQuery]);
 
   const clearCopyTimer = () => {
+    copyReqIdRef.current += 1;
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -260,6 +290,7 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
     setCopiedObsId(null);
     setError(null);
     setLoading(true);
+    onClearPrefill?.();
     setAppliedQuery((prev) => ({
       routingDomainId: normalizeRoutingDomainInput(routingDomainInput),
       sensorId: normalizeSensorIdInput(sensorInput),
@@ -305,6 +336,7 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
     setAppliedQuery((prev) => ({
       ...prev,
       offset: newOffset,
+      nonce: prev.nonce + 1,
     }));
   };
 
@@ -321,16 +353,17 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
     if (!navigator.clipboard?.writeText) {
       return;
     }
+    const copyReqId = ++copyReqIdRef.current;
     navigator.clipboard
       .writeText(observationId)
       .then(() => {
-        if (!isMountedRef.current) return;
+        if (!isMountedRef.current || copyReqIdRef.current !== copyReqId) return;
         setCopiedObsId(observationId);
         if (copyTimerRef.current !== null) {
           window.clearTimeout(copyTimerRef.current);
         }
         copyTimerRef.current = window.setTimeout(() => {
-          if (!isMountedRef.current) return;
+          if (!isMountedRef.current || copyReqIdRef.current !== copyReqId) return;
           setCopiedObsId(null);
           copyTimerRef.current = null;
         }, 2000);
@@ -399,6 +432,13 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
             <strong>Factual Suricata-to-Zeek Search Prefill:</strong> Search prefilled from Suricata
             AlertEvent <code className="font-mono">{truncateIdentifier(initialPrefill.sourceAlertEventId, 12, 6)}</code>{' '}
             using recorded {initialPrefill.usedCommunityId ? 'RoutingDomain and Community ID' : 'RoutingDomain and observed packet src/dst direction (Community ID was absent)'}.{' '}
+            {!initialPrefill.usedCommunityId && (
+              <>
+                Directional IP filters match Zeek originator/responder order only; if the alert
+                fired on a responder-to-originator (<code>to_client</code>) packet, swap Source and
+                Destination IP filters to check reverse direction.{' '}
+              </>
+            )}
             Matching Zeek FlowObservations are search candidates only and do <strong>not</strong>{' '}
             prove a correlation or alert match.
           </div>

@@ -1455,20 +1455,29 @@ class Neo4jReadRepository:
         node_scoped_id: Any,
         node_ip: Any,
         raw_endpoints: Any,
+        require_endpoint: bool = False,
     ) -> Tuple[Any, Any]:
         """Validate linked IPAddress endpoint cardinality, domain, and property consistency.
 
         Fails closed (ValueError -> sanitized HTTP 500) on multiple/duplicate endpoint
-        relationships, cross-domain linked IPAddress nodes, missing required endpoint
-        properties, or contradictions with persisted node properties.
+        relationships, cross-domain linked IPAddress nodes, unexpected node labels, missing
+        required endpoint relationships/properties, or contradictions with persisted node properties.
         """
         if raw_endpoints is None:
+            if require_endpoint:
+                raise ValueError(
+                    f"Missing required {rel_type} endpoint collection for {entity_label} '{entity_id}'"
+                )
             return node_scoped_id, node_ip
         if not isinstance(raw_endpoints, list):
             raise ValueError(f"Invalid {rel_type} endpoint collection for {entity_label} '{entity_id}'")
 
         endpoints = [ep for ep in raw_endpoints if ep is not None]
         if not endpoints:
+            if require_endpoint:
+                raise ValueError(
+                    f"Missing required {rel_type} IPAddress relationship for {entity_label} '{entity_id}'"
+                )
             return node_scoped_id, node_ip
         if len(endpoints) > 1:
             raise ValueError(
@@ -1482,9 +1491,14 @@ class Neo4jReadRepository:
 
         if "labels" in ep:
             ep_labels = ep.get("labels")
-            if not isinstance(ep_labels, list) or "IPAddress" not in ep_labels:
+            if (
+                not isinstance(ep_labels, list)
+                or any(not isinstance(lbl, str) for lbl in ep_labels)
+                or set(ep_labels) != {"IPAddress"}
+            ):
                 raise ValueError(
-                    f"Linked {rel_type} target node lacks IPAddress label for {entity_label} '{entity_id}'"
+                    f"Linked {rel_type} target node has unexpected labels {ep_labels!r} "
+                    f"for {entity_label} '{entity_id}' (expected ['IPAddress'])"
                 )
 
         if not isinstance(node_domain, str) or not node_domain.strip() or "#" in node_domain:
@@ -1725,6 +1739,27 @@ class Neo4jReadRepository:
             raise ValueError(
                 f"Non-canonical FlowObservation endpoint IP ({record['src_ip']!r}, {record['dst_ip']!r}) for '{obs_id}'"
             )
+        if "%" in record["src_ip"] or "%" in record["dst_ip"]:
+            raise ValueError(
+                f"Unsupported IPv6 zone/scope identifier on FlowObservation '{obs_id}'"
+            )
+
+        raw_flow_labels = record.get("flow_labels") if hasattr(record, "get") else None
+        if raw_flow_labels is not None:
+            if (
+                not isinstance(raw_flow_labels, list)
+                or any(not isinstance(lbl, str) for lbl in raw_flow_labels)
+                or set(raw_flow_labels) != {"FlowObservation"}
+            ):
+                raise ValueError(
+                    f"FlowObservation '{obs_id}' has unexpected labels {raw_flow_labels!r}"
+                )
+
+        if record["start_epoch_decimal"] is not None and record["end_epoch_decimal"] is not None:
+            if Decimal(record["end_epoch_decimal"]) < Decimal(record["start_epoch_decimal"]):
+                raise ValueError(
+                    f"FlowObservation '{obs_id}' has end_epoch_decimal earlier than start_epoch_decimal"
+                )
 
         raw_dur = record["duration_decimal"]
         if raw_dur is not None:
@@ -1743,12 +1778,14 @@ class Neo4jReadRepository:
                 if isinstance(port_val, bool) or not isinstance(port_val, int) or not (0 <= port_val <= 65535):
                     raise ValueError(f"Corrupt FlowObservation {port_field} {port_val!r} for '{obs_id}'")
 
-        for opt_field in ("community_id", "service", "conn_state"):
+        for opt_field in ("community_id", "service", "conn_state", "end_ts", "source_provenance"):
             opt_val = record[opt_field]
             if opt_val is not None:
                 if not isinstance(opt_val, str) or not opt_val.strip() or opt_val != opt_val.strip():
                     raise ValueError(f"Corrupt FlowObservation {opt_field} {opt_val!r} for '{obs_id}'")
 
+        if (record.get("has_duplicate_observation_id") if hasattr(record, "get") else None) is True:
+            raise ValueError(f"Duplicate FlowObservation nodes share observation_id '{obs_id}'")
         if (record.get("has_reversed_originator") if hasattr(record, "get") else None) is True:
             raise ValueError(f"Reversed HAS_ORIGINATOR relationship persisted on FlowObservation '{obs_id}'")
         if (record.get("has_reversed_responder") if hasattr(record, "get") else None) is True:
@@ -1764,6 +1801,7 @@ class Neo4jReadRepository:
             node_scoped_id=record["src_scoped_id"],
             node_ip=record["src_ip"],
             raw_endpoints=raw_orig,
+            require_endpoint=True,
         )
         cls._resolve_endpoint_integrity(
             entity_label="FlowObservation",
@@ -1773,12 +1811,25 @@ class Neo4jReadRepository:
             node_scoped_id=record["dst_scoped_id"],
             node_ip=record["dst_ip"],
             raw_endpoints=raw_resp,
+            require_endpoint=True,
         )
 
         has_corr = record.get("has_persisted_correlation") if hasattr(record, "get") else None
         if not isinstance(has_corr, bool):
             raise ValueError(
                 f"Invalid has_persisted_correlation {has_corr!r} for FlowObservation '{obs_id}'"
+            )
+        if (record.get("has_reversed_correlation") if hasattr(record, "get") else None) is True:
+            raise ValueError(
+                f"Reversed CORRELATED_WITH relationship persisted from FlowObservation '{obs_id}'"
+            )
+        if (record.get("has_non_alert_correlation") if hasattr(record, "get") else None) is True:
+            raise ValueError(
+                f"CORRELATED_WITH relationship from non-AlertEvent node persisted to FlowObservation '{obs_id}'"
+            )
+        if (record.get("has_mismatched_correlation_domain") if hasattr(record, "get") else None) is True:
+            raise ValueError(
+                f"Contradictory CORRELATED_WITH.routing_domain_id persisted for FlowObservation '{obs_id}'"
             )
         if (record.get("has_corrupt_correlation_status") if hasattr(record, "get") else None) is True:
             raise ValueError(
@@ -1885,8 +1936,13 @@ class Neo4jReadRepository:
         if src_ip is not None:
             if not isinstance(src_ip, str) or not src_ip.strip():
                 raise ValueError("src_ip must not be empty or whitespace when specified")
+            cleaned_src = src_ip.strip()
+            if "%" in cleaned_src:
+                raise ValueError(
+                    f"Invalid src_ip address (IPv6 zone/scope identifiers are not supported): {src_ip!r}"
+                )
             try:
-                canon_src_ip = str(ipaddress.ip_address(src_ip.strip()))
+                canon_src_ip = str(ipaddress.ip_address(cleaned_src))
             except ValueError as exc:
                 raise ValueError(f"Invalid src_ip address: {src_ip!r}") from exc
 
@@ -1894,8 +1950,13 @@ class Neo4jReadRepository:
         if dst_ip is not None:
             if not isinstance(dst_ip, str) or not dst_ip.strip():
                 raise ValueError("dst_ip must not be empty or whitespace when specified")
+            cleaned_dst = dst_ip.strip()
+            if "%" in cleaned_dst:
+                raise ValueError(
+                    f"Invalid dst_ip address (IPv6 zone/scope identifiers are not supported): {dst_ip!r}"
+                )
             try:
-                canon_dst_ip = str(ipaddress.ip_address(dst_ip.strip()))
+                canon_dst_ip = str(ipaddress.ip_address(cleaned_dst))
             except ValueError as exc:
                 raise ValueError(f"Invalid dst_ip address: {dst_ip!r}") from exc
 
@@ -1979,6 +2040,11 @@ class Neo4jReadRepository:
                fo.sensor_id AS sensor_id,
                fo.source_type AS source_type,
                fo.source_provenance AS source_provenance,
+               labels(fo) AS flow_labels,
+               EXISTS {{
+                   MATCH (dup:FlowObservation {{observation_id: fo.observation_id}})
+                   WHERE dup <> fo
+               }} AS has_duplicate_observation_id,
                [(fo)-[:HAS_ORIGINATOR]->(orig) | {{
                    scoped_id: orig.scoped_id,
                    address: orig.address,
@@ -1993,6 +2059,18 @@ class Neo4jReadRepository:
                }}] AS resp_endpoints,
                EXISTS {{ MATCH ()-[:HAS_ORIGINATOR]->(fo) }} AS has_reversed_originator,
                EXISTS {{ MATCH ()-[:HAS_RESPONDER]->(fo) }} AS has_reversed_responder,
+               EXISTS {{ MATCH (fo)-[:CORRELATED_WITH]->() }} AS has_reversed_correlation,
+               EXISTS {{
+                   MATCH (other)-[:CORRELATED_WITH]->(fo)
+                   WHERE NOT other:AlertEvent
+               }} AS has_non_alert_correlation,
+               EXISTS {{
+                   MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo)
+                   WHERE ae.source_type = 'suricata'
+                     AND ae.routing_domain_id = fo.routing_domain_id
+                     AND r.routing_domain_id IS NOT NULL
+                     AND r.routing_domain_id <> fo.routing_domain_id
+               }} AS has_mismatched_correlation_domain,
                EXISTS {{
                    MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo)
                    WHERE ae.source_type = 'suricata'
@@ -2039,6 +2117,8 @@ class Neo4jReadRepository:
                     )
                     items.append(self._record_to_triage_flow_observation(r))
                 else:
+                    if (r.get("has_duplicate_observation_id") if hasattr(r, "get") else None) is True:
+                        raise ValueError(f"Duplicate FlowObservation nodes share observation_id '{obs_id}'")
                     if (r.get("has_reversed_originator") if hasattr(r, "get") else None) is True:
                         raise ValueError(
                             f"Reversed HAS_ORIGINATOR relationship persisted on FlowObservation '{obs_id}'"
@@ -2046,6 +2126,18 @@ class Neo4jReadRepository:
                     if (r.get("has_reversed_responder") if hasattr(r, "get") else None) is True:
                         raise ValueError(
                             f"Reversed HAS_RESPONDER relationship persisted on FlowObservation '{obs_id}'"
+                        )
+                    if (r.get("has_reversed_correlation") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"Reversed CORRELATED_WITH relationship persisted from FlowObservation '{obs_id}'"
+                        )
+                    if (r.get("has_non_alert_correlation") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"CORRELATED_WITH relationship from non-AlertEvent node persisted to FlowObservation '{obs_id}'"
+                        )
+                    if (r.get("has_mismatched_correlation_domain") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"Contradictory CORRELATED_WITH.routing_domain_id persisted for FlowObservation '{obs_id}'"
                         )
                     if (r.get("has_corrupt_correlation_status") if hasattr(r, "get") else None) is True:
                         raise ValueError(

@@ -1246,6 +1246,9 @@ describe('AlertExplorerPage Component', () => {
     expect(await screen.findByTestId('zeek-pivot-prefill-banner')).toHaveTextContent(
       'Community ID was absent'
     );
+    expect(screen.getByTestId('zeek-pivot-prefill-banner')).toHaveTextContent(
+      'swap Source and Destination IP filters'
+    );
     await waitFor(() => {
       const flowCalls = fetchMock.mock.calls
         .map(([u]) => String(u))
@@ -1256,5 +1259,106 @@ describe('AlertExplorerPage Component', () => {
       expect(parsed.searchParams.get('src_ip')).toBe('192.0.2.30');
       expect(parsed.searchParams.get('dst_ip')).toBe('198.51.100.40');
     });
+
+    // Manual filter submit after pivot clears the stale pivot prefill banner
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: 'demo-v2-branch' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('zeek-pivot-prefill-banner')).not.toBeInTheDocument();
+    });
+  });
+
+  it('handles malformed Zeek list payloads safely, close/reopen Flow A -> Flow B late arrival, and mismatched detail observation_id fail-closed', async () => {
+    const flowA = makeFlowTriageItem({
+      observation_id: LINKED_OBS_ID,
+      zeek_uid: 'CFlowRaceA',
+      has_persisted_correlation: true,
+    });
+    const flowB = makeFlowTriageItem({
+      observation_id: UNLINKED_OBS_ID,
+      zeek_uid: 'CFlowRaceB',
+      has_persisted_correlation: false,
+    });
+
+    let malformedList = true;
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.startsWith('/api/v1/flow-observations?')) {
+        if (malformedList) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ items: null, total: 'not-a-count', offset: 0 }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [flowA, flowB], total: 2, limit: 50, offset: 0 }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+      });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<AlertExplorerPage initialTab="zeek" />);
+    expect(await screen.findByText('Malformed Zeek FlowObservations Response')).toBeInTheDocument();
+
+    malformedList = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading Zeek FlowObservations' }));
+    expect(await screen.findByText('CFlowRaceA')).toBeInTheDocument();
+    unmount();
+
+    // Select Flow A -> close modal (target=null) -> open Flow B -> Flow A resolves late -> Flow B never renders A
+    let resolveLateFlowA: (val: unknown) => void = () => {};
+    let flowAAborted = false;
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes(LINKED_OBS_ID)) {
+        init?.signal?.addEventListener('abort', () => {
+          flowAAborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveLateFlowA = resolve;
+        });
+      }
+      if (url.includes(UNLINKED_OBS_ID)) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(makeFlowDetail({ observation_id: UNLINKED_OBS_ID, zeek_uid: 'CFlowFreshB' })),
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const { rerender, unmount: unmountModal } = render(
+      <FlowObservationDetailModal target={flowA} onClose={vi.fn()} />
+    );
+    rerender(<FlowObservationDetailModal target={null} onClose={vi.fn()} />);
+    expect(flowAAborted).toBe(true);
+    rerender(<FlowObservationDetailModal target={flowB} onClose={vi.fn()} />);
+    expect(await screen.findByText('CFlowFreshB')).toBeInTheDocument();
+
+    resolveLateFlowA({
+      ok: true,
+      json: () => Promise.resolve(makeFlowDetail({ observation_id: LINKED_OBS_ID, zeek_uid: 'CStaleLeakA' })),
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('CStaleLeakA')).not.toBeInTheDocument();
+      expect(screen.getByText('CFlowFreshB')).toBeInTheDocument();
+    });
+    unmountModal();
+
+    // Mismatched observation_id in detail response fails closed instead of showing wrong flow
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve(
+          makeFlowDetail({ observation_id: LINKED_OBS_ID, zeek_uid: 'CWrongFlowReturned' })
+        ),
+    }) as unknown as typeof fetch;
+
+    render(<FlowObservationDetailModal target={flowB} onClose={vi.fn()} />);
+    expect(await screen.findByText('FlowObservation Detail Integrity Mismatch')).toBeInTheDocument();
+    expect(screen.queryByText('CWrongFlowReturned')).not.toBeInTheDocument();
   });
 });

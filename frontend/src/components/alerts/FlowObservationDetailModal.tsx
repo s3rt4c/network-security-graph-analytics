@@ -115,6 +115,26 @@ const FlowObservationDetailModalContent: React.FC<FlowObservationDetailModalCont
         ) {
           return;
         }
+        if (
+          !data ||
+          data.observation_id !== currentTarget.observation_id ||
+          typeof data.routing_domain_id !== 'string' ||
+          data.routing_domain_id.toLowerCase() !== currentTarget.routing_domain_id.toLowerCase()
+        ) {
+          setSlot({
+            target: currentTarget,
+            status: 'error',
+            data: null,
+            error: {
+              status: null,
+              title: 'FlowObservation Detail Integrity Mismatch',
+              message:
+                'The returned FlowObservation detail did not match the selected observation identity or RoutingDomain. Retry or inspect backend logs.',
+              canRetry: true,
+            },
+          });
+          return;
+        }
         setSlot({
           target: currentTarget,
           status: 'success',
