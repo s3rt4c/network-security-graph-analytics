@@ -269,6 +269,46 @@ export interface FlowObservationDetailResponse {
   local_resp: boolean | null;
 }
 
+export interface FlowObservationTriageItemResponse {
+  observation_id: string;
+  routing_domain_id: string;
+  source_type: 'zeek';
+  sensor_id: string;
+  zeek_uid: string;
+  community_id: string | null;
+  src_ip: string;
+  dst_ip: string;
+  src_port: number | null;
+  dst_port: number | null;
+  protocol: string;
+  start_ts: string;
+  /** Exact arbitrary-precision Decimal start epoch seconds string (never coerce to number). */
+  start_epoch_decimal: string | null;
+  /** Exact arbitrary-precision Decimal flow duration seconds string (never coerce to number). */
+  duration_decimal: string | null;
+  service: string | null;
+  conn_state: string | null;
+  /**
+   * Factual graph presence of >= 1 persisted CORRELATED_WITH edge to a Suricata AlertEvent.
+   * False means no persisted link is recorded; it does not establish REJECTED, AMBIGUOUS,
+   * INSUFFICIENT, benign traffic, or lack of evaluation.
+   */
+  has_persisted_correlation: boolean;
+}
+
+export interface FlowObservationTriageListParams {
+  routing_domain_id?: string;
+  sensor_id?: string;
+  community_id?: string;
+  src_ip?: string;
+  dst_ip?: string;
+  protocol?: string;
+  start_epoch_ns?: SafeCount;
+  end_epoch_ns?: SafeCount;
+  limit?: number;
+  offset?: SafeCount;
+}
+
 export interface AlertFlowCorrelationResponse {
   event_id: string;
   observation_id: string;

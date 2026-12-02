@@ -376,6 +376,7 @@ def run_browser_smoke() -> None:
         alert_a = next(a for a in owned["corp_alerts"] if a.sid == 9100001)
         alert_b = next(a for a in owned["corp_alerts"] if a.sid == 9100002)
         flow_a = next(f for f in owned["corp_flows"] if f.zeek_uid == "CDemoCorpStrong01")
+        flow_only = next(f for f in owned["corp_flows"] if f.zeek_uid == "CDemoCorpOnlyFlow01")
         alert_ef = next(a for a in owned["corp_alerts"] if a.sid == 9100005)
         flow_ef = next(f for f in owned["corp_flows"] if f.zeek_uid == "CDemoCorpLifecycle01")
 
@@ -492,6 +493,7 @@ def run_browser_smoke() -> None:
         observed_v2_payloads: List[Tuple[str, Dict[str, Any]]] = []
         observed_detail_payloads: List[Tuple[str, Dict[str, Any]]] = []
         observed_triage_payloads: List[Tuple[str, Dict[str, Any]]] = []
+        observed_flow_triage_payloads: List[Tuple[str, Dict[str, Any]]] = []
         observed_graph_payloads: List[Tuple[str, Dict[str, Any]]] = []
         page_errors: List[str] = []
 
@@ -801,14 +803,14 @@ def run_browser_smoke() -> None:
                 all_alert_tabs_valid = page.evaluate(
                     """() => {
                         const tabs = Array.from(document.querySelectorAll('[aria-label="Alert explorer views"] [role="tab"]'));
-                        return tabs.length === 2 && tabs.every((t) => {
+                        return tabs.length === 3 && tabs.every((t) => {
                             const cid = t.getAttribute('aria-controls');
                             const panel = cid ? document.getElementById(cid) : null;
                             return panel !== null && panel.getAttribute('role') === 'tabpanel';
                         });
                     }"""
                 )
-                assert all_alert_tabs_valid, "Expected both Alert Explorer tabs to reference valid DOM tabpanels"
+                assert all_alert_tabs_valid, "Expected all three Alert Explorer tabs to reference valid DOM tabpanels"
 
                 suricata_events_tab = page.get_by_role("tab", name="Suricata Events")
                 with page.expect_response(
@@ -1135,6 +1137,187 @@ def run_browser_smoke() -> None:
                 page.keyboard.press("Escape")
                 graph_dialog.wait_for(state="detached", timeout=10000)
 
+                # Phase 5C: Switch to Zeek Flows tab for independent FlowObservation triage
+                zeek_flows_tab = page.get_by_role("tab", name="Zeek Flows")
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["50"]
+                    and parse_qs(urlparse(r.url).query).get("offset") == ["0"]
+                    and "routing_domain_id" not in parse_qs(urlparse(r.url).query),
+                    timeout=15000,
+                ) as flows_all_resp_info:
+                    zeek_flows_tab.click()
+                flows_all_resp = flows_all_resp_info.value
+                assert flows_all_resp.status == 200
+                flows_all_body = flows_all_resp.json()
+                observed_flow_triage_payloads.append((flows_all_resp.url, flows_all_body))
+                assert flows_all_body.get("total") == 9
+
+                zeek_table = page.get_by_role("table", name="Zeek FlowObservations")
+                zeek_table.get_by_text("CDemoCorpStrong01").wait_for(timeout=10000)
+                zeek_table.get_by_text("CDemoCorpOnlyFlow01").wait_for(timeout=10000)
+                zeek_table.get_by_text("CDemoBranchIsoFlow01").wait_for(timeout=10000)
+                zeek_table.get_by_text("CDemoCorpLifecycle01").wait_for(timeout=10000)
+                assert zeek_table.get_by_text("Persisted link present").count() >= 1
+                assert zeek_table.get_by_text("No persisted link recorded").count() >= 1
+
+                # Filter Zeek Flows by RoutingDomain -> isolates demo-v2-corp (8 flows)
+                page.get_by_role("textbox", name="RoutingDomain").fill(_CORP_DOMAIN)
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as flows_corp_resp_info:
+                    page.get_by_role("button", name="Apply Filters").click()
+                flows_corp_resp = flows_corp_resp_info.value
+                assert flows_corp_resp.status == 200
+                flows_corp_body = flows_corp_resp.json()
+                observed_flow_triage_payloads.append((flows_corp_resp.url, flows_corp_body))
+                assert flows_corp_body.get("total") == 8
+                zeek_table.get_by_text("CDemoBranchIsoFlow01").wait_for(state="detached", timeout=10000)
+
+                # Narrow further by Community ID -> isolates CDemoCorpStrong01 (1 flow)
+                assert flow_a.community_id, "Expected demo FlowObservation flow_a to have a Community ID"
+                page.get_by_role("textbox", name="Community ID").fill(flow_a.community_id)
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and parse_qs(urlparse(r.url).query).get("community_id") == [flow_a.community_id],
+                    timeout=15000,
+                ) as flows_cid_resp_info:
+                    page.get_by_role("button", name="Apply Filters").click()
+                flows_cid_resp = flows_cid_resp_info.value
+                assert flows_cid_resp.status == 200
+                flows_cid_body = flows_cid_resp.json()
+                observed_flow_triage_payloads.append((flows_cid_resp.url, flows_cid_body))
+                assert flows_cid_body.get("total") == 1
+                assert zeek_table.locator("tbody tr").count() == 1
+
+                # Inspect correlated CDemoCorpStrong01 independently via FlowObservationDetailModal
+                flow_a_inspect_btn = page.get_by_role(
+                    "button",
+                    name=f"Inspect Zeek FlowObservation {flow_a.observation_id}",
+                )
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == f"/api/v1/flow-observations/{flow_a.observation_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as flow_a_detail_resp_info:
+                    flow_a_inspect_btn.click()
+                flow_a_detail_resp = flow_a_detail_resp_info.value
+                assert flow_a_detail_resp.status == 200
+                observed_detail_payloads.append((flow_a_detail_resp.url, flow_a_detail_resp.json()))
+
+                zeek_detail_dialog = page.get_by_role("dialog", name="Zeek FlowObservation Forensic Detail")
+                zeek_detail_dialog.get_by_text("CDemoCorpStrong01", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("640", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("2400", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("928", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("2736", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("SF", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("ssl", exact=True).wait_for(timeout=10000)
+
+                page.keyboard.press("Escape")
+                zeek_detail_dialog.wait_for(state="detached", timeout=10000)
+                assert flow_a_inspect_btn.evaluate("el => el === document.activeElement"), (
+                    "Expected Escape to restore keyboard focus to triggering Zeek Inspect button"
+                )
+
+                # Clear Filters -> filter by exact originator IP to isolate unlinked CDemoCorpOnlyFlow01
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and "routing_domain_id" not in parse_qs(urlparse(r.url).query)
+                    and "community_id" not in parse_qs(urlparse(r.url).query),
+                    timeout=15000,
+                ) as flows_clear_resp_info:
+                    page.get_by_role("button", name="Clear Filters").click()
+                assert flows_clear_resp_info.value.status == 200
+                assert flows_clear_resp_info.value.json().get("total") == 9
+
+                page.get_by_role("textbox", name="Source IP (Originator)").fill("203.0.113.70")
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and parse_qs(urlparse(r.url).query).get("src_ip") == ["203.0.113.70"],
+                    timeout=15000,
+                ) as flows_unlinked_resp_info:
+                    page.get_by_role("button", name="Apply Filters").click()
+                flows_unlinked_resp = flows_unlinked_resp_info.value
+                assert flows_unlinked_resp.status == 200
+                flows_unlinked_body = flows_unlinked_resp.json()
+                observed_flow_triage_payloads.append((flows_unlinked_resp.url, flows_unlinked_body))
+                assert flows_unlinked_body.get("total") == 1
+                zeek_table.get_by_text("CDemoCorpOnlyFlow01").wait_for(timeout=10000)
+                zeek_table.get_by_text("No persisted link recorded").wait_for(timeout=10000)
+
+                # Inspect unlinked CDemoCorpOnlyFlow01 independently
+                flow_only_inspect_btn = page.get_by_role(
+                    "button",
+                    name=f"Inspect Zeek FlowObservation {flow_only.observation_id}",
+                )
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == f"/api/v1/flow-observations/{flow_only.observation_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as flow_only_detail_resp_info:
+                    flow_only_inspect_btn.click()
+                flow_only_detail_resp = flow_only_detail_resp_info.value
+                assert flow_only_detail_resp.status == 200
+                observed_detail_payloads.append((flow_only_detail_resp.url, flow_only_detail_resp.json()))
+
+                zeek_detail_dialog.get_by_text("No Persisted Correlation Edge Recorded:").wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("CDemoCorpOnlyFlow01", exact=True).wait_for(timeout=10000)
+                assert zeek_detail_dialog.get_by_text("512", exact=True).count() == 2
+                assert zeek_detail_dialog.get_by_text("712", exact=True).count() == 2
+                zeek_detail_dialog.get_by_text("ssl", exact=True).wait_for(timeout=10000)
+                zeek_detail_dialog.get_by_text("SF", exact=True).wait_for(timeout=10000)
+                zeek_dialog_text = zeek_detail_dialog.inner_text()
+                for forbidden_verdict in ("BENIGN", "CONFIRMED", "MALICIOUS"):
+                    assert forbidden_verdict not in zeek_dialog_text, (
+                        f"Forbidden verdict label {forbidden_verdict!r} appeared on unlinked FlowObservation modal"
+                    )
+
+                page.keyboard.press("Escape")
+                zeek_detail_dialog.wait_for(state="detached", timeout=10000)
+
+                # Test factual Suricata-to-Zeek pivot from Scenario B (SID 9100002)
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                    and parse_qs(urlparse(r.url).query).get("limit") == ["50"],
+                    timeout=15000,
+                ) as pivot_suri_list_info:
+                    suricata_tab.click()
+                assert pivot_suri_list_info.value.status == 200
+                triage_table.get_by_text("SYNTHETIC Demo Ambiguous Dual Flow Probe").wait_for(timeout=10000)
+
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == f"/api/v1/alert-events/{alert_b.event_id}"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as pivot_alert_detail_info:
+                    page.get_by_role(
+                        "button",
+                        name=f"Inspect Suricata AlertEvent {alert_b.event_id}",
+                    ).click()
+                assert pivot_alert_detail_info.value.status == 200
+                pivot_btn = triage_dialog.get_by_role("button", name="Search Related Zeek Flows")
+                pivot_btn.wait_for(timeout=10000)
+
+                with page.expect_response(
+                    lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                    and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [_CORP_DOMAIN],
+                    timeout=15000,
+                ) as flows_pivot_resp_info:
+                    pivot_btn.click()
+                flows_pivot_resp = flows_pivot_resp_info.value
+                assert flows_pivot_resp.status == 200
+                flows_pivot_body = flows_pivot_resp.json()
+                observed_flow_triage_payloads.append((flows_pivot_resp.url, flows_pivot_body))
+                assert flows_pivot_body.get("total") == 2
+
+                assert zeek_flows_tab.get_attribute("aria-selected") == "true"
+                page.get_by_test_id("zeek-pivot-prefill-banner").wait_for(timeout=10000)
+                zeek_table.get_by_text("CDemoCorpAmbig01").wait_for(timeout=10000)
+                zeek_table.get_by_text("CDemoCorpAmbig02").wait_for(timeout=10000)
+
                 # Switch back to Legacy Alert Facts (V1) tab cleanly
                 legacy_alerts_tab.click()
                 page.get_by_text("AlertFact Semantic Note:").wait_for(timeout=10000)
@@ -1267,6 +1450,55 @@ def run_browser_smoke() -> None:
             and all(e.get("type") != "CORRELATED_WITH" for e in body.get("edges", []))
             for u, body in observed_graph_payloads
         ), f"Missing expected unlinked V2 investigation graph API response: {observed_graph_payloads}"
+
+        assert any(
+            urlparse(u).path == "/api/v1/flow-observations"
+            and "routing_domain_id" not in parse_qs(urlparse(u).query)
+            and body.get("total") == 9
+            and "elementId" not in json.dumps(body)
+            and "start_epoch_ns" not in json.dumps(body)
+            and "end_epoch_ns" not in json.dumps(body)
+            and "timestamp_epoch_ns" not in json.dumps(body)
+            for u, body in observed_flow_triage_payloads
+        ), f"Missing expected unfiltered Phase 5C Zeek flow triage response: {observed_flow_triage_payloads}"
+
+        assert any(
+            urlparse(u).path == "/api/v1/flow-observations"
+            and parse_qs(urlparse(u).query).get("routing_domain_id") == [_CORP_DOMAIN]
+            and "src_ip" not in parse_qs(urlparse(u).query)
+            and "community_id" not in parse_qs(urlparse(u).query)
+            and body.get("total") == 8
+            for u, body in observed_flow_triage_payloads
+        ), f"Missing expected corp-scoped Phase 5C Zeek flow triage response: {observed_flow_triage_payloads}"
+
+        assert any(
+            urlparse(u).path == "/api/v1/flow-observations"
+            and parse_qs(urlparse(u).query).get("src_ip") == ["203.0.113.70"]
+            and body.get("total") == 1
+            and body.get("items", [{}])[0].get("observation_id") == flow_only.observation_id
+            and body.get("items", [{}])[0].get("has_persisted_correlation") is False
+            for u, body in observed_flow_triage_payloads
+        ), f"Missing expected unlinked Phase 5C Zeek flow triage response: {observed_flow_triage_payloads}"
+
+        assert any(
+            urlparse(u).path == "/api/v1/flow-observations"
+            and parse_qs(urlparse(u).query).get("routing_domain_id") == [_CORP_DOMAIN]
+            and body.get("total") == 2
+            and {item.get("zeek_uid") for item in body.get("items", [])}
+            == {"CDemoCorpAmbig01", "CDemoCorpAmbig02"}
+            for u, body in observed_flow_triage_payloads
+        ), f"Missing expected Suricata-to-Zeek pivot API response: {observed_flow_triage_payloads}"
+
+        assert any(
+            urlparse(u).path == f"/api/v1/flow-observations/{flow_only.observation_id}"
+            and parse_qs(urlparse(u).query).get("routing_domain_id") == [_CORP_DOMAIN]
+            and body.get("zeek_uid") == "CDemoCorpOnlyFlow01"
+            and body.get("orig_bytes") == 512
+            and body.get("orig_ip_bytes") == 712
+            and "start_epoch_ns" not in body
+            and "end_epoch_ns" not in body
+            for u, body in observed_detail_payloads
+        ), f"Missing expected unlinked FlowObservation detail API response: {observed_detail_payloads}"
 
         # 5. Confirm zero observable graph or schema mutations during real browser browsing
         post_browser_snapshot = _snapshot_full_disposable_graph(driver)

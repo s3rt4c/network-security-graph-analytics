@@ -135,3 +135,48 @@ def validate_optional_sensor_id(sensor_id: Optional[str]) -> Optional[str]:
             detail="Invalid sensor_id: must not be empty when specified",
         )
     return normalized
+
+
+def validate_optional_community_id(community_id: Optional[str]) -> Optional[str]:
+    """Validate an optional V2 Community ID filter, preserving case and failing closed on blank values."""
+    if community_id is None:
+        return None
+    cleaned = community_id.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid community_id: must not be empty when specified",
+        )
+    return cleaned
+
+
+def validate_optional_canonical_ip(ip_str: Optional[str], field_name: str) -> Optional[str]:
+    """Validate an optional IPv4/IPv6 filter and normalize to its canonical string, failing closed."""
+    if ip_str is None:
+        return None
+    cleaned = ip_str.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {field_name}: must not be empty when specified",
+        )
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {field_name} format: '{ip_str}'",
+        )
+
+
+def validate_optional_protocol(protocol: Optional[str]) -> Optional[str]:
+    """Validate an optional transport protocol filter, normalizing to trimmed uppercase."""
+    if protocol is None:
+        return None
+    normalized = protocol.strip().upper()
+    if not normalized:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid protocol: must not be empty when specified",
+        )
+    return normalized

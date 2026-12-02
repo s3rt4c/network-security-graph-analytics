@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
 _FIXED_DECIMAL_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class AmbiguousEndpointError(ValueError):
@@ -1479,6 +1480,13 @@ class Neo4jReadRepository:
         if not isinstance(ep, dict):
             raise ValueError(f"Invalid {rel_type} endpoint entry for {entity_label} '{entity_id}'")
 
+        if "labels" in ep:
+            ep_labels = ep.get("labels")
+            if not isinstance(ep_labels, list) or "IPAddress" not in ep_labels:
+                raise ValueError(
+                    f"Linked {rel_type} target node lacks IPAddress label for {entity_label} '{entity_id}'"
+                )
+
         if not isinstance(node_domain, str) or not node_domain.strip() or "#" in node_domain:
             raise ValueError(f"Malformed routing_domain_id on {entity_label} '{entity_id}'")
         norm_domain = node_domain.strip().lower()
@@ -1501,6 +1509,11 @@ class Neo4jReadRepository:
             raise ValueError(
                 f"Linked {rel_type} IPAddress has invalid address {ep_addr!r} for {entity_label} '{entity_id}'"
             ) from exc
+        if ep_addr != canon_ep_addr:
+            raise ValueError(
+                f"Linked {rel_type} IPAddress has non-canonical address {ep_addr!r} "
+                f"(expected {canon_ep_addr!r}) for {entity_label} '{entity_id}'"
+            )
 
         if (
             not isinstance(ep_domain, str)
@@ -1658,6 +1671,143 @@ class Neo4jReadRepository:
         with self.driver.session() as session:
             return session.execute_read(_work)
 
+    @classmethod
+    def _validate_flow_observation_record_integrity(
+        cls,
+        record: Any,
+        *,
+        expected_source_type: str = "zeek",
+    ) -> None:
+        """Verify persisted FlowObservation node, relationship, and correlation integrity (fail closed)."""
+        obs_id = record["observation_id"]
+        if not isinstance(obs_id, str) or not _SHA256_HEX_RE.fullmatch(obs_id):
+            raise ValueError(f"Corrupt FlowObservation observation_id {obs_id!r}")
+
+        flow_key = record["flow_key"]
+        if not isinstance(flow_key, str) or not _SHA256_HEX_RE.fullmatch(flow_key):
+            raise ValueError(f"Corrupt FlowObservation flow_key {flow_key!r} for '{obs_id}'")
+
+        for req_field in ("zeek_uid", "sensor_id", "protocol", "start_ts"):
+            val = record[req_field]
+            if not isinstance(val, str) or not val.strip() or val != val.strip():
+                raise ValueError(f"Corrupt FlowObservation {req_field} {val!r} for '{obs_id}'")
+
+        source_type = record["source_type"]
+        if source_type != expected_source_type:
+            raise ValueError(
+                f"Unexpected FlowObservation source_type {source_type!r} (expected {expected_source_type!r}) for '{obs_id}'"
+            )
+
+        _, canon_src_ip, canon_dst_ip, _, _ = cls._validate_node_endpoints_and_times(
+            entity_label="FlowObservation",
+            entity_id=obs_id,
+            node_domain=record["routing_domain_id"],
+            src_ip=record["src_ip"],
+            dst_ip=record["dst_ip"],
+            src_scoped_id=record["src_scoped_id"],
+            dst_scoped_id=record["dst_scoped_id"],
+            epoch_pairs=(
+                (
+                    "start_epoch_ns",
+                    record["start_epoch_ns"],
+                    "start_epoch_decimal",
+                    record["start_epoch_decimal"],
+                ),
+                (
+                    "end_epoch_ns",
+                    record["end_epoch_ns"],
+                    "end_epoch_decimal",
+                    record["end_epoch_decimal"],
+                ),
+            ),
+        )
+        if record["src_ip"] != canon_src_ip or record["dst_ip"] != canon_dst_ip:
+            raise ValueError(
+                f"Non-canonical FlowObservation endpoint IP ({record['src_ip']!r}, {record['dst_ip']!r}) for '{obs_id}'"
+            )
+
+        raw_dur = record["duration_decimal"]
+        if raw_dur is not None:
+            if not isinstance(raw_dur, str) or raw_dur != raw_dur.strip() or not _FIXED_DECIMAL_RE.fullmatch(raw_dur):
+                raise ValueError(f"Invalid FlowObservation duration_decimal {raw_dur!r} for '{obs_id}'")
+            try:
+                dur_dec = Decimal(raw_dur)
+            except InvalidOperation as exc:
+                raise ValueError(f"Invalid FlowObservation duration_decimal {raw_dur!r} for '{obs_id}'") from exc
+            if not dur_dec.is_finite() or dur_dec < 0:
+                raise ValueError(f"Negative or non-finite FlowObservation duration_decimal {raw_dur!r} for '{obs_id}'")
+
+        for port_field in ("src_port", "dst_port"):
+            port_val = record[port_field]
+            if port_val is not None:
+                if isinstance(port_val, bool) or not isinstance(port_val, int) or not (0 <= port_val <= 65535):
+                    raise ValueError(f"Corrupt FlowObservation {port_field} {port_val!r} for '{obs_id}'")
+
+        for opt_field in ("community_id", "service", "conn_state"):
+            opt_val = record[opt_field]
+            if opt_val is not None:
+                if not isinstance(opt_val, str) or not opt_val.strip() or opt_val != opt_val.strip():
+                    raise ValueError(f"Corrupt FlowObservation {opt_field} {opt_val!r} for '{obs_id}'")
+
+        if (record.get("has_reversed_originator") if hasattr(record, "get") else None) is True:
+            raise ValueError(f"Reversed HAS_ORIGINATOR relationship persisted on FlowObservation '{obs_id}'")
+        if (record.get("has_reversed_responder") if hasattr(record, "get") else None) is True:
+            raise ValueError(f"Reversed HAS_RESPONDER relationship persisted on FlowObservation '{obs_id}'")
+
+        raw_orig = record.get("orig_endpoints") if hasattr(record, "get") else None
+        raw_resp = record.get("resp_endpoints") if hasattr(record, "get") else None
+        cls._resolve_endpoint_integrity(
+            entity_label="FlowObservation",
+            entity_id=obs_id,
+            rel_type="HAS_ORIGINATOR",
+            node_domain=record["routing_domain_id"],
+            node_scoped_id=record["src_scoped_id"],
+            node_ip=record["src_ip"],
+            raw_endpoints=raw_orig,
+        )
+        cls._resolve_endpoint_integrity(
+            entity_label="FlowObservation",
+            entity_id=obs_id,
+            rel_type="HAS_RESPONDER",
+            node_domain=record["routing_domain_id"],
+            node_scoped_id=record["dst_scoped_id"],
+            node_ip=record["dst_ip"],
+            raw_endpoints=raw_resp,
+        )
+
+        has_corr = record.get("has_persisted_correlation") if hasattr(record, "get") else None
+        if not isinstance(has_corr, bool):
+            raise ValueError(
+                f"Invalid has_persisted_correlation {has_corr!r} for FlowObservation '{obs_id}'"
+            )
+        if (record.get("has_corrupt_correlation_status") if hasattr(record, "get") else None) is True:
+            raise ValueError(
+                f"Corrupt or unrecognized CORRELATED_WITH.verification_status persisted for FlowObservation '{obs_id}'"
+            )
+
+    @staticmethod
+    def _record_to_triage_flow_observation(record) -> Dict[str, Any]:
+        """Materialize a compact V2 Zeek FlowObservation triage record (never exposing ns index)."""
+        return {
+            "observation_id": record["observation_id"],
+            "routing_domain_id": record["routing_domain_id"],
+            "source_type": record["source_type"],
+            "sensor_id": record["sensor_id"],
+            "zeek_uid": record["zeek_uid"],
+            "community_id": record["community_id"],
+            "src_ip": record["src_ip"],
+            "dst_ip": record["dst_ip"],
+            "src_port": record["src_port"],
+            "dst_port": record["dst_port"],
+            "protocol": record["protocol"],
+            "start_ts": record["start_ts"],
+            "start_epoch_decimal": record["start_epoch_decimal"],
+            "duration_decimal": record["duration_decimal"],
+            "service": record["service"],
+            "conn_state": record["conn_state"],
+            "has_persisted_correlation": record["has_persisted_correlation"],
+        }
+
     def list_flow_observations(
         self,
         routing_domain_id: Optional[str] = None,
@@ -1667,20 +1817,31 @@ class Neo4jReadRepository:
         start_epoch_ns_max: Optional[int] = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        src_ip: Optional[str] = None,
+        dst_ip: Optional[str] = None,
+        protocol: Optional[str] = None,
+        source_type: str = "zeek",
+        triage_compact: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """List discrete FlowObservation nodes with deterministic pagination and exact filtering.
+        """List discrete FlowObservation nodes with deterministic pagination, source isolation, and exact filtering.
 
         Temporal range filters (`start_epoch_ns_min`, `start_epoch_ns_max`) operate strictly on
         the exact integer `start_epoch_ns` property (never lexicographic string comparisons).
-        Observations sharing `flow_key` or `community_id` are never collapsed.
+        Endpoint filters (`src_ip`, `dst_ip`) match exact observed originator/responder direction.
+        Observations sharing `flow_key` or `community_id` are never collapsed, and uncorrelated
+        observations remain fully discoverable.
         """
         if self.driver is None:
             raise ConnectionError("Database driver unavailable")
+        if not isinstance(triage_compact, bool):
+            raise ValueError(f"triage_compact must be a boolean, got {triage_compact!r}")
 
-        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 1000):
-            raise ValueError(f"limit must be an integer in 1..1000, got {limit!r}")
-        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-            raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
+        max_limit = 200 if triage_compact else 1000
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= max_limit):
+            raise ValueError(f"limit must be an integer in 1..{max_limit}, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= _INT64_MAX):
+            raise ValueError(f"offset must be an integer in 0..{_INT64_MAX}, got {offset!r}")
 
         if start_epoch_ns_min is not None:
             if isinstance(start_epoch_ns_min, bool) or not isinstance(start_epoch_ns_min, int):
@@ -1703,45 +1864,95 @@ class Neo4jReadRepository:
         ):
             raise ValueError("start_epoch_ns_min cannot be greater than start_epoch_ns_max")
 
-        norm_domain = routing_domain_id.strip().lower() if routing_domain_id and routing_domain_id.strip() else None
-        norm_sensor = sensor_id.strip().lower() if sensor_id and sensor_id.strip() else None
-        norm_cid = community_id.strip() if community_id and community_id.strip() else None
+        norm_domain = self._normalize_optional_filter_domain(routing_domain_id)
+        norm_source_type = self._normalize_optional_source_type(source_type)
+        if norm_source_type is None:
+            raise ValueError("source_type must be a non-empty string")
 
-        conditions: List[str] = []
-        params: Dict[str, Any] = {"limit": limit, "offset": offset}
+        norm_sensor: Optional[str] = None
+        if sensor_id is not None:
+            if not isinstance(sensor_id, str) or not sensor_id.strip():
+                raise ValueError("sensor_id must not be empty or whitespace when specified")
+            norm_sensor = sensor_id.strip().lower()
+
+        norm_cid: Optional[str] = None
+        if community_id is not None:
+            if not isinstance(community_id, str) or not community_id.strip():
+                raise ValueError("community_id must not be empty or whitespace when specified")
+            norm_cid = community_id.strip()
+
+        canon_src_ip: Optional[str] = None
+        if src_ip is not None:
+            if not isinstance(src_ip, str) or not src_ip.strip():
+                raise ValueError("src_ip must not be empty or whitespace when specified")
+            try:
+                canon_src_ip = str(ipaddress.ip_address(src_ip.strip()))
+            except ValueError as exc:
+                raise ValueError(f"Invalid src_ip address: {src_ip!r}") from exc
+
+        canon_dst_ip: Optional[str] = None
+        if dst_ip is not None:
+            if not isinstance(dst_ip, str) or not dst_ip.strip():
+                raise ValueError("dst_ip must not be empty or whitespace when specified")
+            try:
+                canon_dst_ip = str(ipaddress.ip_address(dst_ip.strip()))
+            except ValueError as exc:
+                raise ValueError(f"Invalid dst_ip address: {dst_ip!r}") from exc
+
+        norm_protocol: Optional[str] = None
+        if protocol is not None:
+            if not isinstance(protocol, str) or not protocol.strip():
+                raise ValueError("protocol must not be empty or whitespace when specified")
+            norm_protocol = protocol.strip().upper()
+
+        conditions: List[str] = ["fo.source_type = $source_type"]
+        filter_params: Dict[str, Any] = {"source_type": norm_source_type}
 
         if norm_domain is not None:
             conditions.append("fo.routing_domain_id = $routing_domain_id")
-            params["routing_domain_id"] = norm_domain
+            filter_params["routing_domain_id"] = norm_domain
         if norm_sensor is not None:
             conditions.append("fo.sensor_id = $sensor_id")
-            params["sensor_id"] = norm_sensor
+            filter_params["sensor_id"] = norm_sensor
         if norm_cid is not None:
             conditions.append("fo.community_id = $community_id")
-            params["community_id"] = norm_cid
+            filter_params["community_id"] = norm_cid
+        if canon_src_ip is not None:
+            conditions.append("fo.src_ip = $src_ip")
+            filter_params["src_ip"] = canon_src_ip
+        if canon_dst_ip is not None:
+            conditions.append("fo.dst_ip = $dst_ip")
+            filter_params["dst_ip"] = canon_dst_ip
+        if norm_protocol is not None:
+            conditions.append("fo.protocol = $protocol")
+            filter_params["protocol"] = norm_protocol
         if start_epoch_ns_min is not None:
             conditions.append("fo.start_epoch_ns IS NOT NULL AND fo.start_epoch_ns >= $start_epoch_ns_min")
-            params["start_epoch_ns_min"] = start_epoch_ns_min
+            filter_params["start_epoch_ns_min"] = start_epoch_ns_min
         if start_epoch_ns_max is not None:
             conditions.append("fo.start_epoch_ns IS NOT NULL AND fo.start_epoch_ns <= $start_epoch_ns_max")
-            params["start_epoch_ns_max"] = start_epoch_ns_max
+            filter_params["start_epoch_ns_max"] = start_epoch_ns_max
 
-        where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        where_clause = "WHERE " + " AND ".join(conditions)
 
         count_cypher = f"MATCH (fo:FlowObservation) {where_clause} RETURN count(fo) AS total"
         page_cypher = f"""
         MATCH (fo:FlowObservation)
         {where_clause}
-        OPTIONAL MATCH (fo)-[:HAS_ORIGINATOR]->(orig:IPAddress)
-        OPTIONAL MATCH (fo)-[:HAS_RESPONDER]->(resp:IPAddress)
+        WITH fo
+        ORDER BY CASE WHEN fo.start_epoch_ns IS NULL THEN 1 ELSE 0 END ASC,
+                 fo.start_epoch_ns ASC,
+                 fo.observation_id ASC
+        SKIP $offset
+        LIMIT $limit
         RETURN fo.observation_id AS observation_id,
                fo.flow_key AS flow_key,
                fo.zeek_uid AS zeek_uid,
                fo.routing_domain_id AS routing_domain_id,
-               coalesce(orig.scoped_id, fo.src_scoped_id) AS src_scoped_id,
-               coalesce(resp.scoped_id, fo.dst_scoped_id) AS dst_scoped_id,
-               coalesce(orig.address, fo.src_ip) AS src_ip,
-               coalesce(resp.address, fo.dst_ip) AS dst_ip,
+               fo.src_scoped_id AS src_scoped_id,
+               fo.dst_scoped_id AS dst_scoped_id,
+               fo.src_ip AS src_ip,
+               fo.dst_ip AS dst_ip,
                fo.protocol AS protocol,
                fo.src_port AS src_port,
                fo.dst_port AS dst_port,
@@ -1767,17 +1978,102 @@ class Neo4jReadRepository:
                fo.local_resp AS local_resp,
                fo.sensor_id AS sensor_id,
                fo.source_type AS source_type,
-               fo.source_provenance AS source_provenance
-        ORDER BY CASE WHEN fo.start_epoch_ns IS NULL THEN 1 ELSE 0 END ASC,
-                 fo.start_epoch_ns ASC,
-                 fo.observation_id ASC
-        SKIP $offset LIMIT $limit
+               fo.source_provenance AS source_provenance,
+               [(fo)-[:HAS_ORIGINATOR]->(orig) | {{
+                   scoped_id: orig.scoped_id,
+                   address: orig.address,
+                   routing_domain_id: orig.routing_domain_id,
+                   labels: labels(orig)
+               }}] AS orig_endpoints,
+               [(fo)-[:HAS_RESPONDER]->(resp) | {{
+                   scoped_id: resp.scoped_id,
+                   address: resp.address,
+                   routing_domain_id: resp.routing_domain_id,
+                   labels: labels(resp)
+               }}] AS resp_endpoints,
+               EXISTS {{ MATCH ()-[:HAS_ORIGINATOR]->(fo) }} AS has_reversed_originator,
+               EXISTS {{ MATCH ()-[:HAS_RESPONDER]->(fo) }} AS has_reversed_responder,
+               EXISTS {{
+                   MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo)
+                   WHERE ae.source_type = 'suricata'
+                     AND ae.routing_domain_id = fo.routing_domain_id
+                     AND (r.routing_domain_id IS NULL OR r.routing_domain_id = fo.routing_domain_id)
+                     AND (
+                         r.verification_status IS NULL
+                         OR r.verification_status IN ['verified', 'unverified_incomplete']
+                     )
+               }} AS has_persisted_correlation,
+               EXISTS {{
+                   MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo)
+                   WHERE ae.source_type = 'suricata'
+                     AND ae.routing_domain_id = fo.routing_domain_id
+                     AND (r.routing_domain_id IS NULL OR r.routing_domain_id = fo.routing_domain_id)
+                     AND r.verification_status IS NOT NULL
+                     AND NOT r.verification_status IN ['verified', 'unverified_incomplete']
+               }} AS has_corrupt_correlation_status
         """
 
         def _work(tx) -> Tuple[List[Dict[str, Any]], int]:
-            total = int(tx.run(count_cypher, **params).single()["total"])
-            page_res = tx.run(page_cypher, **params)
-            items = [self._record_to_flow_observation(r) for r in page_res]
+            count_rec = tx.run(count_cypher, **filter_params).single()
+            total = int(count_rec["total"]) if count_rec else 0
+            if total == 0 or offset >= total or offset > _INT64_MAX - limit:
+                return [], total
+            page_res = tx.run(
+                page_cypher,
+                **filter_params,
+                offset=offset,
+                limit=limit,
+            )
+            items: List[Dict[str, Any]] = []
+            seen_obs_ids = set()
+            for r in page_res:
+                obs_id = r["observation_id"]
+                if obs_id in seen_obs_ids:
+                    raise ValueError(f"Duplicate FlowObservation identity '{obs_id}' returned on page")
+                seen_obs_ids.add(obs_id)
+
+                if triage_compact:
+                    self._validate_flow_observation_record_integrity(
+                        r,
+                        expected_source_type=norm_source_type,
+                    )
+                    items.append(self._record_to_triage_flow_observation(r))
+                else:
+                    if (r.get("has_reversed_originator") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"Reversed HAS_ORIGINATOR relationship persisted on FlowObservation '{obs_id}'"
+                        )
+                    if (r.get("has_reversed_responder") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"Reversed HAS_RESPONDER relationship persisted on FlowObservation '{obs_id}'"
+                        )
+                    if (r.get("has_corrupt_correlation_status") if hasattr(r, "get") else None) is True:
+                        raise ValueError(
+                            f"Corrupt CORRELATED_WITH.verification_status persisted for FlowObservation '{obs_id}'"
+                        )
+                    raw_orig = r.get("orig_endpoints") if hasattr(r, "get") else None
+                    raw_resp = r.get("resp_endpoints") if hasattr(r, "get") else None
+                    if raw_orig is not None:
+                        self._resolve_endpoint_integrity(
+                            entity_label="FlowObservation",
+                            entity_id=obs_id,
+                            rel_type="HAS_ORIGINATOR",
+                            node_domain=r["routing_domain_id"],
+                            node_scoped_id=r["src_scoped_id"],
+                            node_ip=r["src_ip"],
+                            raw_endpoints=raw_orig,
+                        )
+                    if raw_resp is not None:
+                        self._resolve_endpoint_integrity(
+                            entity_label="FlowObservation",
+                            entity_id=obs_id,
+                            rel_type="HAS_RESPONDER",
+                            node_domain=r["routing_domain_id"],
+                            node_scoped_id=r["dst_scoped_id"],
+                            node_ip=r["dst_ip"],
+                            raw_endpoints=raw_resp,
+                        )
+                    items.append(self._record_to_flow_observation(r))
             return items, total
 
         with self.driver.session() as session:

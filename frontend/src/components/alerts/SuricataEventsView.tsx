@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Eye, Network, RefreshCw, Search, ShieldAlert } from 'lucide-react';
 import { listAlertEvents } from '../../api/observations';
-import type { AlertEventTriageItemResponse, SafeCount } from '../../api/types';
+import type {
+  AlertEventDetailResponse,
+  AlertEventTriageItemResponse,
+  SafeCount,
+} from '../../api/types';
 import {
   describeAlertTriageListApiError,
   formatSafeCount,
@@ -46,11 +50,17 @@ function formatEndpointWithPort(ip: string, port: number | null): string {
   return ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
 }
 
+interface SuricataEventsViewProps {
+  onSearchRelatedZeekFlows?: (detail: AlertEventDetailResponse) => void;
+}
+
 /**
  * Read-only V2 Suricata AlertEvent Triage Explorer view.
  * Lists ingested Suricata AlertEvent occurrences whether or not a persisted CORRELATED_WITH edge exists.
  */
-export const SuricataEventsView: React.FC = () => {
+export const SuricataEventsView: React.FC<SuricataEventsViewProps> = ({
+  onSearchRelatedZeekFlows,
+}) => {
   // Draft filter inputs
   const [routingDomainInput, setRoutingDomainInput] = useState<string>('');
   const [severityInput, setSeverityInput] = useState<string>('');
@@ -906,7 +916,11 @@ export const SuricataEventsView: React.FC = () => {
       )}
 
       {/* Independent AlertEvent Forensic Inspector Modal */}
-      <AlertEventDetailModal target={selectedEvent} onClose={() => setSelectedEvent(null)} />
+      <AlertEventDetailModal
+        target={selectedEvent}
+        onClose={() => setSelectedEvent(null)}
+        onSearchRelatedZeekFlows={onSearchRelatedZeekFlows}
+      />
 
       {/* Read-Only V2 Alert-Centered Investigation Graph Modal */}
       <AlertInvestigationGraphModal target={graphTarget} onClose={() => setGraphTarget(null)} />

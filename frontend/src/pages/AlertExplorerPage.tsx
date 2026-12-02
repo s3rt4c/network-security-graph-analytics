@@ -1,45 +1,91 @@
 import React, { useId, useRef, useState } from 'react';
 import { LegacyAlertFactsView } from '../components/alerts/LegacyAlertFactsView';
 import { SuricataEventsView } from '../components/alerts/SuricataEventsView';
+import { ZeekFlowsView, type ZeekFlowSearchPrefill } from '../components/alerts/ZeekFlowsView';
+import type { AlertEventDetailResponse } from '../api/types';
 import type { NavigationContext } from '../App';
 import type { ActiveView } from '../components/layout/Header';
 
-export type AlertExplorerTab = 'legacy' | 'suricata';
+export type AlertExplorerTab = 'legacy' | 'suricata' | 'zeek';
 
 interface AlertExplorerPageProps {
   initialTab?: AlertExplorerTab;
   onNavigate?: (view: ActiveView, context?: NavigationContext) => void;
 }
 
+const TAB_ORDER: readonly AlertExplorerTab[] = ['legacy', 'suricata', 'zeek'];
+
 /**
- * Top-level Alert Explorer wrapper cleanly separating Legacy V1 AlertFacts (default)
- * from V2 discrete Suricata AlertEvent triage & forensic inspection.
+ * Top-level Alert Explorer wrapper cleanly separating Legacy V1 AlertFacts (default),
+ * V2 discrete Suricata AlertEvent triage, and V2 Zeek FlowObservation triage.
  */
 export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
   initialTab = 'legacy',
   onNavigate,
 }) => {
   const [activeTab, setActiveTab] = useState<AlertExplorerTab>(initialTab);
+  const [zeekLaunch, setZeekLaunch] = useState<{
+    mountId: number;
+    prefill: ZeekFlowSearchPrefill | null;
+  }>({ mountId: 0, prefill: null });
   const idPrefix = useId();
   const legacyTabRef = useRef<HTMLButtonElement>(null);
   const suricataTabRef = useRef<HTMLButtonElement>(null);
+  const zeekTabRef = useRef<HTMLButtonElement>(null);
+
+  const selectTab = (targetTab: AlertExplorerTab) => {
+    if (targetTab === 'zeek' && activeTab !== 'zeek') {
+      setZeekLaunch((prev) => ({ mountId: prev.mountId + 1, prefill: null }));
+    }
+    setActiveTab(targetTab);
+  };
+
+  const handleSearchRelatedZeekFlows = (detail: AlertEventDetailResponse) => {
+    const usedCommunityId = Boolean(detail.community_id);
+    setZeekLaunch((prev) => {
+      const nextId = prev.mountId + 1;
+      return {
+        mountId: nextId,
+        prefill: usedCommunityId
+          ? {
+              routingDomainId: detail.routing_domain_id,
+              communityId: detail.community_id ?? undefined,
+              sourceAlertEventId: detail.event_id,
+              usedCommunityId: true,
+              nonce: nextId,
+            }
+          : {
+              routingDomainId: detail.routing_domain_id,
+              srcIp: detail.src_ip,
+              dstIp: detail.dst_ip,
+              sourceAlertEventId: detail.event_id,
+              usedCommunityId: false,
+              nonce: nextId,
+            },
+      };
+    });
+    setActiveTab('zeek');
+  };
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
+      const idx = TAB_ORDER.indexOf(activeTab);
       const targetTab: AlertExplorerTab =
         e.key === 'Home'
           ? 'legacy'
           : e.key === 'End'
-            ? 'suricata'
-            : activeTab === 'legacy'
-              ? 'suricata'
-              : 'legacy';
-      setActiveTab(targetTab);
+            ? 'zeek'
+            : e.key === 'ArrowRight'
+              ? TAB_ORDER[(idx + 1) % TAB_ORDER.length]
+              : TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
+      selectTab(targetTab);
       if (targetTab === 'legacy') {
         legacyTabRef.current?.focus();
-      } else {
+      } else if (targetTab === 'suricata') {
         suricataTabRef.current?.focus();
+      } else {
+        zeekTabRef.current?.focus();
       }
     }
   };
@@ -76,16 +122,20 @@ export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
           >
             {activeTab === 'legacy'
               ? 'Security Alert Fact Explorer'
-              : 'Suricata AlertEvent Triage Explorer'}
+              : activeTab === 'suricata'
+                ? 'Suricata AlertEvent Triage Explorer'
+                : 'Zeek FlowObservation Triage Explorer'}
           </h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.88rem', marginTop: '0.25rem' }}>
             {activeTab === 'legacy'
               ? 'Filter and inspect unique normalized security alert facts.'
-              : 'Read-only V2 discrete Suricata AlertEvent occurrences and forensic details.'}
+              : activeTab === 'suricata'
+                ? 'Read-only V2 discrete Suricata AlertEvent occurrences and forensic details.'
+                : 'Read-only V2 discrete Zeek FlowObservation records (correlated and uncorrelated) with forensic details.'}
           </p>
         </div>
 
-        {/* Accessible Sub-View Switcher (Legacy V1 Alert Facts vs V2 Suricata Events) */}
+        {/* Accessible Sub-View Switcher (Legacy V1 Alert Facts vs V2 Suricata Events vs V2 Zeek Flows) */}
         <div
           role="tablist"
           aria-label="Alert explorer views"
@@ -109,7 +159,7 @@ export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
             aria-selected={activeTab === 'legacy'}
             aria-controls={`${idPrefix}-panel-legacy`}
             tabIndex={activeTab === 'legacy' ? 0 : -1}
-            onClick={() => setActiveTab('legacy')}
+            onClick={() => selectTab('legacy')}
             onKeyDown={handleTabKeyDown}
             style={{
               padding: '0.42rem 0.85rem',
@@ -130,7 +180,7 @@ export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
             aria-selected={activeTab === 'suricata'}
             aria-controls={`${idPrefix}-panel-suricata`}
             tabIndex={activeTab === 'suricata' ? 0 : -1}
-            onClick={() => setActiveTab('suricata')}
+            onClick={() => selectTab('suricata')}
             onKeyDown={handleTabKeyDown}
             style={{
               padding: '0.42rem 0.85rem',
@@ -142,6 +192,27 @@ export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
             }}
           >
             Suricata Events
+          </button>
+          <button
+            ref={zeekTabRef}
+            id={`${idPrefix}-tab-zeek`}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'zeek'}
+            aria-controls={`${idPrefix}-panel-zeek`}
+            tabIndex={activeTab === 'zeek' ? 0 : -1}
+            onClick={() => selectTab('zeek')}
+            onKeyDown={handleTabKeyDown}
+            style={{
+              padding: '0.42rem 0.85rem',
+              borderRadius: 'var(--radius-sm)',
+              fontSize: '0.84rem',
+              fontWeight: 600,
+              backgroundColor: activeTab === 'zeek' ? 'var(--accent-primary)' : 'transparent',
+              color: activeTab === 'zeek' ? '#ffffff' : 'var(--text-secondary)',
+            }}
+          >
+            Zeek Flows
           </button>
         </div>
       </div>
@@ -164,7 +235,25 @@ export const AlertExplorerPage: React.FC<AlertExplorerPageProps> = ({
         hidden={activeTab !== 'suricata'}
         tabIndex={activeTab === 'suricata' ? 0 : undefined}
       >
-        {activeTab === 'suricata' && <SuricataEventsView />}
+        {activeTab === 'suricata' && (
+          <SuricataEventsView onSearchRelatedZeekFlows={handleSearchRelatedZeekFlows} />
+        )}
+      </div>
+
+      <div
+        id={`${idPrefix}-panel-zeek`}
+        role="tabpanel"
+        aria-labelledby={`${idPrefix}-tab-zeek`}
+        hidden={activeTab !== 'zeek'}
+        tabIndex={activeTab === 'zeek' ? 0 : undefined}
+      >
+        {activeTab === 'zeek' && (
+          <ZeekFlowsView
+            key={zeekLaunch.mountId}
+            initialPrefill={zeekLaunch.prefill}
+            onClearPrefill={() => setZeekLaunch((prev) => ({ ...prev, prefill: null }))}
+          />
+        )}
       </div>
     </div>
   );

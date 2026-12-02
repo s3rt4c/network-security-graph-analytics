@@ -8,6 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
 from src.api.dependencies import (
     get_read_repository,
+    validate_optional_canonical_ip,
+    validate_optional_community_id,
+    validate_optional_protocol,
     validate_optional_routing_domain_id,
     validate_optional_sensor_id,
 )
@@ -15,6 +18,7 @@ from src.api.models import (
     AlertEventDetailResponse,
     AlertEventTriageItemResponse,
     FlowObservationDetailResponse,
+    FlowObservationTriageItemResponse,
     SafePaginatedResponse,
 )
 from src.graph.read_repository import Neo4jReadRepository
@@ -144,6 +148,107 @@ def get_alert_event_detail(
         if field in record
     }
     return AlertEventDetailResponse(**payload)
+
+
+@router.get("/flow-observations", response_model=SafePaginatedResponse[FlowObservationTriageItemResponse])
+def list_v2_flow_observations(
+    routing_domain_id: Optional[str] = Query(
+        default=None,
+        description="Optional Layer 3 RoutingDomain filter (trimmed, case-insensitive)",
+    ),
+    sensor_id: Optional[str] = Query(
+        default=None,
+        description="Optional exact Zeek sensor identifier (trimmed, case-insensitive)",
+    ),
+    community_id: Optional[str] = Query(
+        default=None,
+        description="Optional exact case-sensitive Base64 Community ID v1 flow hash filter",
+    ),
+    src_ip: Optional[str] = Query(
+        default=None,
+        description=(
+            "Optional exact observed Zeek originator IPv4/IPv6 address filter "
+            "(strictly directional; does not perform bidirectional matching)"
+        ),
+    ),
+    dst_ip: Optional[str] = Query(
+        default=None,
+        description=(
+            "Optional exact observed Zeek responder IPv4/IPv6 address filter "
+            "(strictly directional; does not perform bidirectional matching)"
+        ),
+    ),
+    protocol: Optional[str] = Query(
+        default=None,
+        description="Optional exact transport protocol filter (trimmed uppercase, e.g. TCP, UDP, ICMP)",
+    ),
+    start_epoch_ns: Optional[int] = Query(
+        default=None,
+        ge=_INT64_MIN,
+        le=_INT64_MAX,
+        description=(
+            "Optional inclusive lower bound on signed 64-bit start_epoch_ns "
+            "(when active, observations with null start_epoch_ns are excluded)"
+        ),
+    ),
+    end_epoch_ns: Optional[int] = Query(
+        default=None,
+        ge=_INT64_MIN,
+        le=_INT64_MAX,
+        description=(
+            "Optional inclusive upper bound on signed 64-bit start_epoch_ns "
+            "(when active, observations with null start_epoch_ns are excluded)"
+        ),
+    ),
+    limit: int = Query(default=50, ge=1, le=200, description="Max items per page (1..200)"),
+    offset: int = Query(
+        default=0,
+        ge=0,
+        le=_INT64_MAX,
+        description="Offset starting index (0..9223372036854775807)",
+    ),
+    repo: Neo4jReadRepository = Depends(get_read_repository),
+) -> SafePaginatedResponse[FlowObservationTriageItemResponse]:
+    """List persisted V2 Zeek FlowObservation records for independent triage, including uncorrelated flows (read-only)."""
+    norm_domain = validate_optional_routing_domain_id(routing_domain_id)
+    norm_sensor = validate_optional_sensor_id(sensor_id)
+    norm_cid = validate_optional_community_id(community_id)
+    canon_src_ip = validate_optional_canonical_ip(src_ip, "src_ip")
+    canon_dst_ip = validate_optional_canonical_ip(dst_ip, "dst_ip")
+    norm_protocol = validate_optional_protocol(protocol)
+
+    if start_epoch_ns is not None and end_epoch_ns is not None and start_epoch_ns > end_epoch_ns:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid time range: start_epoch_ns cannot be greater than end_epoch_ns",
+        )
+
+    items, total = repo.list_flow_observations(
+        routing_domain_id=norm_domain,
+        sensor_id=norm_sensor,
+        community_id=norm_cid,
+        src_ip=canon_src_ip,
+        dst_ip=canon_dst_ip,
+        protocol=norm_protocol,
+        start_epoch_ns_min=start_epoch_ns,
+        start_epoch_ns_max=end_epoch_ns,
+        source_type="zeek",
+        limit=limit,
+        offset=offset,
+        triage_compact=True,
+    )
+    validated_items = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid FlowObservation triage record payload returned by read repository")
+        validated_items.append(FlowObservationTriageItemResponse(**item))
+
+    return SafePaginatedResponse[FlowObservationTriageItemResponse](
+        items=validated_items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/flow-observations/{observation_id}", response_model=FlowObservationDetailResponse)
