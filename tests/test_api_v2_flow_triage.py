@@ -5,6 +5,7 @@ V2 Read-Only Zeek FlowObservation Triage Listing (`GET /api/v1/flow-observations
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from unittest.mock import MagicMock
@@ -635,14 +636,32 @@ def test_h_review_hardening_integrity_ipv6_scope_and_corrupt_correlation_fail_cl
     _, client, mock_repo = _client_with_mock_repo()
     mock_repo.list_flow_observations.return_value = ([], 0)
 
-    # IPv4-mapped IPv6 canonicalizes to ::ffff:c000:201 matching parser storage
+    # IPv4-mapped IPv6 canonicalizes identically to Python ipaddress.ip_address (parser parity across 3.10-3.14)
     res_v4_mapped = client.get(
         "/api/v1/flow-observations",
         params={"src_ip": "::ffff:192.0.2.1", "dst_ip": "0:0:0:0:0:ffff:198.51.100.2"},
     )
     assert res_v4_mapped.status_code == 200
-    assert mock_repo.list_flow_observations.call_args.kwargs["src_ip"] == "::ffff:c000:201"
-    assert mock_repo.list_flow_observations.call_args.kwargs["dst_ip"] == "::ffff:c633:6402"
+    assert mock_repo.list_flow_observations.call_args.kwargs["src_ip"] == str(
+        ipaddress.ip_address("::ffff:192.0.2.1")
+    )
+    assert mock_repo.list_flow_observations.call_args.kwargs["dst_ip"] == str(
+        ipaddress.ip_address("0:0:0:0:0:ffff:198.51.100.2")
+    )
+    mock_repo.list_flow_observations.reset_mock()
+
+    # Equivalent hex vs dotted IPv4-mapped IPv6 forms normalize to identical canonical strings
+    res_v4_hex = client.get(
+        "/api/v1/flow-observations",
+        params={"src_ip": "::ffff:c000:201", "dst_ip": "::ffff:c633:6402"},
+    )
+    assert res_v4_hex.status_code == 200
+    assert mock_repo.list_flow_observations.call_args.kwargs["src_ip"] == str(
+        ipaddress.ip_address("::ffff:192.0.2.1")
+    )
+    assert mock_repo.list_flow_observations.call_args.kwargs["dst_ip"] == str(
+        ipaddress.ip_address("0:0:0:0:0:ffff:198.51.100.2")
+    )
     mock_repo.list_flow_observations.reset_mock()
 
     # IPv6 zone/scope identifiers (%) rejected fail-closed with 422 (matching frontend validator)
