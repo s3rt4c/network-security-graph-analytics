@@ -2,7 +2,7 @@
 
 # REST API Reference
 
-The **Network Traffic & Security Alert Analysis** backend is built with FastAPI and Pydantic v2. It provides a read-oriented API for relationship exploration and analytics, alongside explicitly gated endpoints for browser-based data import.
+The **Network Security Graph Analytics** backend is built with FastAPI and Pydantic v2. It provides a strictly read-oriented API for legacy V1 traffic/alert exploration and V2 Zeek–Suricata triage, forensic observation lookups, persisted alert–flow correlations, and bounded alert-centered investigation graphs, alongside explicitly gated endpoints for legacy V1 browser data import.
 
 ---
 
@@ -41,6 +41,7 @@ When the API server is running (`uvicorn src.api.app:app --port 8000`), interact
 | **Correlations (V2)** | `GET` | `/api/v1/correlations/alert-flows/{event_id}` | Read-only persisted V2 correlations for a specific Suricata `AlertEvent` | `event_id` (path), `routing_domain_id`, `include_unverified`, `verification_status`, `limit`, `offset` |
 | **Graph** | `GET` | `/api/v1/graph/neighborhood/{address}` | Bounded subgraph around an IP (preserves parallel edges with distinct `flow_key`) | `address` (path), `domain`, `depth`, `max_nodes` |
 | **Graph** | `GET` | `/api/v1/graph/path` | Shortest Layer 3 path between two IPs | `source`, `target`, `source_domain`, `target_domain`, `max_hops` |
+| **Graph (V2)** | `GET` | `/api/v1/graph/v2/alert-events/{event_id}` | Read-only strictly bounded investigation subgraph centered on one persisted Suricata `AlertEvent` | `event_id` (path), `routing_domain_id`, `include_unverified`, `max_correlations` |
 
 ---
 
