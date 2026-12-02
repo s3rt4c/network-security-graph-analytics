@@ -359,10 +359,10 @@ Zeek `FlowObservation` detail (`GET /api/v1/flow-observations/b0e9ea368ed1cbbab5
 #### Query Parameters & Validation
 - `routing_domain_id` *(optional string)*: Trimmed lowercase normalization; explicit blank/whitespace strings or `#` return **HTTP 422**. Omitted returns across configured domains inside the trusted/local boundary (`routing_domain_id` is not an authentication mechanism).
 - `sensor_id` *(optional string)*: Exact match after trimmed lowercase normalization; explicit blank/whitespace returns **HTTP 422**.
-- `community_id` *(optional string)*: Trimmed case-sensitive Community ID v1 hash match (`^1:[A-Za-z0-9+/=]{1,64}$`). Blank, malformed, or over-length values return **HTTP 422**.
-- `src_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **originator** (`src_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid IP literals return **HTTP 422**.
-- `dst_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **responder** (`dst_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid IP literals return **HTTP 422**.
-- `protocol` *(optional string)*: Exact transport protocol filter normalized to trimmed uppercase (`^[A-Za-z0-9._-]{1,32}$`). Blank/malformed values return **HTTP 422**.
+- `community_id` *(optional string)*: Trimmed, case-sensitive exact match on persisted `fo.community_id`; explicit blank/whitespace strings return **HTTP 422**.
+- `src_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **originator** (`src_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid or blank IP literals return **HTTP 422**.
+- `dst_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **responder** (`dst_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid or blank IP literals return **HTTP 422**.
+- `protocol` *(optional string)*: Exact transport protocol filter normalized to trimmed uppercase (`fo.protocol = $protocol`); explicit blank/whitespace strings return **HTTP 422**.
 - `start_epoch_ns`, `end_epoch_ns` *(optional signed int64 `[-9223372036854775808, 9223372036854775807]`)*: Inclusive bounds on `fo.start_epoch_ns`. When neither is supplied, `FlowObservation` records with `start_epoch_ns IS NULL` **are included**. When either time bound is active, observations with `start_epoch_ns IS NULL` **are excluded**. Reversed bounds (`start_epoch_ns > end_epoch_ns`) or out-of-range values return **HTTP 422**.
 - `limit` *(int `1..200`, default `50`)* and `offset` *(int `0..9223372036854775807`, default `0`)*: Bounded server-side pagination with int64 overflow short-circuiting.
 
