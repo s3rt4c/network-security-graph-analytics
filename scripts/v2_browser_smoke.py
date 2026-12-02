@@ -1284,7 +1284,7 @@ def run_browser_smoke() -> None:
                     and parse_qs(urlparse(r.url).query).get("limit") == ["50"],
                     timeout=15000,
                 ) as pivot_suri_list_info:
-                    suricata_tab.click()
+                    suricata_events_tab.click()
                 assert pivot_suri_list_info.value.status == 200
                 triage_table.get_by_text("SYNTHETIC Demo Ambiguous Dual Flow Probe").wait_for(timeout=10000)
 
