@@ -1,11 +1,84 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { AlertExplorerPage } from '../pages/AlertExplorerPage';
-import type { AlertEventDetailResponse, AlertEventTriageItemResponse } from '../api/types';
+import { FlowObservationDetailModal } from '../components/alerts/FlowObservationDetailModal';
+import type {
+  AlertEventDetailResponse,
+  AlertEventTriageItemResponse,
+  FlowObservationDetailResponse,
+  FlowObservationTriageItemResponse,
+} from '../api/types';
 
 const LINKED_EVENT_ID = '1'.repeat(64);
 const UNLINKED_EVENT_ID = '2'.repeat(64);
+const LINKED_OBS_ID = '3'.repeat(64);
+const UNLINKED_OBS_ID = '4'.repeat(64);
 const FLOW_KEY_1 = 'c'.repeat(64);
+
+function makeFlowTriageItem(
+  overrides: Partial<FlowObservationTriageItemResponse> = {}
+): FlowObservationTriageItemResponse {
+  return {
+    observation_id: UNLINKED_OBS_ID,
+    routing_domain_id: 'demo-v2-corp',
+    source_type: 'zeek',
+    sensor_id: 'zeek-demo-01',
+    zeek_uid: 'CDemoCorpOnlyFlow01',
+    community_id: null,
+    src_ip: '203.0.113.70',
+    dst_ip: '203.0.113.80',
+    src_port: 57000,
+    dst_port: 8443,
+    protocol: 'TCP',
+    start_ts: '1795428180',
+    start_epoch_decimal: '1795428180.000000000',
+    duration_decimal: '20',
+    service: 'ssl',
+    conn_state: 'SF',
+    has_persisted_correlation: false,
+    ...overrides,
+  };
+}
+
+function makeFlowDetail(
+  overrides: Partial<FlowObservationDetailResponse> = {}
+): FlowObservationDetailResponse {
+  return {
+    observation_id: UNLINKED_OBS_ID,
+    flow_key: FLOW_KEY_1,
+    zeek_uid: 'CDemoCorpOnlyFlow01',
+    routing_domain_id: 'demo-v2-corp',
+    sensor_id: 'zeek-demo-01',
+    source_type: 'zeek',
+    source_provenance: 'phase4e-corp-zeek',
+    community_id: null,
+    src_ip: '203.0.113.70',
+    dst_ip: '203.0.113.80',
+    src_scoped_id: 'demo-v2-corp#203.0.113.70',
+    dst_scoped_id: 'demo-v2-corp#203.0.113.80',
+    protocol: 'TCP',
+    src_port: 57000,
+    dst_port: 8443,
+    start_ts: '1795428180',
+    end_ts: '1795428200',
+    start_epoch_decimal: '1795428180.000000000',
+    end_epoch_decimal: '1795428200.000000000',
+    duration_decimal: '20',
+    orig_bytes: 512,
+    resp_bytes: 512,
+    orig_ip_bytes: 712,
+    resp_ip_bytes: 712,
+    orig_pkts: 5,
+    resp_pkts: 5,
+    missed_bytes: 0,
+    service: 'ssl',
+    conn_state: 'SF',
+    history: 'ShADadFf',
+    local_orig: true,
+    local_resp: false,
+    ...overrides,
+  };
+}
 
 function makeTriageItem(
   overrides: Partial<AlertEventTriageItemResponse> = {}
@@ -733,11 +806,12 @@ describe('AlertExplorerPage Component', () => {
     expect(await screen.findByText('No alert facts found matching current filters.')).toBeInTheDocument();
 
     fireEvent.keyDown(legacyTab, { key: 'End' });
-    expect(suricataTab).toHaveAttribute('aria-selected', 'true');
-    fireEvent.keyDown(suricataTab, { key: 'Home' });
+    const zeekTab = screen.getByRole('tab', { name: 'Zeek Flows' });
+    expect(zeekTab).toHaveAttribute('aria-selected', 'true');
+    fireEvent.keyDown(zeekTab, { key: 'Home' });
     expect(legacyTab).toHaveAttribute('aria-selected', 'true');
 
-    // Fresh default mount without initialTab stays on Legacy Alert Facts and skips V2 Suricata fetch
+    // Fresh default mount without initialTab stays on Legacy Alert Facts and skips V2 Suricata/Zeek fetches
     fetchMock.mockClear();
     rerender(<AlertExplorerPage key="default-mount" />);
     expect(screen.getByRole('tab', { name: 'Legacy Alert Facts' })).toHaveAttribute(
@@ -748,6 +822,543 @@ describe('AlertExplorerPage Component', () => {
       const defaultUrls = fetchMock.mock.calls.map((c) => String(c[0]));
       expect(defaultUrls.some((u) => /^\/api\/v1\/alerts(\?|$)/.test(u))).toBe(true);
       expect(defaultUrls.some((u) => u.startsWith('/api/v1/alert-events'))).toBe(false);
+      expect(defaultUrls.some((u) => u.startsWith('/api/v1/flow-observations'))).toBe(false);
     });
+  });
+
+  it('supports Zeek Flows tab, filters, Clear Filters, empty/503/Retry, BigInt pagination, unlinked inspection, and modal race safety', async () => {
+    const linkedFlow = makeFlowTriageItem({
+      observation_id: LINKED_OBS_ID,
+      zeek_uid: 'CDemoCorpStrong01',
+      community_id: '1:g8RTrAfW0W5D3mT1i4M4X+Atwmw=',
+      src_ip: '192.0.2.10',
+      dst_ip: '198.51.100.20',
+      src_port: 54321,
+      dst_port: 443,
+      has_persisted_correlation: true,
+    });
+    const unlinkedFlow = makeFlowTriageItem({
+      observation_id: UNLINKED_OBS_ID,
+      zeek_uid: 'CDemoCorpOnlyFlow01',
+      community_id: null,
+      service: null,
+      conn_state: null,
+      has_persisted_correlation: false,
+    });
+
+    let mode: '503' | 'normal' | 'boundary' | 'int64-oor' = '503';
+    let resolveSlowListA: (val: unknown) => void = () => {};
+    let slowListAAborted = false;
+
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      expect(init?.method).toBeUndefined();
+      if (url.startsWith('/api/v1/alerts')) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+        });
+      }
+      if (url.startsWith(`/api/v1/flow-observations/${UNLINKED_OBS_ID}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve(makeFlowDetail()),
+        });
+      }
+      if (url.startsWith('/api/v1/flow-observations')) {
+        const parsed = new URL(url, 'http://localhost');
+        const domain = parsed.searchParams.get('routing_domain_id');
+
+        if (domain === 'empty-domain') {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+          });
+        }
+        if (domain === 'slow-a') {
+          init?.signal?.addEventListener('abort', () => {
+            slowListAAborted = true;
+          });
+          return new Promise((resolve) => {
+            resolveSlowListA = resolve;
+          });
+        }
+        if (domain === 'fast-b') {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                items: [makeFlowTriageItem({ zeek_uid: 'CFastDomainB01' })],
+                total: 1,
+                limit: 50,
+                offset: 0,
+              }),
+          });
+        }
+        if (mode === '503') {
+          return Promise.resolve({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            json: () => Promise.resolve({ detail: 'Database service unavailable' }),
+          });
+        }
+        if (mode === 'boundary') {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                items: [linkedFlow],
+                total: 9007199254740991,
+                limit: 50,
+                offset: 9007199254740981,
+              }),
+          });
+        }
+        if (mode === 'int64-oor') {
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                items: [unlinkedFlow],
+                total: '9223372036854775807',
+                limit: 50,
+                offset: 0,
+              }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              items: [linkedFlow, unlinkedFlow],
+              total: 120,
+              limit: 50,
+              offset: Number(parsed.searchParams.get('offset') ?? '0'),
+            }),
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { unmount } = render(<AlertExplorerPage />);
+
+    // Preserve V1 default before navigating via keyboard across all 3 tabs
+    const legacyTab = screen.getByRole('tab', { name: 'Legacy Alert Facts' });
+    const suricataTab = screen.getByRole('tab', { name: 'Suricata Events' });
+    const zeekTab = screen.getByRole('tab', { name: 'Zeek Flows' });
+    expect(legacyTab).toHaveAttribute('aria-selected', 'true');
+    for (const tab of [legacyTab, suricataTab, zeekTab]) {
+      const cid = tab.getAttribute('aria-controls');
+      expect(cid).toBeTruthy();
+      expect(document.getElementById(cid!)).toHaveAttribute('role', 'tabpanel');
+    }
+
+    fireEvent.keyDown(legacyTab, { key: 'End' });
+    expect(zeekTab).toHaveAttribute('aria-selected', 'true');
+
+    // Initial 503 renders explicitly and recovers via Retry
+    expect(
+      await screen.findByText('Database Service Temporarily Unavailable (HTTP 503)')
+    ).toBeInTheDocument();
+    mode = 'normal';
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading Zeek FlowObservations' }));
+
+    expect(await screen.findByText('CDemoCorpStrong01')).toBeInTheDocument();
+    expect(screen.getByText('CDemoCorpOnlyFlow01')).toBeInTheDocument();
+    expect(screen.getByText('Persisted link present')).toBeInTheDocument();
+    expect(screen.getByText('No persisted link recorded')).toBeInTheDocument();
+
+    // Detail endpoint must NOT be prefetched for rows
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).includes(`/api/v1/flow-observations/${UNLINKED_OBS_ID}`))
+    ).toBe(false);
+
+    // Pagination Next updates offset=50
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          ([u]) =>
+            String(u).startsWith('/api/v1/flow-observations?') &&
+            new URL(String(u), 'http://localhost').searchParams.get('offset') === '50'
+        )
+      ).toBe(true);
+    });
+
+    // Invalid IP & reversed UTC fail closed without firing fetch
+    const callsBeforeInvalid = fetchMock.mock.calls.length;
+    fireEvent.change(screen.getByLabelText('Source IP (Originator)'), { target: { value: 'bad-ip' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('valid IPv4 or IPv6');
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeInvalid);
+
+    // Valid normalized filters (case-sensitive Community ID, uppercase protocol, directional IP, UTC BigInt ns)
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: ' DEMO-V2-CORP ' } });
+    fireEvent.change(screen.getByLabelText('Sensor ID'), { target: { value: ' Zeek-Demo-01 ' } });
+    fireEvent.change(screen.getByLabelText('Community ID'), {
+      target: { value: ' 1:AbCdEf+123== ' },
+    });
+    fireEvent.change(screen.getByLabelText('Source IP (Originator)'), {
+      target: { value: ' 203.0.113.70 ' },
+    });
+    fireEvent.change(screen.getByLabelText('Destination IP (Responder)'), {
+      target: { value: ' 203.0.113.80 ' },
+    });
+    fireEvent.change(screen.getByLabelText('Protocol'), { target: { value: ' tcp ' } });
+    fireEvent.change(screen.getByLabelText('Start Time (UTC)'), {
+      target: { value: '2026-11-23T10:00:00Z' },
+    });
+    fireEvent.change(screen.getByLabelText('End Time (UTC)'), {
+      target: { value: '2026-11-23T10:05:00Z' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+
+    await waitFor(() => {
+      const parsed = new URL(String(fetchMock.mock.calls.at(-1)?.[0]), 'http://localhost');
+      expect(parsed.pathname).toBe('/api/v1/flow-observations');
+      expect(parsed.searchParams.get('routing_domain_id')).toBe('demo-v2-corp');
+      expect(parsed.searchParams.get('sensor_id')).toBe('zeek-demo-01');
+      expect(parsed.searchParams.get('community_id')).toBe('1:AbCdEf+123==');
+      expect(parsed.searchParams.get('src_ip')).toBe('203.0.113.70');
+      expect(parsed.searchParams.get('dst_ip')).toBe('203.0.113.80');
+      expect(parsed.searchParams.get('protocol')).toBe('TCP');
+      expect(parsed.searchParams.get('start_epoch_ns')).toBe('1795428000000000000');
+      expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428300000000000');
+      expect(parsed.searchParams.get('offset')).toBe('0');
+    });
+
+    // Empty state
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: 'empty-domain' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    expect(
+      await screen.findByText('No Zeek FlowObservations matched the current filters')
+    ).toBeInTheDocument();
+
+    // Clear Filters resets form and reloads flows
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Filters' }));
+    expect(await screen.findByText('CDemoCorpOnlyFlow01')).toBeInTheDocument();
+    expect((screen.getByLabelText('RoutingDomain') as HTMLInputElement).value).toBe('');
+
+    // Stale list response suppression + AbortSignal
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: 'slow-a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: 'fast-b' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    expect(await screen.findByText('CFastDomainB01')).toBeInTheDocument();
+    expect(slowListAAborted).toBe(true);
+    resolveSlowListA({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          items: [makeFlowTriageItem({ zeek_uid: 'CStaleSlowA01' })],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        }),
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('CStaleSlowA01')).not.toBeInTheDocument();
+    });
+
+    // Inspect unlinked flow independently & verify Escape focus restoration
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Filters' }));
+    const inspectUnlinkedFlowBtn = await screen.findByRole('button', {
+      name: `Inspect Zeek FlowObservation ${UNLINKED_OBS_ID}`,
+    });
+    inspectUnlinkedFlowBtn.focus();
+    fireEvent.click(inspectUnlinkedFlowBtn);
+
+    const flowDialog = await screen.findByRole('dialog', {
+      name: 'Zeek FlowObservation Forensic Detail',
+    });
+    expect(within(flowDialog).getByText('No Persisted Correlation Edge Recorded:')).toBeInTheDocument();
+    expect(await within(flowDialog).findAllByText('712')).toHaveLength(2);
+    expect(within(flowDialog).getAllByText('512')).toHaveLength(2);
+    expect(within(flowDialog).getByText('ShADadFf')).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(inspectUnlinkedFlowBtn);
+
+    // BigInt safe-integer boundary pagination fallback
+    mode = 'boundary';
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Filters' }));
+    expect(await screen.findByRole('button', { name: 'Return to Page 1' })).toBeInTheDocument();
+    expect(screen.getAllByText('9007199254740982').length).toBeGreaterThanOrEqual(1);
+    mode = 'int64-oor';
+    fireEvent.click(screen.getByRole('button', { name: 'Return to Page 1' }));
+    expect((await screen.findAllByText('9223372036854775807')).length).toBeGreaterThanOrEqual(1);
+
+    unmount();
+
+    // Direct FlowObservationDetailModal rapid row switching aborts stale flow request
+    let resolveSlowDetail1: (val: unknown) => void = () => {};
+    let detail1Aborted = false;
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes(LINKED_OBS_ID)) {
+        init?.signal?.addEventListener('abort', () => {
+          detail1Aborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveSlowDetail1 = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve(
+            makeFlowDetail({
+              observation_id: UNLINKED_OBS_ID,
+              zeek_uid: 'CSecondRapidFlow02',
+            })
+          ),
+      });
+    }) as unknown as typeof fetch;
+
+    const { rerender: rerenderModal } = render(
+      <FlowObservationDetailModal target={linkedFlow} onClose={vi.fn()} />
+    );
+    rerenderModal(<FlowObservationDetailModal target={unlinkedFlow} onClose={vi.fn()} />);
+
+    expect(await screen.findByText('CSecondRapidFlow02')).toBeInTheDocument();
+    expect(detail1Aborted).toBe(true);
+    resolveSlowDetail1({
+      ok: true,
+      json: () =>
+        Promise.resolve(
+          makeFlowDetail({ observation_id: LINKED_OBS_ID, zeek_uid: 'CStaleRapidFlow01' })
+        ),
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('CStaleRapidFlow01')).not.toBeInTheDocument();
+    });
+  });
+
+  it('supports optional Suricata-to-Zeek factual pivot with community_id and directional IP fallback when absent', async () => {
+    const alertWithCid = makeTriageItem({
+      event_id: LINKED_EVENT_ID,
+      signature: 'SYNTHETIC Alert With CID',
+      has_persisted_correlation: false,
+    });
+    const alertWithoutCid = makeTriageItem({
+      event_id: UNLINKED_EVENT_ID,
+      signature: 'SYNTHETIC Alert Without CID',
+      has_persisted_correlation: false,
+    });
+
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      expect(init?.method).toBeUndefined();
+      if (url.startsWith('/api/v1/alert-events?')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              items: [alertWithCid, alertWithoutCid],
+              total: 2,
+              limit: 50,
+              offset: 0,
+            }),
+        });
+      }
+      if (url.startsWith(`/api/v1/alert-events/${LINKED_EVENT_ID}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(
+              makeAlertDetail({
+                event_id: LINKED_EVENT_ID,
+                community_id: '1:pivotCidValue==',
+              })
+            ),
+        });
+      }
+      if (url.startsWith(`/api/v1/alert-events/${UNLINKED_EVENT_ID}`)) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(
+              makeAlertDetail({
+                event_id: UNLINKED_EVENT_ID,
+                community_id: null,
+                src_ip: '192.0.2.30',
+                dst_ip: '198.51.100.40',
+              })
+            ),
+        });
+      }
+      if (url.startsWith('/api/v1/flow-observations')) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              items: [
+                makeFlowTriageItem({
+                  zeek_uid: 'CDemoCorpAmbig01',
+                  community_id: '1:pivotCidValue==',
+                }),
+              ],
+              total: 1,
+              limit: 50,
+              offset: 0,
+            }),
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    render(<AlertExplorerPage initialTab="suricata" />);
+    expect(await screen.findByText('SYNTHETIC Alert With CID')).toBeInTheDocument();
+
+    // Case 1: Suricata AlertEvent WITH community_id pivots with routing_domain_id + community_id only
+    fireEvent.click(
+      screen.getByRole('button', { name: `Inspect Suricata AlertEvent ${LINKED_EVENT_ID}` })
+    );
+    const pivotBtn1 = await screen.findByRole('button', { name: 'Search Related Zeek Flows' });
+    fireEvent.click(pivotBtn1);
+
+    expect(screen.getByRole('tab', { name: 'Zeek Flows' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByTestId('zeek-pivot-prefill-banner')).toHaveTextContent(
+      'RoutingDomain and Community ID'
+    );
+    await waitFor(() => {
+      const flowCalls = fetchMock.mock.calls
+        .map(([u]) => String(u))
+        .filter((u) => u.startsWith('/api/v1/flow-observations'));
+      const parsed = new URL(flowCalls.at(-1)!, 'http://localhost');
+      expect(parsed.searchParams.get('routing_domain_id')).toBe('demo-v2-corp');
+      expect(parsed.searchParams.get('community_id')).toBe('1:pivotCidValue==');
+      expect(parsed.searchParams.get('src_ip')).toBeNull();
+      expect(parsed.searchParams.get('dst_ip')).toBeNull();
+    });
+
+    // Case 2: Return to Suricata Events -> inspect AlertEvent WITHOUT community_id -> directional IP fallback (never fabricated CID)
+    fireEvent.click(screen.getByRole('tab', { name: 'Suricata Events' }));
+    expect(await screen.findByText('SYNTHETIC Alert Without CID')).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: `Inspect Suricata AlertEvent ${UNLINKED_EVENT_ID}` })
+    );
+    const pivotBtn2 = await screen.findByRole('button', { name: 'Search Related Zeek Flows' });
+    fireEvent.click(pivotBtn2);
+
+    expect(await screen.findByTestId('zeek-pivot-prefill-banner')).toHaveTextContent(
+      'Community ID was absent'
+    );
+    expect(screen.getByTestId('zeek-pivot-prefill-banner')).toHaveTextContent(
+      'swap Source and Destination IP filters'
+    );
+    await waitFor(() => {
+      const flowCalls = fetchMock.mock.calls
+        .map(([u]) => String(u))
+        .filter((u) => u.startsWith('/api/v1/flow-observations'));
+      const parsed = new URL(flowCalls.at(-1)!, 'http://localhost');
+      expect(parsed.searchParams.get('routing_domain_id')).toBe('demo-v2-corp');
+      expect(parsed.searchParams.get('community_id')).toBeNull();
+      expect(parsed.searchParams.get('src_ip')).toBe('192.0.2.30');
+      expect(parsed.searchParams.get('dst_ip')).toBe('198.51.100.40');
+    });
+
+    // Manual filter submit after pivot clears the stale pivot prefill banner
+    fireEvent.change(screen.getByLabelText('RoutingDomain'), { target: { value: 'demo-v2-branch' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Filters' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('zeek-pivot-prefill-banner')).not.toBeInTheDocument();
+    });
+  });
+
+  it('handles malformed Zeek list payloads safely, close/reopen Flow A -> Flow B late arrival, and mismatched detail observation_id fail-closed', async () => {
+    const flowA = makeFlowTriageItem({
+      observation_id: LINKED_OBS_ID,
+      zeek_uid: 'CFlowRaceA',
+      has_persisted_correlation: true,
+    });
+    const flowB = makeFlowTriageItem({
+      observation_id: UNLINKED_OBS_ID,
+      zeek_uid: 'CFlowRaceB',
+      has_persisted_correlation: false,
+    });
+
+    let malformedList = true;
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.startsWith('/api/v1/flow-observations?')) {
+        if (malformedList) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ items: null, total: 'not-a-count', offset: 0 }),
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [flowA, flowB], total: 2, limit: 50, offset: 0 }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+      });
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(<AlertExplorerPage initialTab="zeek" />);
+    expect(await screen.findByText('Malformed Zeek FlowObservations Response')).toBeInTheDocument();
+
+    malformedList = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading Zeek FlowObservations' }));
+    expect(await screen.findByText('CFlowRaceA')).toBeInTheDocument();
+    unmount();
+
+    // Select Flow A -> close modal (target=null) -> open Flow B -> Flow A resolves late -> Flow B never renders A
+    let resolveLateFlowA: (val: unknown) => void = () => {};
+    let flowAAborted = false;
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes(LINKED_OBS_ID)) {
+        init?.signal?.addEventListener('abort', () => {
+          flowAAborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveLateFlowA = resolve;
+        });
+      }
+      if (url.includes(UNLINKED_OBS_ID)) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(makeFlowDetail({ observation_id: UNLINKED_OBS_ID, zeek_uid: 'CFlowFreshB' })),
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const { rerender, unmount: unmountModal } = render(
+      <FlowObservationDetailModal target={flowA} onClose={vi.fn()} />
+    );
+    rerender(<FlowObservationDetailModal target={null} onClose={vi.fn()} />);
+    expect(flowAAborted).toBe(true);
+    rerender(<FlowObservationDetailModal target={flowB} onClose={vi.fn()} />);
+    expect(await screen.findByText('CFlowFreshB')).toBeInTheDocument();
+
+    resolveLateFlowA({
+      ok: true,
+      json: () => Promise.resolve(makeFlowDetail({ observation_id: LINKED_OBS_ID, zeek_uid: 'CStaleLeakA' })),
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('CStaleLeakA')).not.toBeInTheDocument();
+      expect(screen.getByText('CFlowFreshB')).toBeInTheDocument();
+    });
+    unmountModal();
+
+    // Mismatched observation_id in detail response fails closed instead of showing wrong flow
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve(
+          makeFlowDetail({ observation_id: LINKED_OBS_ID, zeek_uid: 'CWrongFlowReturned' })
+        ),
+    }) as unknown as typeof fetch;
+
+    render(<FlowObservationDetailModal target={flowB} onClose={vi.fn()} />);
+    expect(await screen.findByText('FlowObservation Detail Integrity Mismatch')).toBeInTheDocument();
+    expect(screen.queryByText('CWrongFlowReturned')).not.toBeInTheDocument();
   });
 });

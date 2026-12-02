@@ -92,7 +92,7 @@ src/api/routes/
   ├── network.py       (GET /api/v1/network/*, including /analytics/summary and /analytics/endpoints)
   ├── alerts.py        (GET /api/v1/alerts/* [V1 AlertFact])
   ├── correlations.py  (GET /api/v1/correlations/traffic-alerts [V1], /alert-flows* [V2])
-  ├── observations.py  (GET /api/v1/alert-events [V2 triage], /alert-events/{event_id}, /flow-observations/{observation_id})
+  ├── observations.py  (GET /api/v1/alert-events [V2 triage], /alert-events/{event_id}, /flow-observations [V2 triage], /flow-observations/{observation_id})
   └── graph.py         (GET /api/v1/graph/* [V1 topology], /v2/alert-events/{event_id} [V2 alert-centered graph])
                             ▲
                             │ REST / JSON (Vite Dev Proxy)
@@ -102,7 +102,7 @@ frontend/src/
   ├── pages/
   │   ├── OverviewPage.tsx         (Phase 5A read-only V2 counts & direct navigation + V1 metrics, distributions, rankings)
   │   ├── NetworkExplorerPage.tsx  (V1 IP/L2 Cytoscape graph canvas, parallel edge rendering, edge & IP inspectors)
-  │   ├── AlertExplorerPage.tsx    (Accessible tabs separating Legacy V1 AlertFacts & V2 Suricata AlertEvents)
+  │   ├── AlertExplorerPage.tsx    (Accessible tabs separating Legacy V1 AlertFacts, V2 Suricata AlertEvents & V2 Zeek Flows)
   │   ├── CorrelationsPage.tsx     (Accessible tabs separating Legacy V1 co-occurrence & V2 alert–flow explorer)
   │   ├── PathFinderPage.tsx       (Directional L3 communication hop chain visualizer)
   │   └── ImportDataPage.tsx       (Browser data import, dual-file validation & workspace replacement)
@@ -110,7 +110,9 @@ frontend/src/
       ├── alerts/
       │   ├── LegacyAlertFactsView.tsx        (Preserved V1 AlertFact table & fact modal)
       │   ├── SuricataEventsView.tsx          (Read-only V2 AlertEvent triage list, Investigate Graph & Inspect actions)
-      │   ├── AlertEventDetailModal.tsx       (Independent modal reusing Phase 4F.1 AlertEventDetailPanel)
+      │   ├── ZeekFlowsView.tsx               (Read-only V2 Zeek FlowObservation triage list, directional filters & Inspect actions)
+      │   ├── AlertEventDetailModal.tsx       (Independent modal reusing AlertEventDetailPanel + factual Suricata-to-Zeek pivot)
+      │   ├── FlowObservationDetailModal.tsx  (Independent modal reusing FlowObservationDetailPanel for correlated & unlinked flows)
       │   ├── AlertInvestigationGraphModal.tsx (Phase 4G.1 bounded alert-centered V2 graph workspace & inspector)
       │   └── SuricataSeverityBadge.tsx       (Non-color-only exact recorded Suricata severity badge)
       ├── correlations/
@@ -194,7 +196,7 @@ frontend/src/
 - Built with **FastAPI** and **Pydantic v2**.
 - Structured into modular routers: `health.py`, `import_data.py`, `network.py`, `alerts.py`, `correlations.py`, `observations.py`, and `graph.py`.
 - Employs lifespan events for database connectivity lifecycle and FastAPI dependency injection for repository access.
-- Maintains strict V1/V2 route separation: V1 `AlertFact` routes (`/api/v1/alerts*`) remain completely independent from V2 Suricata `AlertEvent` triage (`/api/v1/alert-events`), forensic `AlertEvent` detail (`/api/v1/alert-events/{event_id}`), and Zeek `FlowObservation` (`/api/v1/flow-observations/{observation_id}`) routes. All V2 queries execute read-only `session.execute_read()` transactions, enforce `routing_domain_id` and `source_type`, validate strict `Decimal` and JS safe-integer boundaries without exposing raw `*_epoch_ns`, and propagate Neo4j unavailability as `HTTP 503` (never masking missing drivers as `404`).
+- Maintains strict V1/V2 route separation: V1 `AlertFact` routes (`/api/v1/alerts*`) and V1 `COMMUNICATED_TO` routes remain completely independent from V2 Suricata `AlertEvent` triage (`/api/v1/alert-events`), forensic `AlertEvent` detail (`/api/v1/alert-events/{event_id}`), Zeek `FlowObservation` triage (`/api/v1/flow-observations`), and forensic `FlowObservation` (`/api/v1/flow-observations/{observation_id}`) routes. All V2 queries execute read-only `session.execute_read()` transactions, enforce `routing_domain_id` and `source_type`, validate strict `Decimal` and JS safe-integer boundaries without exposing raw `*_epoch_ns`, and propagate Neo4j unavailability as `HTTP 503` (never masking missing drivers as `404`).
 - Global exception handling maps `AmbiguousEndpointError` to machine-readable **HTTP 409 Conflict**:
   ```json
   {
@@ -213,7 +215,7 @@ frontend/src/
 - **Slide Drawers:** Contextual V1 inspectors (`CommunicationEdgePanel`, `IPDetailPanel`, `Layer2DetailPanel`) for deep entity analysis without navigating away from the canvas.
 - **V2 Overview Entrypoint (`OverviewPage`):** Displays read-only persisted V2 telemetry counts (`Total Suricata AlertEvents`, `Verified Persisted Correlations`, `Unverified Incomplete Persisted Links`) independently of legacy V1 metrics, with direct **Open Suricata Events** and **Open Alert–Flow Correlations** buttons while top-bar navigation keeps Legacy V1 tabs as defaults.
 - **V2 Alert–Flow Correlations Explorer (`CorrelationsPage`, `AlertFlowCorrelationsView`):** Accessible sub-tabbed view preserving the default **Legacy Correlations** (V1 endpoint co-occurrence) tab separately from read-only persisted **Alert–Flow Correlations** (`GET /api/v1/correlations/alert-flows` and `/alert-flows/{event_id}`), with safe `include_unverified=false` default, fail-closed `RoutingDomain`/SHA-256 validation (`utils/correlationHelpers.ts`), server pagination, row quick-inspect actions (**Alert** / **Flow**), and a single accessible three-tab `CorrelationEvidenceModal` (**Correlation Evidence** default | **Suricata AlertEvent** | **Zeek FlowObservation**) that lazily fetches `GET /api/v1/alert-events/{event_id}` and `GET /api/v1/flow-observations/{observation_id}` scoped to the row's `routing_domain_id` with `AbortController` race guards, exact `Decimal` strings, and neutral `Not recorded` fields without triggering live correlation runs or cross-linking into V1 pages.
-- **V2 Suricata Triage & Alert-Centered Investigation Graph (`AlertExplorerPage`, `SuricataEventsView`, `AlertInvestigationGraphModal`, `V2InvestigationGraphCanvas`):** Completely separated from V1 `NetworkExplorerPage` / `CytoscapeCanvas` and V1 `LegacyAlertFactsView`; lets analysts launch a read-only single-alert V2 investigation graph (`GET /api/v1/graph/v2/alert-events/{event_id}`) with distinct solid (`verified`) vs dashed (`unverified_incomplete`) correlation edges, keyboard-accessible node/edge selection lists, zoom/fit/reset controls, neutral unlinked banners, and a visible inspector reusing `AlertEventDetailPanel` and `FlowObservationDetailPanel` with `AbortController` + request-ID race protection.
+- **V2 Suricata Triage, Zeek Flow Triage & Alert-Centered Investigation Graph (`AlertExplorerPage`, `SuricataEventsView`, `ZeekFlowsView`, `FlowObservationDetailModal`, `AlertInvestigationGraphModal`, `V2InvestigationGraphCanvas`):** Completely separated from V1 `NetworkExplorerPage` / `CytoscapeCanvas` and V1 `LegacyAlertFactsView`; lets analysts independently filter and inspect discrete Suricata `AlertEvent` and Zeek `FlowObservation` records (including unlinked observations), optionally prefill a factual **Search Related Zeek Flows** pivot (`RoutingDomain` + `Community ID` if present, otherwise `RoutingDomain` + directional `src_ip`/`dst_ip`), and launch a read-only single-alert V2 investigation graph (`GET /api/v1/graph/v2/alert-events/{event_id}`) with distinct solid (`verified`) vs dashed (`unverified_incomplete`) correlation edges, keyboard-accessible node/edge selection lists, zoom/fit/reset controls, neutral unlinked banners, and a visible inspector reusing `AlertEventDetailPanel` and `FlowObservationDetailPanel` with `AbortController` + request-ID race protection.
 
 ### 6. Conservative Correlation Engine (`src/correlation/`) & Demo Scripts (`scripts/`)
 - **`src/correlation/models.py` & `engine.py`:** Pure-Python, Neo4j-independent seven-gate correlation model (`G1`–`G7`) evaluating `AlertSnapshot` against candidate `FlowSnapshot` records using `CorrelationPolicy` (`policy_fingerprint`), `SensorPairingPolicy`, `CandidateCompleteness`, and context-independent exact `Decimal` time windows (`STRONG`, `AMBIGUOUS`, `INSUFFICIENT`, `REJECTED`).
@@ -254,7 +256,7 @@ network-security-graph-analytics/
 │   │   ├── api/                   # Typed API client modules
 │   │   ├── components/            # Graph canvases (V1 + V2), inspectors, alerts, correlations, UI widgets
 │   │   ├── pages/                 # Overview, Network, Alerts, Correlations, Path, Import
-│   │   ├── utils/                 # Formatting, correlation & alert triage validation/helpers
+│   │   ├── utils/                 # Formatting, correlation, alert triage & Zeek flow triage helpers
 │   │   └── styles/                # CSS variables & dark/light cybersecurity styling
 │   ├── package.json
 │   └── vite.config.ts

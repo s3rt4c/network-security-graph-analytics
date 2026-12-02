@@ -20,7 +20,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 - **Streaming Telemetry Ingestion (V2):** Parses Zeek `conn.log` JSONL (`FlowObservation`) and Suricata EVE JSONL `alert` events (`AlertEvent`, `AlertDefinition`) in bounded memory (`O(1)` parser, `O(batch_size)` database writes), rejecting conflicting re-submissions by immutable SHA-256 identity.
 - **Domain-Scoped Graph Modeling in Neo4j:** Models `RoutingDomain`-scoped `IPAddress` nodes (`{domain}#{canonical_ip}`), discrete `FlowObservation` records, `AlertEvent` occurrences, and static `AlertDefinition` rules as typed graph relationships so multi-flow, overlapping RFC 1918, and alert-to-flow links remain separable without losing directionality or evidence fields.
 - **Conservative Alert–Flow Correlation & Lifecycle Tracking:** Evaluates `(AlertEvent, FlowObservation)` candidates through seven deterministic gates (`G1`–`G7`), persists `CORRELATED_WITH` edges only for complete unique `STRONG` matches, flags prior edges `unverified_incomplete` when reevaluation cannot establish candidate completeness, and reconciles stale edges when complete reevaluation no longer supports them.
-- **Read-Only Analyst Investigation UI:** Provides an Overview V2 telemetry summary, independent Suricata `AlertEvent` triage (covering both linked and unlinked alerts), persisted `Alert–Flow Correlations` filtering (`verified` only by default), forensic `AlertEvent` and `FlowObservation` inspectors, and a strictly bounded alert-centered Cytoscape.js investigation graph.
+- **Read-Only Analyst Investigation UI:** Provides an Overview V2 telemetry summary, independent Suricata `AlertEvent` and Zeek `FlowObservation` triage (covering both correlated and uncorrelated records), persisted `Alert–Flow Correlations` filtering (`verified` only by default), forensic `AlertEvent` and `FlowObservation` inspectors, a factual Suricata-to-Zeek flow pivot, and a strictly bounded alert-centered Cytoscape.js investigation graph.
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TD
 
     subgraph Investigation["3. Read-Only Investigation Stack (HTTP GET Only)"]
         API["Read-Only FastAPI V2 API (session.execute_read)"] --> UI["React 19 + TypeScript Investigation UI"]
-        UI --> Triage["Suricata Events Triage"]
+        UI --> Triage["Suricata Events & Zeek Flows Triage"]
         UI --> Evidence["Persisted Correlation Evidence"]
         UI --> Graph["Bounded Cytoscape Investigation Graph"]
         UI --> Details["Forensic AlertEvent & FlowObservation Panels"]
@@ -77,7 +77,7 @@ flowchart TD
 ```
 
 > **Architectural Boundaries:**
-> - The React browser interface issues strictly read-only `GET` requests for all V2 views (`Overview`, `Suricata Events`, `Alert–Flow Correlations`, `Investigation Graph`, and forensic detail panels). It **never** executes the correlation engine or mutates V2 Neo4j records.
+> - The React browser interface issues strictly read-only `GET` requests for all V2 views (`Overview`, `Suricata Events`, `Zeek Flows`, `Alert–Flow Correlations`, `Investigation Graph`, and forensic detail panels). It **never** executes the correlation engine or mutates V2 Neo4j records.
 > - V2 Zeek/Suricata ingestion and Phase 4B correlation reconciliation run explicitly via Python services or the Phase 5A demo CLI (`scripts/v2_demo.py`).
 > - Legacy V1 TSV / Snort alert ingestion and browser workspace replacement are kept separate from V2 telemetry views.
 
@@ -347,6 +347,7 @@ This project began during a cybersecurity internship in **September 2024** as a 
 - **Phases 4A–4C (Correlation Core & API):** Pure-Python seven-gate correlation engine, Neo4j dual-path retrieval, idempotent `CORRELATED_WITH` persistence, `verified` / `unverified_incomplete` lifecycle reconciliation, and read-only V2 REST endpoints.
 - **Phases 4D–4G.1 (Investigation UI & E2E):** Separated V2 React **Alert–Flow Correlations**, **Suricata Events** triage, lazy forensic `AlertEvent` / `FlowObservation` detail panels, strictly bounded single-alert Cytoscape investigation graphs, and real Neo4j/FastAPI/Chromium smoke verification.
 - **Phase 5A (Interactive Demo Lifecycle):** Fail-closed `scripts/v2_demo.py` CLI (`seed`, `status`, `cleanup`), read-only Overview V2 metrics, and direct Overview-to-V2 navigation.
+- **Phase 5C (Independent Zeek Flow Triage):** Read-only `GET /api/v1/flow-observations` triage API and React **Zeek Flows** tab supporting directional IP, Community ID, protocol, and BigInt UTC time filtering, independent unlinked `FlowObservation` inspection, and a factual Suricata-to-Zeek search pivot.
 
 ---
 

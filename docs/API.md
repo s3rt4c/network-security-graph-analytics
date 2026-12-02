@@ -35,6 +35,7 @@ When the API server is running (`uvicorn src.api.app:app --port 8000`), interact
 | **Alerts** | `GET` | `/api/v1/alerts/{fact_key}` | Retrieve single legacy V1 alert fact (`AlertFact`) by SHA-256 key | `fact_key` (path) |
 | **Observations (V2)** | `GET` | `/api/v1/alert-events` | Read-only paginated triage listing of persisted V2 Suricata `AlertEvent` occurrences (linked & unlinked) | `routing_domain_id`, `severity`, `sid`, `sensor_id`, `start_epoch_ns`, `end_epoch_ns`, `limit`, `offset` |
 | **Observations (V2)** | `GET` | `/api/v1/alert-events/{event_id}` | Read-only forensic detail lookup for a V2 Suricata `AlertEvent` and linked `AlertDefinition` | `event_id` (path), `routing_domain_id` (optional query) |
+| **Observations (V2)** | `GET` | `/api/v1/flow-observations` | Read-only paginated triage listing of persisted V2 Zeek `FlowObservation` records (correlated & uncorrelated) | `routing_domain_id`, `sensor_id`, `community_id`, `src_ip`, `dst_ip`, `protocol`, `start_epoch_ns`, `end_epoch_ns`, `limit`, `offset` |
 | **Observations (V2)** | `GET` | `/api/v1/flow-observations/{observation_id}` | Read-only forensic detail lookup for a V2 Zeek `FlowObservation` | `observation_id` (path), `routing_domain_id` (optional query) |
 | **Correlations** | `GET` | `/api/v1/correlations/traffic-alerts` | Legacy V1 communicating IP pairs with matching `AlertFact` records (with flow keys and transport ports) | `limit`, `offset` |
 | **Correlations (V2)** | `GET` | `/api/v1/correlations/alert-flows` | Read-only paginated list of persisted V2 Suricata `AlertEvent` → Zeek `FlowObservation` correlations | `routing_domain_id`, `event_id`, `observation_id`, `include_unverified`, `verification_status`, `limit`, `offset` |
@@ -347,7 +348,66 @@ Zeek `FlowObservation` detail (`GET /api/v1/flow-observations/b0e9ea368ed1cbbab5
 
 ---
 
-### 9. V2 Alert-Centered Investigation Graph (`GET /api/v1/graph/v2/alert-events/{event_id}`)
+### 9. V2 Zeek FlowObservation Triage Listing (`GET /api/v1/flow-observations`)
+
+#### V1 / V2 Separation & Independent Flow Investigation Scope
+- **`GET /api/v1/network/communications`** remains exclusively for legacy **V1 `COMMUNICATED_TO`** aggregated host-pair edges and is unchanged.
+- **`GET /api/v1/flow-observations`** lists persisted discrete **V2 Zeek `FlowObservation`** (`source_type = 'zeek'`) records regardless of whether a persisted `(:AlertEvent)-[:CORRELATED_WITH]->(:FlowObservation)` relationship exists.
+- Static route `/api/v1/flow-observations` is registered before dynamic `/api/v1/flow-observations/{observation_id}`.
+- Executes strictly inside `session.execute_read()` on the shared Neo4j driver with zero graph writes, zero schema migrations, zero correlation recalculation, no raw Zeek payload blobs, and no Neo4j `elementId`, `start_epoch_ns`, `end_epoch_ns`, or `timestamp_epoch_ns` JSON exposure.
+
+#### Query Parameters & Validation
+- `routing_domain_id` *(optional string)*: Trimmed lowercase normalization; explicit blank/whitespace strings or `#` return **HTTP 422**. Omitted returns across configured domains inside the trusted/local boundary (`routing_domain_id` is not an authentication mechanism).
+- `sensor_id` *(optional string)*: Exact match after trimmed lowercase normalization; explicit blank/whitespace returns **HTTP 422**.
+- `community_id` *(optional string)*: Trimmed, case-sensitive exact match on persisted `fo.community_id`; explicit blank/whitespace strings return **HTTP 422**.
+- `src_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **originator** (`src_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid, blank, or IPv6 zone/scope-identifier (`%`) literals return **HTTP 422**.
+- `dst_ip` *(optional string)*: Trimmed canonical IPv4/IPv6 filter on Zeek **responder** (`dst_ip`) **strictly directional** (does **not** perform bidirectional matching). Invalid, blank, or IPv6 zone/scope-identifier (`%`) literals return **HTTP 422**.
+- `protocol` *(optional string)*: Exact transport protocol filter normalized to trimmed uppercase (`fo.protocol = $protocol`); explicit blank/whitespace strings return **HTTP 422**.
+- `start_epoch_ns`, `end_epoch_ns` *(optional signed int64 `[-9223372036854775808, 9223372036854775807]`)*: Inclusive bounds on `fo.start_epoch_ns`. When neither is supplied, `FlowObservation` records with `start_epoch_ns IS NULL` **are included**. When either time bound is active, observations with `start_epoch_ns IS NULL` **are excluded**. Reversed bounds (`start_epoch_ns > end_epoch_ns`) or out-of-range values return **HTTP 422**.
+- `limit` *(int `1..200`, default `50`)* and `offset` *(int `0..9223372036854775807`, default `0`)*: Bounded server-side pagination with int64 overflow short-circuiting.
+
+#### Ordering, Precision, Integrity & Persisted-Link Semantics
+- **Deterministic Ordering:** `start_epoch_ns` ascending with `NULL` values ordered last (`NULLS LAST`), breaking ties deterministically by `observation_id` ascending.
+- **Response Envelope (`SafePaginatedResponse[FlowObservationTriageItemResponse]`):** `items`, `total`, `limit`, `offset`. Counts (`total`, `offset`) preserve exact JSON numbers up to `9007199254740991` (`2^53 - 1`) and lossless decimal strings above that threshold. `start_epoch_decimal` and `duration_decimal` preserve exact fixed-point decimal strings verbatim.
+- **Fail-Closed Integrity Checks:** Each returned page row validates `source_type == 'zeek'`, strict `['FlowObservation']` / `['IPAddress']` node labels, canonical IPv4/IPv6 matching family consistency (rejecting `%` scope IDs), consistent `src_scoped_id` / `dst_scoped_id`, required post-pagination `HAS_ORIGINATOR` / `HAS_RESPONDER` `IPAddress` endpoint existence and directionality, `start_epoch_ns` / `start_epoch_decimal` & `end_epoch_ns` / `end_epoch_decimal` consistency (`end_epoch_decimal >= start_epoch_decimal`), trimmed `end_ts` / `source_provenance` metadata, absence of reversed / non-`AlertEvent` / contradictory-domain / corrupt-status `CORRELATED_WITH` edges, and global `observation_id` uniqueness — failing closed with sanitized **HTTP 500** on corrupt or contradictory persisted graph state. Full volume metrics (`orig_bytes`, `resp_bytes`, `orig_ip_bytes`, `resp_ip_bytes`, `history`, etc.) remain on `GET /api/v1/flow-observations/{observation_id}`.
+- **`has_persisted_correlation` *(boolean)*:** Computed post-pagination (`SKIP`/`LIMIT`) via domain-scoped `EXISTS { MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo) WHERE ae.source_type = 'suricata' AND ae.routing_domain_id = fo.routing_domain_id AND (r.routing_domain_id IS NULL OR r.routing_domain_id = fo.routing_domain_id) AND (r.verification_status IS NULL OR r.verification_status IN ['verified', 'unverified_incomplete']) }` without inflating page row counts or leaking cross-domain edges.
+  - `true` means at least one in-domain persisted `CORRELATED_WITH` relationship from a Suricata `AlertEvent` exists in Neo4j (including `verified` and `unverified_incomplete` links — not proof of a currently verified match; inspect `GET /api/v1/correlations/alert-flows?observation_id={observation_id}` for link details).
+  - `false` means **only** that no matching in-domain persisted relationship is recorded — it does **not** prove `REJECTED`, `AMBIGUOUS`, `INSUFFICIENT`, benign traffic, or lack of evaluation.
+- **HTTP Status Semantics:** `200` (including empty filtered sets `items: [], total: 0`), `405` (non-GET methods), `422` (invalid query parameters), `503` (unavailable Neo4j driver/database), `500` (sanitized internal error or strict Pydantic/repository integrity violation). Note: count and page queries execute inside one `execute_read` transaction under Neo4j Read Committed isolation.
+
+#### Example Triage Listing Response (`GET /api/v1/flow-observations?routing_domain_id=demo-v2-corp&src_ip=203.0.113.70`)
+```json
+{
+  "items": [
+    {
+      "observation_id": "2c8d...",
+      "routing_domain_id": "demo-v2-corp",
+      "source_type": "zeek",
+      "sensor_id": "zeek-demo-01",
+      "zeek_uid": "CDemoCorpOnlyFlow01",
+      "community_id": "1:...",
+      "src_ip": "203.0.113.70",
+      "dst_ip": "203.0.113.80",
+      "src_port": 57000,
+      "dst_port": 8443,
+      "protocol": "TCP",
+      "start_ts": "1795428180",
+      "start_epoch_decimal": "1795428180",
+      "duration_decimal": "20",
+      "service": "ssl",
+      "conn_state": "SF",
+      "has_persisted_correlation": false
+    }
+  ],
+  "total": 1,
+  "limit": 50,
+  "offset": 0
+}
+```
+
+---
+
+### 10. V2 Alert-Centered Investigation Graph (`GET /api/v1/graph/v2/alert-events/{event_id}`)
 
 #### V1 / V2 Separation & Strictly Bounded Graph Scope
 - **V1 graph endpoints** (`GET /api/v1/graph/neighborhood/{address}` and `/api/v1/graph/path`) remain strictly unchanged for legacy **V1 `IPAddress` / `Layer2Identifier` / `COMMUNICATED_TO`** graphs.

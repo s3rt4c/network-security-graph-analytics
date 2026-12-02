@@ -13,7 +13,7 @@ export interface NavigationContext {
   centerIp?: string;
   sourceIp?: string;
   targetIp?: string;
-  alertTab?: 'legacy' | 'suricata';
+  alertTab?: 'legacy' | 'suricata' | 'zeek';
   correlationTab?: 'legacy' | 'v2';
 }
 
@@ -40,7 +40,7 @@ export const App: React.FC = () => {
   const [pathSourceIp, setPathSourceIp] = useState<string | null>(null);
   const [pathTargetIp, setPathTargetIp] = useState<string | null>(null);
   const [alertTabIntent, setAlertTabIntent] = useState<{
-    tab: 'legacy' | 'suricata';
+    tab: 'legacy' | 'suricata' | 'zeek';
     nonce: number;
   }>({ tab: 'legacy', nonce: 0 });
   const [correlationTabIntent, setCorrelationTabIntent] = useState<{

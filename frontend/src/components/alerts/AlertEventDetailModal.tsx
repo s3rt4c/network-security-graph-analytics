@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Search } from 'lucide-react';
 import { getAlertEvent } from '../../api/observations';
 import type { AlertEventDetailResponse, AlertEventTriageItemResponse } from '../../api/types';
 import {
@@ -12,11 +13,13 @@ import { AlertEventDetailPanel } from '../correlations/AlertEventDetailPanel';
 interface AlertEventDetailModalProps {
   target: AlertEventTriageItemResponse | null;
   onClose: () => void;
+  onSearchRelatedZeekFlows?: (detail: AlertEventDetailResponse) => void;
 }
 
 interface AlertEventDetailModalContentProps {
   target: AlertEventTriageItemResponse;
   onClose: () => void;
+  onSearchRelatedZeekFlows?: (detail: AlertEventDetailResponse) => void;
 }
 
 interface DetailSlotState {
@@ -38,6 +41,7 @@ function createIdleSlot(target: AlertEventTriageItemResponse): DetailSlotState {
 const AlertEventDetailModalContent: React.FC<AlertEventDetailModalContentProps> = ({
   target,
   onClose,
+  onSearchRelatedZeekFlows,
 }) => {
   const [slot, setSlot] = useState<DetailSlotState>(() => createIdleSlot(target));
   const [retryNonce, setRetryNonce] = useState<number>(0);
@@ -243,7 +247,22 @@ const AlertEventDetailModalContent: React.FC<AlertEventDetailModalContentProps> 
           onCopyField={handleCopyField}
         />
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: '0.25rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', flexWrap: 'wrap', paddingTop: '0.25rem' }}>
+          {onSearchRelatedZeekFlows && effectiveSlot.status === 'success' && effectiveSlot.data && (
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                const detail = effectiveSlot.data!;
+                handleClose();
+                onSearchRelatedZeekFlows(detail);
+              }}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+            >
+              <Search size={14} aria-hidden="true" />
+              <span>Search Related Zeek Flows</span>
+            </button>
+          )}
           <button type="button" className="btn-secondary" onClick={handleClose}>
             Close
           </button>
@@ -260,9 +279,16 @@ const AlertEventDetailModalContent: React.FC<AlertEventDetailModalContentProps> 
 export const AlertEventDetailModal: React.FC<AlertEventDetailModalProps> = ({
   target,
   onClose,
+  onSearchRelatedZeekFlows,
 }) => {
   if (!target) {
     return null;
   }
-  return <AlertEventDetailModalContent target={target} onClose={onClose} />;
+  return (
+    <AlertEventDetailModalContent
+      target={target}
+      onClose={onClose}
+      onSearchRelatedZeekFlows={onSearchRelatedZeekFlows}
+    />
+  );
 };

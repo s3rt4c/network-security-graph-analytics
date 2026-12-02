@@ -4,6 +4,8 @@ import type {
   AlertEventTriageItemResponse,
   AlertEventTriageListParams,
   FlowObservationDetailResponse,
+  FlowObservationTriageItemResponse,
+  FlowObservationTriageListParams,
   SafePaginatedResponse,
 } from './types';
 
@@ -60,5 +62,32 @@ export function getFlowObservation(
     `/api/v1/flow-observations/${encodeURIComponent(observationId)}`,
     { signal },
     { routing_domain_id: routingDomainId }
+  );
+}
+
+/**
+ * Retrieve paginated persisted V2 Zeek FlowObservation records for independent triage,
+ * including uncorrelated observations (read-only).
+ * Propagates ApiError on 422/503/500 rather than masking failures as empty results.
+ */
+export function listFlowObservations(
+  params?: FlowObservationTriageListParams,
+  signal?: AbortSignal
+): Promise<SafePaginatedResponse<FlowObservationTriageItemResponse>> {
+  return request<SafePaginatedResponse<FlowObservationTriageItemResponse>>(
+    '/api/v1/flow-observations',
+    { signal },
+    {
+      routing_domain_id: params?.routing_domain_id,
+      sensor_id: params?.sensor_id,
+      community_id: params?.community_id,
+      src_ip: params?.src_ip,
+      dst_ip: params?.dst_ip,
+      protocol: params?.protocol,
+      start_epoch_ns: params?.start_epoch_ns,
+      end_epoch_ns: params?.end_epoch_ns,
+      limit: params?.limit ?? 50,
+      offset: params?.offset ?? 0,
+    }
   );
 }

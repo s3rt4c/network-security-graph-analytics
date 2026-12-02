@@ -39,13 +39,13 @@ By default, Vite runs at `http://localhost:5173`.
 - **`src/pages/`**: Single-page application views:
   - `OverviewPage`: Phase 5A read-only V2 telemetry counts (`Total Suricata AlertEvents`, `Verified Persisted Correlations`, `Unverified Incomplete Persisted Links`) with direct **Open Suricata Events** / **Open Alert–Flow Correlations** buttons, plus legacy V1 volume metrics, metric completeness mode, and endpoint rankings.
   - `NetworkExplorerPage`: Center-rooted neighborhood graph, parallel flow rendering, and inspection drawers.
-  - `AlertExplorerPage`: Accessible sub-tabbed view separating Legacy V1 normalized alert facts (`Legacy Alert Facts`, default) from V2 discrete Suricata triage (`Suricata Events`).
+  - `AlertExplorerPage`: Accessible sub-tabbed view separating Legacy V1 normalized alert facts (`Legacy Alert Facts`, default), V2 discrete Suricata triage (`Suricata Events`), and V2 discrete Zeek flow triage (`Zeek Flows`).
   - `CorrelationsPage`: Accessible sub-tabbed view separating Legacy V1 endpoint co-occurrence (`Legacy Correlations`, default) from V2 persisted Zeek–Suricata correlations (`Alert–Flow Correlations`).
   - `PathFinderPage`: Observed directional communication hop chain visualizer.
   - `ImportDataPage`: Browser data import, dual-file validation, and workspace replacement.
-- **`src/components/alerts/`**: Modular V1/V2 Alert Explorer views (`LegacyAlertFactsView`, `SuricataEventsView`, `AlertEventDetailModal`, `AlertInvestigationGraphModal`, `SuricataSeverityBadge`).
+- **`src/components/alerts/`**: Modular V1/V2 Alert Explorer views (`LegacyAlertFactsView`, `SuricataEventsView`, `ZeekFlowsView`, `AlertEventDetailModal`, `FlowObservationDetailModal`, `AlertInvestigationGraphModal`, `SuricataSeverityBadge`).
 - **`src/components/correlations/`**: Modular V2 correlation explorer UI (`AlertFlowCorrelationsView`, `CorrelationEvidenceModal`, `AlertEventDetailPanel`, `FlowObservationDetailPanel`, `EvidenceFieldRow`, `VerificationStatusBadge`).
-- **`src/utils/correlationHelpers.ts` & `src/utils/alertTriageHelpers.ts`**: Fail-closed filter validators, lossless BigInt UTC nanosecond converter, deterministic row-key builder, verbatim value formatter, and structured API error translators.
+- **`src/utils/correlationHelpers.ts`, `src/utils/alertTriageHelpers.ts` & `src/utils/flowTriageHelpers.ts`**: Fail-closed filter validators (including strict IPv4/IPv6 & Community ID checks), lossless BigInt UTC nanosecond converter, deterministic row-key builder, verbatim value formatter, and structured API error translators.
 
 ## V2 Alert–Flow Correlations Explorer (Phase 4D)
 
@@ -78,6 +78,13 @@ By default, Vite runs at `http://localhost:5173`.
 - From **Suricata Events**, click **Investigate Graph** on any row to open `AlertInvestigationGraphModal` backed by `GET /api/v1/graph/v2/alert-events/{event_id}` (strictly read-only, bounded by `max_correlations`, defaulting to `include_unverified=false`).
 - Renders the centered `AlertEvent`, persisted `HAS_SOURCE`/`HAS_DESTINATION` `IPAddress` endpoints, optional `TRIGGERED_RULE` `AlertDefinition`, and bounded within-domain `CORRELATED_WITH` edges to Zeek `FlowObservation` nodes (`solid` for `verified`, `dashed` for `unverified_incomplete` when explicitly enabled). Never expands outward through shared `IPAddress` nodes into unrelated alerts.
 - Supports `Breadthfirst`, `COSE`, and `Concentric` layouts, zoom/fit/reset controls, a keyboard-accessible node/edge selection list alongside canvas clicks, and a visible inspector lazily loading `AlertEventDetailPanel` and `FlowObservationDetailPanel` with `AbortController` + request-ID race protection. Unlinked alerts render neutrally (`No persisted correlation link is recorded.`) with zero fabricated edges.
+
+## V2 Zeek FlowObservation Triage Explorer (Phase 5C)
+
+- Navigate to **Alert Explorer** -> **Zeek Flows** (`GET /api/v1/flow-observations`) to search persisted discrete Zeek `FlowObservation` records independently, including uncorrelated observations without any persisted Suricata `AlertEvent` link.
+- Filter server-side by `RoutingDomain`, `Sensor ID`, case-sensitive `Community ID`, strictly directional `Source IP (Originator)`, strictly directional `Destination IP (Responder)`, uppercase `Protocol`, and exact BigInt UTC nanosecond bounds (`Start Time (UTC)` / `End Time (UTC)`), or click **Clear Filters** to reset and reload unfiltered flows cleanly.
+- Click **Inspect** on any linked or unlinked row to open `FlowObservationDetailModal` reusing `FlowObservationDetailPanel` (`GET /api/v1/flow-observations/{observation_id}`) with `No persisted link recorded` / `No Persisted Correlation Edge Recorded:` neutral banners, full forensic payload/IP byte metrics, derived `end_ts` notices, and `Escape` focus restoration.
+- From any inspected `AlertEvent` in `AlertEventDetailModal`, click **Search Related Zeek Flows** to open a factual search pivot into **Zeek Flows** prefilled from the alert's recorded `RoutingDomain` + `Community ID` (when present) or `RoutingDomain` + directional `src_ip`/`dst_ip` (when `Community ID` is absent); returned flows remain candidate search results only, never proved correlations.
 
 ## V2 Overview Summary & Direct Navigation (Phase 5A)
 

@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/client';
-import { getAlertEvent, getFlowObservation, listAlertEvents } from '../api/observations';
+import {
+  getAlertEvent,
+  getFlowObservation,
+  listAlertEvents,
+  listFlowObservations,
+} from '../api/observations';
 import type {
   AlertEventDetailResponse,
   AlertEventTriageItemResponse,
   FlowObservationDetailResponse,
+  FlowObservationTriageItemResponse,
 } from '../api/types';
 import {
   formatSafeCount,
@@ -12,6 +18,14 @@ import {
   validateNonNegativeInt64Input,
   validateUtcTimeRange,
 } from '../utils/alertTriageHelpers';
+import {
+  describeFlowTriageListApiError,
+  normalizeCommunityIdInput,
+  normalizeProtocolInput,
+  validateCommunityIdInput,
+  validateOptionalIpInput,
+  validateProtocolInput,
+} from '../utils/flowTriageHelpers';
 
 const SAMPLE_EVENT_ID = 'a'.repeat(64);
 const SAMPLE_OBS_ID = 'b'.repeat(64);
@@ -307,5 +321,144 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parseUtcTimestampToEpochNs('   ', 'Start Time').error).toBeTruthy();
     expect(parseUtcTimestampToEpochNs('2026-11-23T10:00:00-05:00', 'Start Time').error).toBeTruthy();
     expect(parseUtcTimestampToEpochNs('2026-11-23T10:00:00+00:00', 'Start Time').error).toBeTruthy();
+  });
+
+  it('lists V2 Zeek FlowObservations with lossless filters, pagination, and AbortSignal', async () => {
+    const flowTriageItem: FlowObservationTriageItemResponse = {
+      observation_id: SAMPLE_OBS_ID,
+      routing_domain_id: 'demo-v2-corp',
+      source_type: 'zeek',
+      sensor_id: 'zeek-demo-01',
+      zeek_uid: 'CDemoCorpOnlyFlow01',
+      community_id: '1:g8RTrAfW0W5D3mT1i4M4X+Atwmw=',
+      src_ip: '203.0.113.70',
+      dst_ip: '203.0.113.80',
+      src_port: 57000,
+      dst_port: 8443,
+      protocol: 'TCP',
+      start_ts: '1795428180',
+      start_epoch_decimal: '1795428180.000000001',
+      duration_decimal: '20',
+      service: 'ssl',
+      conn_state: 'SF',
+      has_persisted_correlation: false,
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          items: [flowTriageItem],
+          total: '9007199254740995',
+          limit: 50,
+          offset: '9007199254740992',
+        }),
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const res = await listFlowObservations(
+      {
+        routing_domain_id: 'demo-v2-corp',
+        sensor_id: 'zeek-demo-01',
+        community_id: '1:g8RTrAfW0W5D3mT1i4M4X+Atwmw=',
+        src_ip: '203.0.113.70',
+        dst_ip: '203.0.113.80',
+        protocol: 'TCP',
+        start_epoch_ns: '1795428180000000000',
+        end_epoch_ns: '1795428180000000001',
+        limit: 50,
+        offset: '9007199254740992',
+      },
+      controller.signal
+    );
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const parsed = new URL(url, 'http://localhost');
+    expect(parsed.pathname).toBe('/api/v1/flow-observations');
+    expect(parsed.searchParams.get('routing_domain_id')).toBe('demo-v2-corp');
+    expect(parsed.searchParams.get('sensor_id')).toBe('zeek-demo-01');
+    expect(parsed.searchParams.get('community_id')).toBe('1:g8RTrAfW0W5D3mT1i4M4X+Atwmw=');
+    expect(parsed.searchParams.get('src_ip')).toBe('203.0.113.70');
+    expect(parsed.searchParams.get('dst_ip')).toBe('203.0.113.80');
+    expect(parsed.searchParams.get('protocol')).toBe('TCP');
+    expect(parsed.searchParams.get('start_epoch_ns')).toBe('1795428180000000000');
+    expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428180000000001');
+    expect(parsed.searchParams.get('offset')).toBe('9007199254740992');
+    expect(init.signal).toBe(controller.signal);
+    expect(res.total).toBe('9007199254740995');
+    expect(res.items[0].has_persisted_correlation).toBe(false);
+    expect(res.items[0].start_epoch_decimal).toBe('1795428180.000000001');
+  });
+
+  it('validates IPv4/IPv6, Community ID, protocol, UTC BigInt boundaries, and FlowObservation error translation fail-closed', () => {
+    for (const validIp of [
+      '',
+      '192.0.2.10',
+      '0.0.0.0',
+      '255.255.255.255',
+      '::',
+      '::1',
+      '2001:db8::1',
+      '2001:0db8:0000:0000:0000:0000:0000:0001',
+      '2001:DB8::AbCd',
+      '::ffff:192.0.2.1',
+      '0:0:0:0:0:ffff:192.0.2.1',
+      '2001:db8::192.0.2.1',
+      '1:2:3:4:5::192.0.2.1',
+      '1:2:3:4:5:6:192.0.2.1',
+      '1:2:3:4:5:6:7::',
+      '::1:2:3:4:5:6:7',
+      '1:2:3:4:5:6:7:8',
+      '::192.0.2.1',
+    ]) {
+      expect(validateOptionalIpInput(validIp, 'Source IP')).toBeNull();
+    }
+
+    for (const invalidIp of [
+      '   ',
+      '256.0.0.1',
+      '01.02.03.04',
+      '192.0.2.01',
+      '192.0.2',
+      '192.0.2.1.1',
+      'fe80::1%eth0',
+      'fe80::1%1',
+      '2001:db8:::1',
+      '2001::db8::1',
+      '1:2:3:4:5:6::192.0.2.1',
+      '1:2:3:4:5:6:7:8:9',
+      '1:2:3:4:5:6:7',
+      ':1:2:3:4:5:6:7',
+      '1:2:3:4:5:6:7:',
+      '::ffff:01.02.03.04',
+      '1:2:3:4:5:6:7::1',
+      '::1:2:3:4:5:6:7:8',
+    ]) {
+      expect(validateOptionalIpInput(invalidIp, 'Source IP')).toBeTruthy();
+    }
+
+    expect(parseUtcTimestampToEpochNs('1970-01-01T00:00:00Z', 'Start Time').ns).toBe('0');
+    expect(parseUtcTimestampToEpochNs('1969-12-31T23:59:59.500Z', 'Start Time').ns).toBe('-500000000');
+    expect(parseUtcTimestampToEpochNs('1677-09-21T00:12:43.145224192Z', 'Start Time').ns).toBe(
+      '-9223372036854775808'
+    );
+    expect(parseUtcTimestampToEpochNs('1677-09-21T00:12:43.145224191Z', 'Start Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2262-04-11T23:47:16.854775807Z', 'End Time').ns).toBe(
+      '9223372036854775807'
+    );
+    expect(parseUtcTimestampToEpochNs('2262-04-11T23:47:16.854775808Z', 'End Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2026-02-29T00:00:00Z', 'Start Time').error).toBeTruthy();
+    expect(parseUtcTimestampToEpochNs('2024-02-29T00:00:00Z', 'Start Time').ns).toBe(
+      '1709164800000000000'
+    );
+
+    expect(validateCommunityIdInput('   ')).toBeTruthy();
+    expect(normalizeCommunityIdInput('  1:AbC==  ')).toBe('1:AbC==');
+    expect(validateProtocolInput('   ')).toBeTruthy();
+    expect(normalizeProtocolInput('  tcp  ')).toBe('TCP');
+
+    expect(describeFlowTriageListApiError(new ApiError(503, 'down'), {}).status).toBe(503);
+    expect(describeFlowTriageListApiError(new ApiError(422, 'bad ip'), {}).canRetry).toBe(false);
   });
 });

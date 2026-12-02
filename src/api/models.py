@@ -815,6 +815,114 @@ class FlowObservationDetailResponse(BaseModel):
         return _serialize_js_safe_int(value)
 
 
+class FlowObservationTriageItemResponse(BaseModel):
+    """Compact persisted V2 Zeek FlowObservation triage summary item (strict, read-only)."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    observation_id: str = Field(
+        description="Deterministic 64-character lowercase SHA-256 Zeek FlowObservation identifier",
+    )
+    routing_domain_id: str = Field(description="Isolated Layer 3 RoutingDomain identifier")
+    source_type: Literal["zeek"] = Field(description="Enforced telemetry source type ('zeek')")
+    sensor_id: str = Field(description="Sensor vantage identifier")
+
+    zeek_uid: str = Field(description="Native Zeek connection UID")
+    community_id: Optional[str] = Field(default=None, description="Bidirectional Community ID flow hash")
+
+    src_ip: str = Field(description="Observed Zeek originator IP address (not attacker attribution)")
+    dst_ip: str = Field(description="Observed Zeek responder IP address (not victim attribution)")
+    src_port: Optional[int] = Field(default=None, description="Observed originator transport port (0..65535)")
+    dst_port: Optional[int] = Field(default=None, description="Observed responder transport port (0..65535)")
+    protocol: str = Field(description="Observed transport protocol")
+
+    start_ts: str = Field(description="Original canonical Zeek start timestamp string")
+    start_epoch_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact arbitrary-precision Decimal start epoch seconds string",
+    )
+    duration_decimal: Optional[str] = Field(
+        default=None,
+        description="Exact arbitrary-precision Decimal flow duration seconds string",
+    )
+
+    service: Optional[str] = Field(default=None, description="Zeek detected application service")
+    conn_state: Optional[str] = Field(
+        default=None,
+        description="Zeek conn_state symbol (e.g. SF; does not prove benign or successful application traffic)",
+    )
+    has_persisted_correlation: bool = Field(
+        description=(
+            "Whether at least one in-domain persisted CORRELATED_WITH relationship to a Suricata "
+            "AlertEvent exists in the graph (true includes verified and unverified_incomplete/"
+            "potentially stale links and is not proof of a currently verified match; false means "
+            "only that no persisted link is recorded and does not imply REJECTED, AMBIGUOUS, "
+            "INSUFFICIENT, or benign)"
+        ),
+    )
+
+    @field_validator("observation_id")
+    @classmethod
+    def _check_observation_id(cls, value: str) -> str:
+        return _validate_sha256_hex_str(value, "observation_id")
+
+    @field_validator("routing_domain_id")
+    @classmethod
+    def _check_domain(cls, value: str) -> str:
+        return _validate_persisted_routing_domain(value)
+
+    @field_validator("sensor_id", "zeek_uid", "protocol", "start_ts")
+    @classmethod
+    def _check_required_text(cls, value: str, info) -> str:
+        return _require_non_empty_text(value, info.field_name)
+
+    @field_validator("src_ip", "dst_ip")
+    @classmethod
+    def _check_ips(cls, value: str, info) -> str:
+        return _validate_strict_ip_str(value, info.field_name)
+
+    @field_validator("community_id", "service", "conn_state")
+    @classmethod
+    def _check_optional_text(cls, value: Optional[str], info) -> Optional[str]:
+        return _validate_optional_non_empty_text(value, info.field_name)
+
+    @field_validator("start_epoch_decimal")
+    @classmethod
+    def _check_start_epoch_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "start_epoch_decimal")
+
+    @field_validator("duration_decimal")
+    @classmethod
+    def _check_duration_decimal(cls, value: Optional[str]) -> Optional[str]:
+        return _validate_optional_finite_decimal_str(value, "duration_decimal", non_negative=True)
+
+    @field_validator("src_port", "dst_port")
+    @classmethod
+    def _check_ports(cls, value: Optional[int], info) -> Optional[int]:
+        return _validate_optional_port_int(value, info.field_name)
+
+    @model_validator(mode="after")
+    def _check_canonical_ips_and_matching_families(self) -> "FlowObservationTriageItemResponse":
+        if "%" in self.src_ip or "%" in self.dst_ip:
+            raise ValueError(
+                f"IPv6 zone/scope identifiers are not supported on FlowObservation endpoints: "
+                f"({self.src_ip!r}, {self.dst_ip!r})"
+            )
+        src_ip_obj = ipaddress.ip_address(self.src_ip)
+        dst_ip_obj = ipaddress.ip_address(self.dst_ip)
+        canon_src = str(src_ip_obj)
+        canon_dst = str(dst_ip_obj)
+        if self.src_ip != canon_src:
+            raise ValueError(f"Non-canonical src_ip {self.src_ip!r}; expected canonical {canon_src!r}")
+        if self.dst_ip != canon_dst:
+            raise ValueError(f"Non-canonical dst_ip {self.dst_ip!r}; expected canonical {canon_dst!r}")
+        if src_ip_obj.version != dst_ip_obj.version:
+            raise ValueError(
+                f"Mismatched src_ip/dst_ip address families: IPv{src_ip_obj.version} vs IPv{dst_ip_obj.version}"
+            )
+        return self
+
+
 # --- Graph Traversal & Topology Schemas ---
 
 class GraphNodeResponse(BaseModel):

@@ -2637,3 +2637,456 @@ def test_e2e_09_v2_demo_cli_lifecycle_idempotency_sentinel_and_collision_safety(
         _assert_domains_and_rulesets_clean(
             live_driver, [DEMO_CORP_DOMAIN, DEMO_BRANCH_DOMAIN], [DEMO_RULESET_NS]
         )
+
+
+def test_e2e_10_v2_zeek_flow_triage_list_filters_isolation_and_integrity(
+    live_driver,
+    neo4j_test_config: Dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Phase 5C Live Neo4j Scenarios A-J: Zeek flow triage listing, filters, domain/source isolation, unlinked flows, and fail-closed integrity."""
+    scope = _make_run_scope()
+    corp_domain = scope["corp_domain"]
+    branch_domain = scope["branch_domain"]
+    ruleset_ns = scope["ruleset_ns"]
+
+    _assert_domains_and_rulesets_clean(live_driver, [corp_domain, branch_domain], [ruleset_ns])
+    _configure_env_for_cli_and_app(monkeypatch, neo4j_test_config)
+
+    corp_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "corp_conn.log.jsonl",
+        sensor_id=_ZEEK_SENSOR,
+        routing_domain_id=corp_domain,
+        source_provenance="phase5c-corp-zeek",
+    )
+    rival_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
+        sensor_id=_ZEEK_SENSOR,
+        routing_domain_id=corp_domain,
+        source_provenance="phase5c-corp-rival-zeek",
+    )
+    branch_flows, _ = parse_zeek_conn_file(
+        _DEMO_DIR / "branch_conn.log.jsonl",
+        sensor_id="zeek-branch-01",
+        routing_domain_id=branch_domain,
+        source_provenance="phase5c-branch-zeek",
+    )
+    corp_alerts, _ = parse_suricata_eve_alert_file(
+        _DEMO_DIR / "corp_eve.jsonl",
+        sensor_id=_SURICATA_SENSOR,
+        ruleset_namespace=ruleset_ns,
+        log_source_id="corp-eve-5c-01",
+        routing_domain_id=corp_domain,
+        source_provenance="phase5c-corp-eve",
+    )
+    branch_alerts, _ = parse_suricata_eve_alert_file(
+        _DEMO_DIR / "branch_eve.jsonl",
+        sensor_id="suricata-branch-01",
+        ruleset_namespace=ruleset_ns,
+        log_source_id="branch-eve-5c-01",
+        routing_domain_id=branch_domain,
+        source_provenance="phase5c-branch-eve",
+    )
+
+    flow_strong = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpStrong01")
+    flow_ambig_1 = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpAmbig01")
+    flow_ambig_2 = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpAmbig02")
+    flow_only_unlinked = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpOnlyFlow01")
+    flow_non_match = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpNonMatchFlow")
+    flow_lifecycle = next(f for f in corp_flows if f.zeek_uid == "CDemoCorpLifecycle01")
+    flow_branch = next(f for f in branch_flows if f.zeek_uid == "CDemoBranchIsoFlow01")
+    alert_ef = next(a for a in corp_alerts if a.sid == 9100005)
+
+    non_zeek_obs_id = hashlib.sha256(f"phase5c-tshark-{scope['tag']}".encode("utf-8")).hexdigest()
+    non_suri_event_id = hashlib.sha256(f"phase5c-snort-{scope['tag']}".encode("utf-8")).hexdigest()
+
+    owned = _collect_owned_ids(
+        flows=corp_flows + rival_flows + branch_flows,
+        alerts=corp_alerts + branch_alerts,
+        domains=[corp_domain, branch_domain],
+    )
+    owned["obs_ids"].append(non_zeek_obs_id)
+    owned["event_ids"].append(non_suri_event_id)
+
+    try:
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "corp_conn.log.jsonl",
+            sensor_id=_ZEEK_SENSOR,
+            routing_domain_id=corp_domain,
+            source_provenance="phase5c-corp-zeek",
+            driver=live_driver,
+        )
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "branch_conn.log.jsonl",
+            sensor_id="zeek-branch-01",
+            routing_domain_id=branch_domain,
+            source_provenance="phase5c-branch-zeek",
+            driver=live_driver,
+        )
+        ingest_suricata_eve_file(
+            _DEMO_DIR / "corp_eve.jsonl",
+            sensor_id=_SURICATA_SENSOR,
+            ruleset_namespace=ruleset_ns,
+            log_source_id="corp-eve-5c-01",
+            routing_domain_id=corp_domain,
+            source_provenance="phase5c-corp-eve",
+            driver=live_driver,
+        )
+        ingest_suricata_eve_file(
+            _DEMO_DIR / "branch_eve.jsonl",
+            sensor_id="suricata-branch-01",
+            ruleset_namespace=ruleset_ns,
+            log_source_id="branch-eve-5c-01",
+            routing_domain_id=branch_domain,
+            source_provenance="phase5c-branch-eve",
+            driver=live_driver,
+        )
+
+        run_alert_flow_correlation(routing_domain_id=corp_domain, driver=live_driver)
+        run_alert_flow_correlation(routing_domain_id=branch_domain, driver=live_driver)
+        ingest_zeek_conn_file(
+            _DEMO_DIR / "corp_stale_rival_conn.log.jsonl",
+            sensor_id=_ZEEK_SENSOR,
+            routing_domain_id=corp_domain,
+            source_provenance="phase5c-corp-rival-zeek",
+            driver=live_driver,
+        )
+        inc = run_alert_flow_correlation(
+            policy=CorrelationPolicy(candidate_cap=1),
+            event_ids=[alert_ef.event_id],
+            driver=live_driver,
+        )
+        assert inc.incomplete_evaluations == 1
+
+        snapshot_before_reads = _snapshot_demo_graph(
+            live_driver, [corp_domain, branch_domain], [ruleset_ns]
+        )
+
+        with TestClient(create_app(), raise_server_exceptions=False) as client:
+            # A, B, C: Corp domain lists 8 flows (2 verified + 1 unverified_incomplete + 5 unlinked)
+            corp_list_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert corp_list_res.status_code == 200
+            corp_body = corp_list_res.json()
+            assert corp_body["total"] == 8
+            assert corp_body["limit"] == 50
+            assert corp_body["offset"] == 0
+            items_by_uid = {item["zeek_uid"]: item for item in corp_body["items"]}
+            assert len(items_by_uid) == 8
+
+            # Scenario A: Verified correlated flow
+            assert items_by_uid["CDemoCorpStrong01"]["has_persisted_correlation"] is True
+            assert items_by_uid["CDemoCorpStrong01"]["start_epoch_decimal"] == "1795428000.123456789"
+            assert items_by_uid["CDemoCorpStrong01"]["duration_decimal"] == "10"
+
+            # Scenario B: Uncorrelated flows remain fully discoverable with False flag
+            assert items_by_uid["CDemoCorpOnlyFlow01"]["has_persisted_correlation"] is False
+            assert items_by_uid["CDemoCorpNonMatchFlow"]["has_persisted_correlation"] is False
+            assert items_by_uid["CDemoCorpAmbig01"]["has_persisted_correlation"] is False
+            assert items_by_uid["CDemoCorpAmbig02"]["has_persisted_correlation"] is False
+            assert items_by_uid["CDemoCorpLifecycleRival02"]["has_persisted_correlation"] is False
+
+            # Scenario C: unverified_incomplete edge counts neutrally as persisted edge presence (True)
+            assert items_by_uid["CDemoCorpLifecycle01"]["has_persisted_correlation"] is True
+
+            # Verify zero ns index exposure across all items
+            assert all("start_epoch_ns" not in it and "end_epoch_ns" not in it for it in corp_body["items"])
+
+            # Scenario D: Same IP 203.0.113.50 across corp vs branch remains strictly domain-isolated,
+            # AND directional src_ip vs dst_ip is never swapped
+            corp_203 = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "src_ip": "203.0.113.50"},
+            ).json()
+            assert corp_203["total"] == 1
+            assert corp_203["items"][0]["zeek_uid"] == "CDemoCorpIsoFlow01"
+            assert corp_203["items"][0]["routing_domain_id"] == corp_domain
+
+            branch_203 = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain, "src_ip": "203.0.113.50"},
+            ).json()
+            assert branch_203["total"] == 1
+            assert branch_203["items"][0]["zeek_uid"] == "CDemoBranchIsoFlow01"
+            assert branch_203["items"][0]["routing_domain_id"] == branch_domain
+
+            # Swapping src/dst direction for 203.0.113.50 as dst_ip must return 0 (never bidirectional!)
+            swapped_dir = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "dst_ip": "203.0.113.50"},
+            ).json()
+            assert swapped_dir["total"] == 0
+
+            # Scenario E: Duplicate observations sharing flow_key & community_id remain distinct (total=2)
+            assert flow_ambig_1.community_id is not None
+            cid_ambig_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "community_id": flow_ambig_1.community_id},
+            ).json()
+            assert cid_ambig_res["total"] == 2
+            assert [it["zeek_uid"] for it in cid_ambig_res["items"]] == [
+                "CDemoCorpAmbig01",
+                "CDemoCorpAmbig02",
+            ]
+
+            # Protocol & sensor & exact inclusive start_epoch_ns filtering
+            exact_ns_strong = decimal_epoch_to_ns(Decimal("1795428000.123456789"))
+            filtered_ns = client.get(
+                "/api/v1/flow-observations",
+                params={
+                    "routing_domain_id": corp_domain,
+                    "sensor_id": _ZEEK_SENSOR,
+                    "protocol": "tcp",
+                    "start_epoch_ns": str(exact_ns_strong),
+                    "end_epoch_ns": str(exact_ns_strong),
+                },
+            ).json()
+            assert filtered_ns["total"] == 1
+            assert filtered_ns["items"][0]["observation_id"] == flow_strong.observation_id
+
+            # Scenario G: Pagination boundaries across 8 corp flows (limit=3 -> 3, 3, 2, 0)
+            p0 = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "limit": 3, "offset": 0},
+            ).json()
+            p1 = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "limit": 3, "offset": 3},
+            ).json()
+            p2 = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "limit": 3, "offset": 6},
+            ).json()
+            p_oor = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "limit": 3, "offset": 9},
+            ).json()
+            assert p0["total"] == p1["total"] == p2["total"] == p_oor["total"] == 8
+            assert len(p0["items"]) == 3 and len(p1["items"]) == 3 and len(p2["items"]) == 2
+            assert p_oor["items"] == []
+            paged_obs_ids = [i["observation_id"] for i in p0["items"] + p1["items"] + p2["items"]]
+            assert paged_obs_ids == [i["observation_id"] for i in corp_body["items"]]
+
+            p_max_offset = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "offset": str((1 << 63) - 1)},
+            )
+            assert p_max_offset.status_code == 200
+            assert p_max_offset.json()["items"] == []
+            assert p_max_offset.json()["total"] == 8
+
+            # Scenario I: Wrong-domain detail lookup returns 404; valid unlinked flow opens detail cleanly
+            assert (
+                client.get(
+                    f"/api/v1/flow-observations/{flow_only_unlinked.observation_id}",
+                    params={"routing_domain_id": branch_domain},
+                ).status_code
+                == 404
+            )
+            unlinked_detail = client.get(
+                f"/api/v1/flow-observations/{flow_only_unlinked.observation_id}",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert unlinked_detail.status_code == 200
+            assert unlinked_detail.json()["zeek_uid"] == "CDemoCorpOnlyFlow01"
+            assert unlinked_detail.json()["orig_bytes"] == 512
+
+            # Scenario J: All legitimate GET requests leave graph and schema snapshots unchanged
+            assert (
+                _snapshot_demo_graph(live_driver, [corp_domain, branch_domain], [ruleset_ns])
+                == snapshot_before_reads
+            )
+
+            # Scenario F & H: Strict source_type='zeek' exclusion, non-Suricata/cross-domain link exclusion,
+            # and corrupt persisted graph integrity fail closed with sanitized HTTP 500
+            with live_driver.session() as session:
+                session.run(
+                    """
+                    CREATE (tfo:FlowObservation {
+                        observation_id: $non_zeek_oid,
+                        flow_key: $fk,
+                        zeek_uid: 'CTsharkExcluded01',
+                        routing_domain_id: $corp_dom,
+                        sensor_id: 'tshark-01',
+                        source_type: 'tshark',
+                        src_ip: '192.0.2.222',
+                        dst_ip: '198.51.100.222',
+                        src_scoped_id: ($corp_dom + '#192.0.2.222'),
+                        dst_scoped_id: ($corp_dom + '#198.51.100.222'),
+                        protocol: 'TCP',
+                        start_ts: '1795428999.0'
+                    })
+                    CREATE (sae:AlertEvent {
+                        event_id: $non_suri_eid,
+                        routing_domain_id: $corp_dom,
+                        source_type: 'snort'
+                    })
+                    WITH sae
+                    MATCH (only_fo:FlowObservation {observation_id: $only_oid}),
+                          (non_match_fo:FlowObservation {observation_id: $non_match_oid}),
+                          (br_ae:AlertEvent {event_id: $br_eid})
+                    CREATE (sae)-[:CORRELATED_WITH {routing_domain_id: $corp_dom, verification_status: 'verified'}]->(only_fo)
+                    CREATE (br_ae)-[:CORRELATED_WITH {routing_domain_id: $branch_dom, verification_status: 'verified'}]->(non_match_fo)
+                    """,
+                    non_zeek_oid=non_zeek_obs_id,
+                    fk="f" * 64,
+                    corp_dom=corp_domain,
+                    branch_dom=branch_domain,
+                    non_suri_eid=non_suri_event_id,
+                    only_oid=flow_only_unlinked.observation_id,
+                    non_match_oid=flow_non_match.observation_id,
+                    br_eid=branch_alerts[0].event_id,
+                ).consume()
+
+            # Scenario H: source_type='tshark' FlowObservation is strictly excluded from list and detail
+            sec_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain},
+            ).json()
+            assert sec_res["total"] == 8
+            assert all(it["observation_id"] != non_zeek_obs_id for it in sec_res["items"])
+
+            # Scenario F (part 1): Non-Suricata alert link & cross-domain link do NOT flip has_persisted_correlation to True
+            sec_items_by_uid = {it["zeek_uid"]: it for it in sec_res["items"]}
+            assert sec_items_by_uid["CDemoCorpOnlyFlow01"]["has_persisted_correlation"] is False
+            assert sec_items_by_uid["CDemoCorpNonMatchFlow"]["has_persisted_correlation"] is False
+
+            # Scenario F (part 2): Corrupt CORRELATED_WITH verification_status on lifecycle flow fails closed 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.verification_status = 'corrupt_5c'",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                ).consume()
+            bad_status_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert bad_status_res.status_code == 500
+            assert bad_status_res.json() == {"detail": "Internal server error"}
+
+            # Restore lifecycle status and test IPv6 zone ID 422, corrupt CORRELATED_WITH,
+            # corrupt source_provenance, duplicate HAS_ORIGINATOR, and missing HAS_ORIGINATOR -> fail closed
+            assert (
+                client.get(
+                    "/api/v1/flow-observations",
+                    params={"routing_domain_id": corp_domain, "src_ip": "fe80::1%eth0"},
+                ).status_code
+                == 422
+            )
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.verification_status = 'unverified_incomplete'",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                ).consume()
+                # Reversed CORRELATED_WITH from FlowObservation -> AlertEvent fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}), (ae:AlertEvent {event_id: $eid}) "
+                    "CREATE (fo)-[:CORRELATED_WITH {verification_status: 'verified'}]->(ae)",
+                    oid=flow_only_unlinked.observation_id,
+                    eid=alert_ef.event_id,
+                ).consume()
+            rev_corr_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "src_ip": "203.0.113.70"},
+            )
+            assert rev_corr_res.status_code == 500
+            assert rev_corr_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[r:CORRELATED_WITH]->() DELETE r",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+                # Non-AlertEvent CORRELATED_WITH into FlowObservation fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[:HAS_ORIGINATOR]->(ip:IPAddress) "
+                    "CREATE (ip)-[:CORRELATED_WITH {verification_status: 'verified'}]->(fo)",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+            non_alert_corr_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain, "src_ip": "203.0.113.70"},
+            )
+            assert non_alert_corr_res.status_code == 500
+            assert non_alert_corr_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ip:IPAddress)-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) DELETE r",
+                    oid=flow_only_unlinked.observation_id,
+                ).consume()
+                # Contradictory r.routing_domain_id on same-domain CORRELATED_WITH fails closed 500
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.routing_domain_id = $wrong_dom",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                    wrong_dom=branch_domain,
+                ).consume()
+            bad_rel_dom_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": corp_domain},
+            )
+            assert bad_rel_dom_res.status_code == 500
+            assert bad_rel_dom_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (ae:AlertEvent {event_id: $eid})-[r:CORRELATED_WITH]->(fo:FlowObservation {observation_id: $oid}) "
+                    "SET r.routing_domain_id = $corp_dom",
+                    eid=alert_ef.event_id,
+                    oid=flow_lifecycle.observation_id,
+                    corp_dom=corp_domain,
+                ).consume()
+                # Blank source_provenance on flow_branch fails closed 500
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}) SET fo.source_provenance = '   '",
+                    oid=flow_branch.observation_id,
+                ).consume()
+            bad_prov_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain},
+            )
+            assert bad_prov_res.status_code == 500
+            assert bad_prov_res.json() == {"detail": "Internal server error"}
+
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid}) SET fo.source_provenance = 'phase5c-branch-zeek'",
+                    oid=flow_branch.observation_id,
+                ).consume()
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[:HAS_ORIGINATOR]->(orig:IPAddress) "
+                    "CREATE (fo)-[:HAS_ORIGINATOR]->(orig)",
+                    oid=flow_branch.observation_id,
+                ).consume()
+            dup_orig_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain},
+            )
+            assert dup_orig_res.status_code == 500
+            assert dup_orig_res.json() == {"detail": "Internal server error"}
+
+            # Missing HAS_ORIGINATOR on flow_branch also fails closed 500
+            with live_driver.session() as session:
+                session.run(
+                    "MATCH (fo:FlowObservation {observation_id: $oid})-[r:HAS_ORIGINATOR]->() DELETE r",
+                    oid=flow_branch.observation_id,
+                ).consume()
+            missing_orig_res = client.get(
+                "/api/v1/flow-observations",
+                params={"routing_domain_id": branch_domain},
+            )
+            assert missing_orig_res.status_code == 500
+            assert missing_orig_res.json() == {"detail": "Internal server error"}
+    finally:
+        _cleanup_owned_entities(live_driver, **owned)
+
+    _assert_domains_and_rulesets_clean(live_driver, [corp_domain, branch_domain], [ruleset_ns])
