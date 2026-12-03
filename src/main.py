@@ -22,7 +22,9 @@ from neo4j import GraphDatabase
 
 from src.config import (
     get_neo4j_config,
+    get_neo4j_driver_kwargs,
     get_ingestion_config,
+    sanitize_uri_for_logging,
     APP_NAME,
 )
 from src.ingestion import (
@@ -63,9 +65,11 @@ def main():
         if "--migrate" in sys.argv:
             logger.info("Explicit --migrate flag detected. Executing V1 to V2 IP identity migration...")
             neo4j_cfg = get_neo4j_config()
+            driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
             driver = GraphDatabase.driver(
                 neo4j_cfg["uri"],
                 auth=(neo4j_cfg["username"], neo4j_cfg["password"]),
+                **driver_kwargs,
             )
             driver.verify_connectivity()
             stats = migrate_ip_identity_to_scoped(driver)
@@ -97,10 +101,12 @@ def main():
 
         # --- 2. Connect to Neo4j (Driver Lifecycle Managed by main) ---
         neo4j_cfg = get_neo4j_config()
-        logger.info("Connecting to Neo4j at %s ...", neo4j_cfg["uri"])
+        driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
+        logger.info("Connecting to Neo4j at %s ...", sanitize_uri_for_logging(neo4j_cfg["uri"]))
         driver = GraphDatabase.driver(
             neo4j_cfg["uri"],
             auth=(neo4j_cfg["username"], neo4j_cfg["password"]),
+            **driver_kwargs,
         )
         driver.verify_connectivity()
         logger.info("Neo4j connection established.")

@@ -14,6 +14,9 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import List, Dict, Any, Optional, Tuple, Union
 
+from neo4j import unit_of_work
+
+from src.config import get_neo4j_timeout_config, validate_timeout_seconds
 from src.ingestion.v2_models import scoped_ip_id
 
 logger = logging.getLogger(__name__)
@@ -40,8 +43,18 @@ class AmbiguousEndpointError(ValueError):
 class Neo4jReadRepository:
     """Read-only repository for querying the network traffic and security alert graph."""
 
-    def __init__(self, driver):
+    def __init__(self, driver, read_timeout_sec: Optional[float] = None):
         self.driver = driver
+        if read_timeout_sec is None:
+            self.read_timeout_sec = get_neo4j_timeout_config()["read_query_timeout_sec"]
+        else:
+            self.read_timeout_sec = validate_timeout_seconds(
+                read_timeout_sec, field_name="read_timeout_sec"
+            )
+
+    def _execute_read(self, session, work_fn, *args, **kwargs):
+        wrapped = unit_of_work(timeout=self.read_timeout_sec)(work_fn)
+        return session.execute_read(wrapped, *args, **kwargs)
 
     def check_connectivity(self) -> bool:
         """Verify Neo4j database connectivity.
@@ -54,7 +67,15 @@ class Neo4jReadRepository:
             self.driver.verify_connectivity()
             return True
         except Exception as exc:
-            logger.warning("Neo4j connectivity check failed: %s", exc)
+            exc_code = getattr(exc, "code", None)
+            if exc_code:
+                logger.warning(
+                    "Neo4j connectivity check failed (%s, code=%s).",
+                    type(exc).__name__,
+                    exc_code,
+                )
+            else:
+                logger.warning("Neo4j connectivity check failed (%s).", type(exc).__name__)
             return False
 
     @staticmethod
@@ -185,7 +206,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_ip_detail(
         self,
@@ -314,7 +335,7 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_traffic_analytics_summary(self) -> Dict[str, Any]:
         """Retrieve overall traffic analytics summary and distribution metrics."""
@@ -475,7 +496,7 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_endpoints_analytics(
         self,
@@ -620,7 +641,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_ip_peers(
         self,
@@ -701,7 +722,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_ip_layer2(
         self,
@@ -745,7 +766,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_layer2_identifiers(
         self,
@@ -772,7 +793,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_communications(
         self,
@@ -882,7 +903,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_alert_facts(
         self,
@@ -969,7 +990,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_alert_fact(self, fact_key: str) -> Optional[Dict[str, Any]]:
         """Retrieve a single normalized AlertFact by its deterministic fact_key."""
@@ -1011,7 +1032,7 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_traffic_alert_correlations(
         self,
@@ -1072,7 +1093,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_neighborhood(
         self,
@@ -1303,7 +1324,7 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_shortest_path(
         self,
@@ -1377,7 +1398,7 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     @staticmethod
     def _record_to_flow_observation(record) -> Dict[str, Any]:
@@ -1683,7 +1704,7 @@ class Neo4jReadRepository:
             return item
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     @classmethod
     def _validate_flow_observation_record_integrity(
@@ -2169,7 +2190,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     @staticmethod
     def _record_to_alert_event(record) -> Dict[str, Any]:
@@ -2406,7 +2427,7 @@ class Neo4jReadRepository:
             return item
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_alert_events(
         self,
@@ -2588,7 +2609,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     @staticmethod
     def _expected_int64_epoch_ns(raw_decimal: Any) -> Optional[int]:
@@ -2890,7 +2911,7 @@ class Neo4jReadRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     @classmethod
     def _validate_node_endpoints_and_times(
@@ -3534,4 +3555,4 @@ class Neo4jReadRepository:
             }
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)

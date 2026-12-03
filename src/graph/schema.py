@@ -8,6 +8,9 @@ and routing domains.
 
 import logging
 from typing import Iterable, List, Dict, Any, Optional, Tuple
+from neo4j import unit_of_work
+
+from src.config import get_neo4j_timeout_config, validate_timeout_seconds
 from src.ingestion.v2_models import scoped_ip_id
 
 logger = logging.getLogger(__name__)
@@ -242,6 +245,7 @@ def verify_schema_read_only(
     *,
     required_constraints: Iterable[str] = REQUIRED_CORRELATION_CONSTRAINTS,
     required_indexes: Iterable[str] = REQUIRED_CORRELATION_INDEXES,
+    read_timeout_sec: Optional[float] = None,
 ) -> None:
     """Verify V2 schema readiness using strictly read-only Neo4j queries (zero DDL, zero writes).
 
@@ -254,6 +258,11 @@ def verify_schema_read_only(
     """
     req_constraints = tuple(required_constraints)
     req_indexes = tuple(required_indexes)
+    effective_timeout = (
+        get_neo4j_timeout_config()["read_query_timeout_sec"]
+        if read_timeout_sec is None
+        else validate_timeout_seconds(read_timeout_sec, field_name="read_timeout_sec")
+    )
 
     def _check_unmigrated(tx) -> int:
         check_res = tx.run(
@@ -282,12 +291,18 @@ def verify_schema_read_only(
     with driver.session() as session:
         # Execute data read and schema introspection in separate read-only transactions
         # because Neo4j 5.x forbids mixing data reads and schema reads in one transaction.
-        unmigrated_count = session.execute_read(_check_unmigrated)
+        unmigrated_count = session.execute_read(
+            unit_of_work(timeout=effective_timeout)(_check_unmigrated)
+        )
         if unmigrated_count > 0:
             raise MigrationRequiredError(unmigrated_count)
 
-        existing_constraints = session.execute_read(_read_constraints)
-        existing_indexes = session.execute_read(_read_indexes)
+        existing_constraints = session.execute_read(
+            unit_of_work(timeout=effective_timeout)(_read_constraints)
+        )
+        existing_indexes = session.execute_read(
+            unit_of_work(timeout=effective_timeout)(_read_indexes)
+        )
 
     missing_constraints = [c for c in req_constraints if c not in existing_constraints]
     missing_indexes = [idx for idx in req_indexes if idx not in existing_indexes]

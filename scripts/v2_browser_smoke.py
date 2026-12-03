@@ -47,6 +47,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from src.config import get_neo4j_driver_kwargs
 from src.correlation import CorrelationPolicy
 from src.graph.schema import ensure_schema
 from src.ingestion.v2_models import format_canonical_decimal
@@ -277,7 +278,11 @@ def run_browser_smoke() -> None:
         "DATA_IMPORT_ENABLED": "false",
     }
 
-    driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+    driver = GraphDatabase.driver(
+        cfg["uri"],
+        auth=(cfg["username"], cfg["password"]),
+        **get_neo4j_driver_kwargs(profile="cli"),
+    )
     cleanup_authorized = False
     smoke_succeeded = False
     api_proc: subprocess.Popen | None = None

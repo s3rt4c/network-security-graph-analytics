@@ -21,7 +21,7 @@ from typing import List, Optional, Union
 
 from neo4j import GraphDatabase
 
-from src.config import get_neo4j_config
+from src.config import get_neo4j_config, get_neo4j_driver_kwargs
 from src.graph.repository import (
     AlertEventConflictError,
     AlertEventPersistenceSummary,
@@ -97,9 +97,11 @@ def ingest_suricata_eve_file(
     try:
         if owns_driver:
             cfg = get_neo4j_config()
+            driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
             active_driver = GraphDatabase.driver(
                 cfg["uri"],
                 auth=(cfg["username"], cfg["password"]),
+                **driver_kwargs,
             )
 
         try:

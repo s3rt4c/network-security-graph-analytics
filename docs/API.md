@@ -463,3 +463,63 @@ The query resolution engine follows four deterministic rules:
 }
 ```
 To resolve this error, client applications or API callers must append `?domain=<target_domain>` to the request URL.
+
+---
+
+## CORS Configuration & Origin Validation (Phase 5D.1A)
+
+Cross-Origin Resource Sharing (CORS) is **disabled by default** when `CORS_ORIGINS` is unset or whitespace-only, preserving Vite dev-proxy and same-origin deployments without mounting `CORSMiddleware`.
+
+### Environment Variables
+
+| Variable | Default | Accepted Values | Notes |
+|---|---|---|---|
+| `CORS_ORIGINS` | *(empty / disabled)* | Comma-separated explicit `http://` or `https://` origins (`scheme://host[:port]`) | Normalized to browser `Origin` serialization (lowercase scheme/host, canonical RFC 5952 IPv6, default ports `:80`/`:443` stripped, order-preserving deduplication). |
+| `CORS_ALLOW_CREDENTIALS` | `false` | Strict case-insensitive boolean: `true`, `1`, `yes`, `false`, `0`, `no` (or unset/blank -> `false`) | Requires a non-empty validated `CORS_ORIGINS` allowlist; enabling credentials with empty `CORS_ORIGINS` fails startup closed. |
+| `DATA_IMPORT_TRUSTED_ORIGINS` | *(empty)* | Comma-separated explicit `http://` or `https://` origins (same strict validation as `CORS_ORIGINS`) | Optional allowlist for same-origin reverse-proxy deployments (e.g. TLS-terminating nginx/Caddy) authorizing `POST /api/v1/import` and `POST /api/v1/import/validate` without mounting `CORSMiddleware` and without trusting arbitrary `Host` or `X-Forwarded-*` headers. |
+
+### Strict Validation & Fail-Closed Startup Rules
+- **Rejected inputs** (fail startup with `EnvironmentError`, without echoing secrets or raw userinfo):
+  - Wildcards (`*`, mixed `*` with explicit origins, subdomain wildcards like `https://*.example.com`)
+  - Literal `"null"` origin
+  - Empty comma-separated elements (leading, trailing, or consecutive commas)
+  - Embedded credentials/userinfo (`user:pass@host`)
+  - Paths (including trailing `/`), query strings (`?`), fragments (`#`), backslashes (`\`), percent-encoding (`%`), or IPv6 zone/scope identifiers (`%eth0`)
+  - Missing/malformed hostnames, malformed/out-of-range/leading-zero ports, malformed IPv6 literals, or ambiguous numeric/hex/octal IPv4 shorthands (`127.1`, `2130706433`, `0x`, `127.0x`, `0x7f000001`, `0177.0.0.1`)
+  - Control characters or embedded whitespace inside origins
+  - Raw non-ASCII Unicode hostnames (operators must configure canonical lowercase NFC ASCII punycode `xn--...` labels validated via IDNA 2008 / UTS #46-compatible punycode round-trip; invalid, uppercase-decoded, or non-canonical punycode labels are rejected)
+- **Defense in Depth:** `create_app()` re-validates the resolved origin lists at the application boundary and refuses wildcard origins even if configuration helpers are mocked or bypassed.
+- **Security Boundary Honesty:** CORS controls browser cross-origin response visibility only. It is **not** authentication, RBAC, authorization, or full CSRF protection. `POST /api/v1/import` and `POST /api/v1/import/validate` additionally enforce server-side browser-origin and Fetch Metadata validation (see [IMPORT_SECURITY.md](IMPORT_SECURITY.md)).
+
+---
+
+## Neo4j Timeouts, Retries & Error Mapping (Phase 5D.1A)
+
+### Timeout & Retry Configuration
+
+All timeout environment variables accept strict unsigned finite decimals (`^[0-9]+(?:\.[0-9]+)?$`) within `[0.001, 86400]` seconds (1 ms to 24 hours). Invalid values—including empty strings, `0`, negative numbers, `NaN`, `Infinity`, scientific notation, underscores, sub-millisecond values `< 0.001` (which could round to `0 ms` and disable Neo4j server-side timeouts), and `NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SEC < NEO4J_CONNECTION_TIMEOUT_SEC`—fail closed at startup without silent clamping.
+
+| Variable | API Profile Default | CLI / Batch Profile Default | Scope |
+|---|---|---|---|
+| `NEO4J_CONNECTION_TIMEOUT_SEC` | `5` | `5` | Driver TCP/Bolt connection establishment (`connection_timeout`) |
+| `NEO4J_CONNECTION_ACQUISITION_TIMEOUT_SEC` | `10` | `10` | Driver pool connection acquisition (`connection_acquisition_timeout`) |
+| `NEO4J_READ_QUERY_TIMEOUT_SEC` | `15` | `15` | Managed read transactions (`unit_of_work(timeout=...)`) across V1/V2 read repositories, dry-run correlation, and read-only schema preflight |
+| `NEO4J_WRITE_TRANSACTION_TIMEOUT_SEC` | `60` | `60` | Managed write transactions (`unit_of_work(timeout=...)`) across ingestion batches, correlation reconciliation writes, and single-transaction atomic workspace replacement |
+| `NEO4J_MAX_TRANSACTION_RETRY_TIME_SEC` | `10` | `30` | Bounded driver managed-transaction retry window (`max_transaction_retry_time`); explicit env var overrides profile default |
+
+- **Scope Boundary & Timing Semantics:**
+  - Interactive transaction timeouts (`unit_of_work(timeout=...)`) are server-side Neo4j per-transaction execution limits, **not** hard end-to-end HTTP request deadlines.
+  - `NEO4J_MAX_TRANSACTION_RETRY_TIME_SEC` is checked by the Neo4j Python driver *between* retryable failure attempts (such as `TransientError`, `ServiceUnavailable`, or `SessionExpired`), **not** as a preemptive wall-clock interrupt of an already-running attempt. `TransactionTimedOut*` (`ClientError`) and `IncompleteCommit` are **not** retryable by the driver.
+  - Client HTTP disconnection does not necessarily cancel an in-flight synchronous Neo4j query in the FastAPI worker thread.
+  - Interactive transaction timeouts are intentionally **not** applied to schema DDL or migration maintenance operations (`ensure_schema`, `migrate_ip_identity_to_scoped`), which are governed by driver connection/acquisition timeouts and Neo4j server settings. Readiness connectivity probes (`driver.verify_connectivity()`) are governed by driver connection and acquisition timeouts.
+- **Public Config Contract Preserved:** `get_neo4j_config()` and `get_optional_neo4j_config()` preserve their exact 3-key dictionary (`uri`, `username`, `password`). Timeout settings are exposed via `get_neo4j_timeout_config(profile="api"|"cli")` and `get_neo4j_driver_kwargs(...)`.
+
+### Sanitized Neo4j 5.x HTTP Error Semantics
+
+| HTTP Status | Response `detail` | Trigger Conditions |
+|---|---|---|
+| `504 Gateway Timeout` | `"Database query timed out"` | Neo4j 5.x `ClientError` with code `Neo.ClientError.Transaction.TransactionTimedOut` or `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. |
+| `503 Service Unavailable` | `"Database service temporarily busy or unavailable"` | `TransientError`, `SessionExpired`, `Neo.ClientError.Transaction.LockClientStopped` (driver-rewritten when a lock-waiting transaction is terminated by timeout or shutdown), or Neo4j 5.x pool acquisition timeout (bare `ClientError` with `code=None`, `classification=None`, matching the exact driver pool acquisition timeout message). |
+| `503 Service Unavailable` | `"Database authentication failure"` | `AuthError`. |
+| `503 Service Unavailable` | `"Database service unavailable"` | `ConnectionError`, `ServiceUnavailable`, or `IncompleteCommit` (note: on `IncompleteCommit`, the server logs commit uncertainty without claiming rollback or commit; verify database state before retrying destructive imports). |
+| `500 Internal Server Error` | `"Internal server error"` | Unrelated `ClientError` (e.g. Cypher syntax/constraint errors — never misclassified as `504` or `503`), `DatabaseError`, and unhandled exceptions. No raw Cypher, Bolt URIs, credentials, or stack traces are exposed. |

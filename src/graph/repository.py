@@ -16,6 +16,9 @@ import json
 import logging
 from typing import Iterable, List, Dict, Any, Iterator, TypeVar, Optional, Tuple
 
+from neo4j import unit_of_work
+
+from src.config import get_neo4j_timeout_config, validate_timeout_seconds
 from src.ingestion.models import TrafficRecord, AlertRecord
 from src.ingestion.v2_models import (
     SuricataAlertObservation,
@@ -900,9 +903,24 @@ class Neo4jRepository:
     retry-safe managed transactions (session.execute_write).
     """
 
-    def __init__(self, driver, batch_size: int = 500):
+    def __init__(
+        self,
+        driver,
+        batch_size: int = 500,
+        write_timeout_sec: Optional[float] = None,
+    ):
         self.driver = driver
         self.batch_size = max(1, batch_size)
+        if write_timeout_sec is None:
+            self.write_timeout_sec = get_neo4j_timeout_config()["write_transaction_timeout_sec"]
+        else:
+            self.write_timeout_sec = validate_timeout_seconds(
+                write_timeout_sec, field_name="write_timeout_sec"
+            )
+
+    def _execute_write(self, session, work_fn, *args, **kwargs):
+        wrapped = unit_of_work(timeout=self.write_timeout_sec)(work_fn)
+        return session.execute_write(wrapped, *args, **kwargs)
 
     def write_traffic_records(self, records: List[TrafficRecord], domain_id: str = "default") -> int:
         """Persist a list of TrafficRecord instances in batched UNWIND transactions.
@@ -926,7 +944,7 @@ class Neo4jRepository:
 
         with self.driver.session() as session:
             for batch_num, batch in enumerate(chunk_list(payload, self.batch_size), start=1):
-                session.execute_write(self._execute_traffic_batch, batch)
+                self._execute_write(session, self._execute_traffic_batch, batch)
                 logger.debug("Persisted traffic batch %d/%d (%d records)", batch_num, total_batches, len(batch))
 
         logger.info("Traffic persistence complete: %d records processed.", len(payload))
@@ -976,7 +994,7 @@ class Neo4jRepository:
 
         with self.driver.session() as session:
             for batch_num, batch in enumerate(chunk_list(payload, self.batch_size), start=1):
-                session.execute_write(self._execute_alert_batch, batch)
+                self._execute_write(session, self._execute_alert_batch, batch)
                 logger.debug("Persisted alert batch %d/%d (%d records)", batch_num, total_batches, len(batch))
 
         logger.info("Alert persistence complete: %d records processed.", len(payload))
@@ -1057,7 +1075,8 @@ class Neo4jRepository:
             while current_batch is not None:
                 deduped_payload, in_batch_dupes = _prepare_batch(current_batch)
                 try:
-                    batch_created, batch_matched = session.execute_write(
+                    batch_created, batch_matched = self._execute_write(
+                        session,
                         self._execute_zeek_observation_batch,
                         deduped_payload,
                     )
@@ -1193,7 +1212,8 @@ class Neo4jRepository:
 
             unique_batch = list(deduped_by_id.values())
             try:
-                created, matched, defs_created, defs_matched = session.execute_write(
+                created, matched, defs_created, defs_matched = self._execute_write(
+                    session,
                     self._execute_suricata_alert_batch,
                     unique_batch,
                 )
@@ -1361,7 +1381,7 @@ class Neo4jRepository:
             return len(traffic_payload), len(alert_payload)
 
         with self.driver.session() as session:
-            persisted_traffic, persisted_alerts = session.execute_write(_work)
+            persisted_traffic, persisted_alerts = self._execute_write(session, _work)
 
         logger.info(
             "Atomic workspace replacement completed successfully: %d traffic records, %d alert facts.",

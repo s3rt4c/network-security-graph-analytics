@@ -32,6 +32,9 @@ import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from neo4j import unit_of_work
+
+from src.config import get_neo4j_timeout_config, validate_timeout_seconds
 from src.correlation import (
     AlertSnapshot,
     CandidateCompleteness,
@@ -721,8 +724,34 @@ def _record_to_dict(record: Any) -> Dict[str, Any]:
 class Neo4jCorrelationRepository:
     """Neo4j repository for bounded Zeek-Suricata candidate retrieval and edge reconciliation."""
 
-    def __init__(self, driver):
+    def __init__(
+        self,
+        driver,
+        read_timeout_sec: Optional[float] = None,
+        write_timeout_sec: Optional[float] = None,
+    ):
         self.driver = driver
+        timeout_cfg = None
+        if read_timeout_sec is None or write_timeout_sec is None:
+            timeout_cfg = get_neo4j_timeout_config()
+        self.read_timeout_sec = (
+            timeout_cfg["read_query_timeout_sec"]
+            if read_timeout_sec is None
+            else validate_timeout_seconds(read_timeout_sec, field_name="read_timeout_sec")
+        )
+        self.write_timeout_sec = (
+            timeout_cfg["write_transaction_timeout_sec"]
+            if write_timeout_sec is None
+            else validate_timeout_seconds(write_timeout_sec, field_name="write_timeout_sec")
+        )
+
+    def _execute_read(self, session, work_fn, *args, **kwargs):
+        wrapped = unit_of_work(timeout=self.read_timeout_sec)(work_fn)
+        return session.execute_read(wrapped, *args, **kwargs)
+
+    def _execute_write(self, session, work_fn, *args, **kwargs):
+        wrapped = unit_of_work(timeout=self.write_timeout_sec)(work_fn)
+        return session.execute_write(wrapped, *args, **kwargs)
 
     def list_correlatable_alert_page(
         self,
@@ -802,7 +831,7 @@ class Neo4jCorrelationRepository:
             )
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_correlatable_alert_event_ids(
         self,
@@ -1197,8 +1226,8 @@ class Neo4jCorrelationRepository:
 
         with self.driver.session() as session:
             if dry_run:
-                return session.execute_read(_work)
-            return session.execute_write(_work)
+                return self._execute_read(session, _work)
+            return self._execute_write(session, _work)
 
     def correlate_alert_event(
         self,
@@ -1251,7 +1280,7 @@ class Neo4jCorrelationRepository:
             return [_record_to_dict(r) for r in res]
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def list_alert_flow_correlations(
         self,
@@ -1315,7 +1344,7 @@ class Neo4jCorrelationRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
 
     def get_alert_event_correlations(
         self,
@@ -1392,4 +1421,4 @@ class Neo4jCorrelationRepository:
             return items, total
 
         with self.driver.session() as session:
-            return session.execute_read(_work)
+            return self._execute_read(session, _work)
