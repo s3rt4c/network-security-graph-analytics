@@ -7,12 +7,14 @@ exception handlers.
 """
 
 import logging
+import re
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j.exceptions import (
     AuthError,
     ClientError,
+    DatabaseError,
     IncompleteCommit,
     ServiceUnavailable,
     SessionExpired,
@@ -23,6 +25,7 @@ from src.config import (
     APP_NAME,
     get_cors_allow_credentials,
     get_cors_origins,
+    get_import_trusted_origins,
     get_neo4j_timeout_config,
     validate_cors_origins_list,
 )
@@ -41,16 +44,32 @@ NEO4J_TRANSACTION_TIMEOUT_CODES = frozenset(
 )
 
 
+_POOL_ACQUISITION_TIMEOUT_RE = re.compile(
+    r"^failed to obtain a connection from the pool within "
+    r"[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?s \(timeout\)$",
+    re.IGNORECASE,
+)
+
+
 def _is_pool_acquisition_timeout(exc: ClientError) -> bool:
     """Detect Neo4j 5.x driver connection-pool acquisition timeout (raised as bare ClientError)."""
-    return exc.code is None and "failed to obtain a connection from the pool" in str(exc).lower()
+    if type(exc) is not ClientError or exc.code is not None or exc.classification is not None:
+        return False
+    if len(exc.args) != 1 or not isinstance(exc.args[0], str):
+        return False
+    return bool(_POOL_ACQUISITION_TIMEOUT_RE.fullmatch(exc.args[0].strip()))
 
 
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application instance."""
-    # Fail closed on invalid CORS, credential, or Neo4j timeout configuration at startup.
+    # Fail closed on invalid CORS, trusted import origins, credential, or Neo4j timeout config at startup.
     raw_cors_origins = get_cors_origins()
-    cors_origins = validate_cors_origins_list(raw_cors_origins)
+    cors_origins = validate_cors_origins_list(raw_cors_origins, entry_label_prefix="CORS_ORIGINS")
+    raw_import_trusted_origins = get_import_trusted_origins()
+    import_trusted_origins = validate_cors_origins_list(
+        raw_import_trusted_origins,
+        entry_label_prefix="DATA_IMPORT_TRUSTED_ORIGINS",
+    )
     allow_credentials = get_cors_allow_credentials()
 
     if not isinstance(allow_credentials, bool):
@@ -62,7 +81,7 @@ def create_app() -> FastAPI:
         )
 
     # Defense-in-depth invariant: wildcard origins are never permitted.
-    if any(origin == "*" or "*" in origin for origin in cors_origins):
+    if any(origin == "*" or "*" in origin for origin in (*cors_origins, *import_trusted_origins)):
         raise EnvironmentError("Wildcard CORS origins are strictly prohibited.")
 
     neo4j_timeout_config = get_neo4j_timeout_config(profile="api")
@@ -77,6 +96,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.state.neo4j_timeout_config = neo4j_timeout_config
+    app.state.cors_origins = tuple(cors_origins)
+    app.state.import_trusted_origins = tuple(import_trusted_origins)
 
     # Configure CORS strictly from validated explicit allowlist (disabled when empty).
     if cors_origins:
@@ -184,6 +205,18 @@ def create_app() -> FastAPI:
             )
         logger.error(
             "Neo4j ClientError on %s (code=%s)",
+            request.url.path,
+            exc.code,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Internal server error"},
+        )
+
+    @app.exception_handler(DatabaseError)
+    async def neo4j_database_error_handler(request: Request, exc: DatabaseError):
+        logger.error(
+            "Neo4j DatabaseError on %s (code=%s)",
             request.url.path,
             exc.code,
         )

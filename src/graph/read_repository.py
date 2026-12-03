@@ -67,7 +67,15 @@ class Neo4jReadRepository:
             self.driver.verify_connectivity()
             return True
         except Exception as exc:
-            logger.warning("Neo4j connectivity check failed: %s", exc)
+            exc_code = getattr(exc, "code", None)
+            if exc_code:
+                logger.warning(
+                    "Neo4j connectivity check failed (%s, code=%s).",
+                    type(exc).__name__,
+                    exc_code,
+                )
+            else:
+                logger.warning("Neo4j connectivity check failed (%s).", type(exc).__name__)
             return False
 
     @staticmethod

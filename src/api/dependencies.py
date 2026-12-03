@@ -13,6 +13,7 @@ from src.config import (
     get_neo4j_driver_kwargs,
     get_neo4j_timeout_config,
     get_optional_neo4j_config,
+    sanitize_uri_for_logging,
 )
 from src.graph.correlation_repository import Neo4jCorrelationRepository
 from src.graph.read_repository import Neo4jReadRepository
@@ -38,7 +39,10 @@ async def lifespan(app: FastAPI):
     cfg = get_optional_neo4j_config()
     if cfg is not None:
         try:
-            logger.info("Initializing shared Neo4j driver for %s ...", cfg["uri"])
+            logger.info(
+                "Initializing shared Neo4j driver for %s ...",
+                sanitize_uri_for_logging(cfg["uri"]),
+            )
             driver_kwargs = get_neo4j_driver_kwargs(
                 profile="api",
                 timeout_config=timeout_cfg,
@@ -50,7 +54,10 @@ async def lifespan(app: FastAPI):
             )
             # We do not hard-crash startup if Neo4j is transiently down; /ready checks live connectivity
         except Exception as exc:
-            logger.warning("Failed to initialize Neo4j driver at startup: %s", exc)
+            logger.warning(
+                "Failed to initialize Neo4j driver at startup (%s).",
+                type(exc).__name__,
+            )
             driver = None
     else:
         logger.warning("Neo4j environment variables not configured; API starting in degraded mode.")

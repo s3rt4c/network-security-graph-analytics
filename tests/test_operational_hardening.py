@@ -30,6 +30,7 @@ from fastapi.testclient import TestClient
 from neo4j.exceptions import (
     AuthError,
     ClientError,
+    DatabaseError,
     IncompleteCommit,
     ServiceUnavailable,
     SessionExpired,
@@ -46,10 +47,12 @@ from src.api.dependencies import (
 from src.config import (
     get_cors_allow_credentials,
     get_cors_origins,
+    get_import_trusted_origins,
     get_neo4j_config,
     get_neo4j_driver_kwargs,
     get_neo4j_timeout_config,
     get_optional_neo4j_config,
+    sanitize_uri_for_logging,
     validate_timeout_seconds,
 )
 from src.graph.correlation_repository import Neo4jCorrelationRepository
@@ -76,6 +79,7 @@ def _clear_hardening_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "NEO4J_WRITE_TRANSACTION_TIMEOUT_SEC",
         "NEO4J_MAX_TRANSACTION_RETRY_TIME_SEC",
         "DATA_IMPORT_ENABLED",
+        "DATA_IMPORT_TRUSTED_ORIGINS",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -111,7 +115,9 @@ class TestStrictCorsOriginsValidation:
             "http://example.com , http://127.0.0.1:5173 , "
             "http://[2001:0db8:0000:0000::1]:8080 , https://[::1]:443 , "
             "http://example.com:443 , https://example.com:80 , "
-            "https://XN--MNCHEN-3YA.DE:443 ",
+            "https://XN--MNCHEN-3YA.DE:443 , "
+            "https://xn--strae-oqa.de , https://xn--nxasmm1c.com , "
+            "http://[::ffff:127.0.0.1]:8080 ",
         )
         origins = get_cors_origins()
         assert origins == [
@@ -123,6 +129,9 @@ class TestStrictCorsOriginsValidation:
             "http://example.com:443",
             "https://example.com:80",
             "https://xn--mnchen-3ya.de",
+            "https://xn--strae-oqa.de",
+            "https://xn--nxasmm1c.com",
+            "http://[::ffff:7f00:1]:8080",
         ]
 
     @pytest.mark.parametrize(
@@ -167,6 +176,9 @@ class TestStrictCorsOriginsValidation:
             "http://127.1",
             "http://127.0.1",
             "http://2130706433",
+            "http://0x",
+            "http://127.0x",
+            "http://0X",
             "http://0x7f000001",
             "http://0177.0.0.1",
             "http://999.1.1.1",
@@ -184,6 +196,8 @@ class TestStrictCorsOriginsValidation:
             "https://xn--a",
             "https://xn--invalid---.com",
             "https://xn--ascii-only.example.com",
+            "https://xn--mnchen-psa.de",
+            "https://xn--munchen-gie.de",
         ],
     )
     def test_invalid_cors_origins_rejected_fail_closed(self, monkeypatch, bad_value):
@@ -202,6 +216,24 @@ class TestStrictCorsOriginsValidation:
             get_cors_origins()
         assert secret_token not in str(exc_info.value)
         assert "admin" not in str(exc_info.value)
+
+    def test_import_trusted_origins_uses_strict_validation_and_fails_closed(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        assert get_import_trusted_origins() == []
+
+        monkeypatch.setenv("DATA_IMPORT_TRUSTED_ORIGINS", "https://NetGraph.Internal:443,https://netgraph.internal")
+        assert get_import_trusted_origins() == ["https://netgraph.internal"]
+        app = create_app()
+        assert app.state.import_trusted_origins == ("https://netgraph.internal",)
+        # Trusted reverse-proxy origins must NOT mount CORSMiddleware when CORS_ORIGINS is empty
+        assert not any(m.cls is CORSMiddleware for m in app.user_middleware)
+
+        secret_token = "TOP_SECRET_IMPORT_CRED_42"
+        for bad in ("*", "null", f"https://user:{secret_token}@internal.example"):
+            monkeypatch.setenv("DATA_IMPORT_TRUSTED_ORIGINS", bad)
+            with pytest.raises(EnvironmentError) as exc_info:
+                create_app()
+            assert secret_token not in str(exc_info.value)
 
 
 # =============================================================================
@@ -324,17 +356,19 @@ class TestCorsCredentialsAndStarletteRuntime:
         monkeypatch.setenv("CORS_ALLOW_CREDENTIALS", "true")
         client = TestClient(create_app())
 
-        # Allowed-origin preflight with credentials enabled
+        # Allowed-origin preflight with credentials enabled and requested headers
         preflight_ok = client.options(
             "/health",
             headers={
                 "Origin": "https://trusted.example.com",
-                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, X-Custom-Header",
             },
         )
         assert preflight_ok.status_code == 200
         assert preflight_ok.headers.get("access-control-allow-origin") == "https://trusted.example.com"
         assert preflight_ok.headers.get("access-control-allow-credentials") == "true"
+        assert preflight_ok.headers.get("access-control-allow-headers") == "Authorization, X-Custom-Header"
 
         # Allowed-origin actual request with Cookie
         get_ok = client.get(
@@ -355,11 +389,11 @@ class TestCorsCredentialsAndStarletteRuntime:
 
 
 # =============================================================================
-# C. CORS IS NOT CSRF PROTECTION (IMPORT ENDPOINT SAFETY AUDIT)
+# C. IMPORT CROSS-ORIGIN MUTATION GUARD & NEGATIVE SECURITY TESTS
 # =============================================================================
 
 
-class TestCorsIsNotCsrfProtection:
+class TestImportCrossOriginSecurityGuard:
     def _sample_alerts_file(self) -> tuple[str, io.BytesIO, str]:
         payload = json.dumps(
             [
@@ -379,53 +413,363 @@ class TestCorsIsNotCsrfProtection:
         ).encode("utf-8")
         return ("alerts.json", io.BytesIO(payload), "application/json")
 
-    def test_disabled_import_blocks_disallowed_origin_with_403_and_zero_writes(self, monkeypatch):
-        _clear_hardening_env(monkeypatch)
-        monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
-        monkeypatch.setenv("DATA_IMPORT_ENABLED", "false")
-
+    def _make_import_client(
+        self,
+        *,
+        base_url: str = "http://127.0.0.1:8000",
+    ) -> tuple[TestClient, MagicMock]:
         app = create_app()
         mock_repo = MagicMock(spec=Neo4jRepository)
+        mock_repo.replace_workspace_data.return_value = (0, 1)
         app.dependency_overrides[get_write_repository] = lambda: mock_repo
-        client = TestClient(app)
+        return TestClient(app, base_url=base_url), mock_repo
 
+    def test_disabled_import_by_default_blocks_requests_with_403_and_zero_writes(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
+
+        client, mock_repo = self._make_import_client()
         resp = client.post(
             "/api/v1/import",
-            headers={"Origin": "https://evil.example"},
+            headers={"Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"},
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 403
+        assert resp.json() == {"detail": "Data import is disabled by server configuration."}
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    @pytest.mark.parametrize("cors_env", ["", "http://localhost:5173"])
+    def test_disallowed_origin_multipart_import_rejected_with_403_and_zero_writes(
+        self, monkeypatch, cors_env
+    ):
+        """Disallowed browser Origin sending CORS-safelisted multipart/form-data MUST NOT execute."""
+        _clear_hardening_env(monkeypatch)
+        if cors_env:
+            monkeypatch.setenv("CORS_ORIGINS", cors_env)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client()
+        resp = client.post(
+            "/api/v1/import",
+            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
             files={"alerts_file": self._sample_alerts_file()},
         )
         assert resp.status_code == 403
         assert "access-control-allow-origin" not in resp.headers
         mock_repo.replace_workspace_data.assert_not_called()
 
-    def test_disallowed_origin_simple_multipart_request_reaches_import_handler_when_enabled(
-        self, monkeypatch
-    ):
-        """Demonstrates honestly that CORS response restrictions alone do NOT prevent CSRF.
-
-        POST /api/v1/import uses multipart/form-data (a CORS-safelisted simple request).
-        Even without Access-Control-Allow-Origin, Starlette invokes the handler before
-        checking Origin, so replace_workspace_data executes when DATA_IMPORT_ENABLED=true.
-        Uses a mocked repository only — never touches a real Neo4j database.
-        """
+    def test_disallowed_origin_validate_endpoint_rejected_before_parsing(self, monkeypatch):
         _clear_hardening_env(monkeypatch)
-        monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173")
         monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
 
-        app = create_app()
-        mock_repo = MagicMock(spec=Neo4jRepository)
-        mock_repo.replace_workspace_data.return_value = (0, 1)
-        app.dependency_overrides[get_write_repository] = lambda: mock_repo
-        client = TestClient(app)
+        client, _ = self._make_import_client()
+        with patch("src.services.import_service.parse_alert_file") as mock_parse:
+            resp = client.post(
+                "/api/v1/import/validate",
+                headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+                files={"alerts_file": self._sample_alerts_file()},
+            )
+            assert resp.status_code == 403
+            mock_parse.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "null"},
+            {"Origin": "NULL", "Sec-Fetch-Site": "cross-site"},
+            {"Origin": "null", "Sec-Fetch-Site": "same-origin"},
+        ],
+    )
+    def test_null_origin_rejected_with_403_and_zero_writes(self, monkeypatch, headers):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client()
         resp = client.post(
             "/api/v1/import",
-            headers={"Origin": "https://evil.example"},
+            headers=headers,
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 403
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad_origin",
+        [
+            "",
+            "*",
+            "http://127.0.0.1:8000/api",
+            "http://admin:SECRET_ORIGIN_PW@127.0.0.1:8000",
+            "javascript:alert(1)",
+            "http://evil.example\\127.0.0.1",
+            "http://127.1:8000",
+        ],
+    )
+    def test_malformed_origin_rejected_with_403_zero_writes_and_no_secret_echo(
+        self, monkeypatch, bad_origin
+    ):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client()
+        resp = client.post(
+            "/api/v1/import",
+            headers={"Origin": bad_origin},
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 403
+        assert "SECRET_ORIGIN_PW" not in resp.text
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {"Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": "http://127.0.0.1:8000"},
+            {
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "same-origin",
+                "Referer": "http://127.0.0.1:8000/import",
+            },
+        ],
+    )
+    def test_trusted_direct_same_origin_browser_request_succeeds(self, monkeypatch, headers):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        resp = client.post(
+            "/api/v1/import",
+            headers=headers,
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 200
+        mock_repo.replace_workspace_data.assert_called_once()
+
+    def test_default_vite_dev_proxy_same_origin_request_preserved_without_cors(self, monkeypatch):
+        """Preserves default Vite proxy (changeOrigin: true -> Host: 127.0.0.1:8000, Origin: localhost:5173)."""
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        resp = client.post(
+            "/api/v1/import",
+            headers={
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://localhost:5173",
+                "Sec-Fetch-Site": "same-origin",
+                "Referer": "http://localhost:5173/",
+            },
             files={"alerts_file": self._sample_alerts_file()},
         )
         assert resp.status_code == 200
         assert "access-control-allow-origin" not in resp.headers
         mock_repo.replace_workspace_data.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "extra_headers",
+        [
+            {"Origin": "http://localhost:5173", "Sec-Fetch-Site": "cross-site"},
+            {"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-site"},
+            {"Origin": "http://localhost:5173"},
+            {"Origin": "http://localhost:9999", "Sec-Fetch-Site": "same-origin"},
+        ],
+    )
+    def test_vite_proxy_bypass_attempts_rejected_with_403_and_zero_writes(
+        self, monkeypatch, extra_headers
+    ):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        resp = client.post(
+            "/api/v1/import",
+            headers=extra_headers,
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 403
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    def test_explicitly_trusted_cors_cross_origin_request_succeeds(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+        monkeypatch.setenv("CORS_ORIGINS", "https://trusted-ui.example.com")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        resp = client.post(
+            "/api/v1/import",
+            headers={
+                "Origin": "https://trusted-ui.example.com",
+                "Sec-Fetch-Site": "cross-site",
+                "Referer": "https://trusted-ui.example.com/import",
+            },
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert resp.status_code == 200
+        assert resp.headers.get("access-control-allow-origin") == "https://trusted-ui.example.com"
+        mock_repo.replace_workspace_data.assert_called_once()
+
+    def test_explicit_reverse_proxy_trusted_origin_allows_same_origin_without_cors(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+        monkeypatch.setenv("DATA_IMPORT_TRUSTED_ORIGINS", "https://netgraph.internal")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        ok_resp = client.post(
+            "/api/v1/import",
+            headers={
+                "Origin": "https://netgraph.internal",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert ok_resp.status_code == 200
+        assert "access-control-allow-origin" not in ok_resp.headers
+        mock_repo.replace_workspace_data.assert_called_once()
+
+        # Contradictory cross-site metadata for reverse-proxy-only trusted origin is rejected
+        mock_repo.replace_workspace_data.reset_mock()
+        bad_resp = client.post(
+            "/api/v1/import",
+            headers={
+                "Origin": "https://netgraph.internal",
+                "Sec-Fetch-Site": "cross-site",
+            },
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert bad_resp.status_code == 403
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    def test_missing_origin_contexts_preserve_non_browser_cli_and_block_hostile_metadata(
+        self, monkeypatch
+    ):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+
+        # 1. Pure non-browser CLI/API client (no Origin, no Sec-Fetch-*, no Referer) -> allowed
+        cli_resp = client.post(
+            "/api/v1/import",
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert cli_resp.status_code == 200
+        assert mock_repo.replace_workspace_data.call_count == 1
+
+        # 2. Missing Origin + verified same-origin Sec-Fetch-Site + matching Host -> allowed
+        same_origin_no_origin = client.post(
+            "/api/v1/import",
+            headers={"Sec-Fetch-Site": "same-origin"},
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert same_origin_no_origin.status_code == 200
+        assert mock_repo.replace_workspace_data.call_count == 2
+
+        # 3. Missing Origin + hostile/incomplete Fetch Metadata or untrusted Referer -> 403 + zero writes
+        mock_repo.replace_workspace_data.reset_mock()
+        for bad_headers in (
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Sec-Fetch-Site": "none"},
+            {"Sec-Fetch-Site": "invalid-value"},
+            {"Sec-Fetch-Mode": "no-cors"},
+            {"Sec-Fetch-Dest": "document"},
+            {"Referer": "https://evil.example/csrf.html"},
+            {"Referer": "javascript:alert(1)"},
+            {"Sec-Fetch-Site": "same-origin", "Host": "evil.example"},
+            {"Sec-Fetch-Site": "same-origin", "Referer": "https://evil.example/page"},
+        ):
+            resp = client.post(
+                "/api/v1/import",
+                headers=bad_headers,
+                files={"alerts_file": self._sample_alerts_file()},
+            )
+            assert resp.status_code == 403, f"Expected 403 for headers={bad_headers}"
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    def test_spoofed_host_x_forwarded_and_contradictory_origin_metadata_rejected(
+        self, monkeypatch
+    ):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+
+        contradictory_cases = [
+            # Spoofed Host matching spoofed Origin (DNS rebinding / Host header trust attack)
+            {
+                "Host": "evil.example:8000",
+                "Origin": "http://evil.example:8000",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            # Spoofed X-Forwarded-* headers
+            {
+                "Origin": "https://evil.example",
+                "X-Forwarded-Host": "evil.example",
+                "X-Forwarded-Proto": "https",
+            },
+            # Same-origin Origin contradicted by Sec-Fetch-Site: cross-site
+            {
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "cross-site",
+            },
+            # Same-origin Origin contradicted by Sec-Fetch-Site: none
+            {
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "none",
+            },
+            # Same-origin Origin contradicted by mismatched Referer
+            {
+                "Origin": "http://127.0.0.1:8000",
+                "Sec-Fetch-Site": "same-origin",
+                "Referer": "https://evil.example/attack",
+            },
+            # Cross-origin loopback host mismatch (localhost vs 127.0.0.1)
+            {
+                "Host": "127.0.0.1:8000",
+                "Origin": "http://localhost:8000",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        ]
+        for bad_headers in contradictory_cases:
+            resp = client.post(
+                "/api/v1/import",
+                headers=bad_headers,
+                files={"alerts_file": self._sample_alerts_file()},
+            )
+            assert resp.status_code == 403, f"Expected 403 for headers={bad_headers}"
+
+        # Duplicate Origin headers must fail closed
+        dup_resp = client.post(
+            "/api/v1/import",
+            headers=[
+                ("Origin", "http://127.0.0.1:8000"),
+                ("Origin", "https://evil.example"),
+            ],
+            files={"alerts_file": self._sample_alerts_file()},
+        )
+        assert dup_resp.status_code == 403
+        mock_repo.replace_workspace_data.assert_not_called()
+
+    def test_existing_validation_422_and_413_preserved_for_trusted_same_origin(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+        monkeypatch.setenv("DATA_IMPORT_MAX_FILE_SIZE_MB", "1")
+
+        client, mock_repo = self._make_import_client(base_url="http://127.0.0.1:8000")
+        trusted_headers = {"Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"}
+
+        r_empty = client.post("/api/v1/import", headers=trusted_headers)
+        assert r_empty.status_code == 422
+
+        oversized = b"x" * (1024 * 1024 + 32)
+        r_big = client.post(
+            "/api/v1/import",
+            headers=trusted_headers,
+            files={"alerts_file": ("big.json", io.BytesIO(oversized), "application/json")},
+        )
+        assert r_big.status_code == 413
+        mock_repo.replace_workspace_data.assert_not_called()
 
 
 # =============================================================================
@@ -536,6 +880,36 @@ class TestNeo4jTimeoutConfiguration:
         for bad in (True, False, 0, -1, float("nan"), float("inf"), 0.0005, 86401, "10"):
             with pytest.raises(ValueError):
                 validate_timeout_seconds(bad, field_name="t")
+
+    def test_get_neo4j_driver_kwargs_revalidates_explicit_timeout_config(self):
+        valid = get_neo4j_driver_kwargs(
+            timeout_config={
+                "connection_timeout_sec": 3.0,
+                "connection_acquisition_timeout_sec": 6.0,
+                "max_transaction_retry_time_sec": 9.0,
+            }
+        )
+        assert valid == {
+            "connection_timeout": 3.0,
+            "connection_acquisition_timeout": 6.0,
+            "max_transaction_retry_time": 9.0,
+        }
+        with pytest.raises(ValueError):
+            get_neo4j_driver_kwargs(
+                timeout_config={
+                    "connection_timeout_sec": 10.0,
+                    "connection_acquisition_timeout_sec": 5.0,
+                    "max_transaction_retry_time_sec": 10.0,
+                }
+            )
+        with pytest.raises(ValueError):
+            get_neo4j_driver_kwargs(
+                timeout_config={
+                    "connection_timeout_sec": 0,
+                    "connection_acquisition_timeout_sec": 5.0,
+                    "max_transaction_retry_time_sec": 10.0,
+                }
+            )
 
 
 # =============================================================================
@@ -805,6 +1179,65 @@ class TestSanitizedNeo4jErrorMapping:
         resp = self._client_with_read_error(exc).get("/api/v1/network/ips")
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Database service temporarily busy or unavailable"}
+
+    def test_unrelated_message_mentioning_pool_not_misclassified_as_503(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        # Bare ClientError with unrelated prefix/text must map to sanitized 500
+        exc_bare = ClientError("custom error mentioning failed to obtain a connection from the pool")
+        resp_bare = self._client_with_read_error(exc_bare).get("/api/v1/network/ips")
+        assert resp_bare.status_code == 500
+        assert resp_bare.json() == {"detail": "Internal server error"}
+
+        # Server-coded ClientError containing similar message must map to sanitized 500
+        exc_coded = _make_neo4j_error(
+            ClientError,
+            "Neo.ClientError.Statement.SyntaxError",
+            "failed to obtain a connection from the pool within 10.0s (timeout)",
+        )
+        resp_coded = self._client_with_read_error(exc_coded).get("/api/v1/network/ips")
+        assert resp_coded.status_code == 500
+        assert resp_coded.json() == {"detail": "Internal server error"}
+
+    def test_database_error_maps_to_sanitized_500_without_leaking_cypher_in_logs(
+        self, monkeypatch, caplog
+    ):
+        _clear_hardening_env(monkeypatch)
+        exc = _make_neo4j_error(
+            DatabaseError,
+            "Neo.DatabaseError.Statement.ExecutionFailed",
+            "Sensitive Cypher MATCH (secret_node) bolt://user:DBPASS@internal:7687",
+        )
+        with caplog.at_level(logging.ERROR):
+            resp = self._client_with_read_error(exc).get("/api/v1/network/ips")
+        assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error"}
+        assert "DBPASS" not in resp.text
+        assert "secret_node" not in resp.text
+        assert "DBPASS" not in caplog.text
+        assert "secret_node" not in caplog.text
+        assert "Neo.DatabaseError.Statement.ExecutionFailed" in caplog.text
+
+    def test_startup_and_uri_logging_redact_credentials(self, monkeypatch, caplog):
+        _clear_hardening_env(monkeypatch)
+        assert sanitize_uri_for_logging("bolt://neo4j:TOPSECRET@db.local:7687") == "bolt://***@db.local:7687"
+        assert sanitize_uri_for_logging("bolt://db.local:7687") == "bolt://db.local:7687"
+
+        monkeypatch.setenv("NEO4J_URI", "bolt://neo4j:TOPSECRET@db.local:7687")
+        monkeypatch.setenv("NEO4J_USERNAME", "neo4j")
+        monkeypatch.setenv("NEO4J_PASSWORD", "TOPSECRET")
+
+        with (
+            patch(
+                "src.api.dependencies.GraphDatabase.driver",
+                side_effect=ValueError("bad uri bolt://neo4j:TOPSECRET@db.local:7687"),
+            ),
+            caplog.at_level(logging.INFO),
+        ):
+            app = create_app()
+            with TestClient(app) as client:
+                assert client.get("/health").status_code == 200
+        assert "TOPSECRET" not in caplog.text
+        assert "bolt://***@db.local:7687" in caplog.text
 
     def test_unrelated_client_error_maps_to_sanitized_500_never_504(self, monkeypatch):
         _clear_hardening_env(monkeypatch)

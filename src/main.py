@@ -24,6 +24,7 @@ from src.config import (
     get_neo4j_config,
     get_neo4j_driver_kwargs,
     get_ingestion_config,
+    sanitize_uri_for_logging,
     APP_NAME,
 )
 from src.ingestion import (
@@ -101,7 +102,7 @@ def main():
         # --- 2. Connect to Neo4j (Driver Lifecycle Managed by main) ---
         neo4j_cfg = get_neo4j_config()
         driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
-        logger.info("Connecting to Neo4j at %s ...", neo4j_cfg["uri"])
+        logger.info("Connecting to Neo4j at %s ...", sanitize_uri_for_logging(neo4j_cfg["uri"]))
         driver = GraphDatabase.driver(
             neo4j_cfg["uri"],
             auth=(neo4j_cfg["username"], neo4j_cfg["password"]),

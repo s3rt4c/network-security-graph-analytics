@@ -14,6 +14,7 @@ import os
 import logging
 import re
 from typing import Any, Dict, Iterable, List, Optional
+import unicodedata
 from dotenv import load_dotenv
 
 # Load .env file if present (does not override existing env vars)
@@ -34,8 +35,10 @@ _STRICT_PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 _IPV4_DOTTED_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
 _HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _ALL_DIGITS_RE = re.compile(r"^[0-9]+$")
-_HEX_NUMERIC_LABEL_RE = re.compile(r"^0x[0-9a-f]+$")
+_HEX_NUMERIC_LABEL_RE = re.compile(r"^0x[0-9a-f]*$")
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+_PROHIBITED_PUNYCODE_CHARS = frozenset("./:\\/?#@%*\u3002\uff0e\uff61")
+_PROHIBITED_UNICODE_CATEGORIES = frozenset({"Cc", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 # Strict Neo4j timeout numeric grammar (positive finite decimal, no sign/exponent/underscores)
 _POSITIVE_DECIMAL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
@@ -132,7 +135,7 @@ def get_ingestion_config() -> Dict[str, str]:
 
 
 def _validate_punycode_label(label: str, entry_label: str) -> None:
-    """Validate an ASCII punycode A-label (``xn--...``) deterministically."""
+    """Validate an ASCII punycode A-label (``xn--...``) deterministically (IDNA 2008 / UTS #46 compatible)."""
     encoded_part = label[4:]
     if not encoded_part:
         raise EnvironmentError(
@@ -154,18 +157,29 @@ def _validate_punycode_label(label: str, entry_label: str) -> None:
         ord(ch) < 0x20
         or 0x7F <= ord(ch) <= 0x9F
         or ch.isspace()
-        or ch in "./:\\/?#@%*"
+        or ch in _PROHIBITED_PUNYCODE_CHARS
+        or unicodedata.category(ch) in _PROHIBITED_UNICODE_CATEGORIES
         for ch in decoded
     ):
         raise EnvironmentError(
             f"Invalid {entry_label}: punycode label decodes to prohibited characters."
         )
 
+    if decoded != unicodedata.normalize("NFC", decoded):
+        raise EnvironmentError(
+            f"Invalid {entry_label}: punycode label must be NFC-normalized."
+        )
+
+    if decoded != decoded.lower():
+        raise EnvironmentError(
+            f"Invalid {entry_label}: punycode label must decode to lowercase characters."
+        )
+
     try:
-        roundtripped = decoded.encode("idna").decode("ascii")
+        roundtripped = "xn--" + decoded.encode("punycode").decode("ascii")
     except UnicodeError as exc:
         raise EnvironmentError(
-            f"Invalid {entry_label}: punycode label failed IDNA round-trip validation."
+            f"Invalid {entry_label}: punycode label failed round-trip validation."
         ) from exc
 
     if roundtripped != label:
@@ -369,15 +383,19 @@ def normalize_and_validate_cors_origin(raw_origin: str, *, entry_label: str = "C
     return f"{scheme}://{normalized_host}:{port_int}"
 
 
-def validate_cors_origins_list(origins: Iterable[str]) -> List[str]:
-    """Validate, normalize, and deduplicate an iterable of CORS origins preserving order.
+def validate_cors_origins_list(
+    origins: Iterable[str],
+    *,
+    entry_label_prefix: str = "CORS_ORIGINS",
+) -> List[str]:
+    """Validate, normalize, and deduplicate an iterable of browser origins preserving order.
 
     Provides defense-in-depth validation at the application construction boundary even if
     configuration helpers are bypassed or mocked.
     """
     if isinstance(origins, (str, bytes)):
         raise EnvironmentError(
-            "Invalid CORS origins configuration: expected a sequence of origin strings."
+            f"Invalid {entry_label_prefix} configuration: expected a sequence of origin strings."
         )
 
     normalized: List[str] = []
@@ -385,7 +403,7 @@ def validate_cors_origins_list(origins: Iterable[str]) -> List[str]:
     for idx, raw_entry in enumerate(origins, start=1):
         norm = normalize_and_validate_cors_origin(
             raw_entry,
-            entry_label=f"CORS_ORIGINS entry #{idx}",
+            entry_label=f"{entry_label_prefix} entry #{idx}",
         )
         if norm == "*" or "*" in norm:
             raise EnvironmentError("Wildcard CORS origins are strictly prohibited.")
@@ -393,6 +411,24 @@ def validate_cors_origins_list(origins: Iterable[str]) -> List[str]:
             seen.add(norm)
             normalized.append(norm)
     return normalized
+
+
+def _parse_origin_list_env(env_name: str) -> List[str]:
+    """Parse and strictly validate a comma-separated origin list environment variable."""
+    raw_origins = os.getenv(env_name)
+    if raw_origins is None:
+        return []
+
+    if _has_non_tab_control_chars(raw_origins):
+        raise EnvironmentError(
+            f"Invalid {env_name}: control characters are not permitted."
+        )
+
+    if not raw_origins.strip(" \t"):
+        return []
+
+    raw_entries = raw_origins.split(",")
+    return validate_cors_origins_list(raw_entries, entry_label_prefix=env_name)
 
 
 def get_cors_origins() -> List[str]:
@@ -405,20 +441,37 @@ def get_cors_origins() -> List[str]:
         EnvironmentError: If ``CORS_ORIGINS`` contains any invalid, ambiguous, wildcard, or
             empty comma-separated origin entry.
     """
-    raw_origins = os.getenv("CORS_ORIGINS")
-    if raw_origins is None:
-        return []
+    return _parse_origin_list_env("CORS_ORIGINS")
 
-    if _has_non_tab_control_chars(raw_origins):
-        raise EnvironmentError(
-            "Invalid CORS_ORIGINS: control characters are not permitted."
-        )
 
-    if not raw_origins.strip(" \t"):
-        return []
+def get_import_trusted_origins() -> List[str]:
+    """Retrieve and strictly validate optional trusted external origins for browser data import.
 
-    raw_entries = raw_origins.split(",")
-    return validate_cors_origins_list(raw_entries)
+    Intended for same-origin reverse-proxy deployments (for example, TLS-terminating nginx/Caddy
+    forwarding ``https://app.internal`` to local FastAPI) without enabling cross-origin CORS
+    middleware. Uses the exact same strict origin validation rules as ``CORS_ORIGINS``.
+
+    Returns an empty list when ``DATA_IMPORT_TRUSTED_ORIGINS`` is unset or blank.
+    """
+    return _parse_origin_list_env("DATA_IMPORT_TRUSTED_ORIGINS")
+
+
+def sanitize_uri_for_logging(uri: str) -> str:
+    """Strip any embedded userinfo (credentials) from a URI before writing to server logs."""
+    if not isinstance(uri, str):
+        return "<invalid-uri>"
+    scheme_sep = uri.find("://")
+    if scheme_sep == -1:
+        return "<redacted-uri>" if "@" in uri else uri
+    prefix = uri[: scheme_sep + 3]
+    rest = uri[scheme_sep + 3 :]
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    suffix = "" if slash_idx == -1 else rest[slash_idx:]
+    if "@" in authority:
+        host_part = authority.rsplit("@", 1)[1]
+        return f"{prefix}***@{host_part}{suffix}"
+    return uri
 
 
 def get_cors_allow_credentials() -> bool:
@@ -621,11 +674,36 @@ def get_neo4j_driver_kwargs(
     timeout_config: Optional[Dict[str, float]] = None,
 ) -> Dict[str, float]:
     """Return validated Neo4j 5.x ``GraphDatabase.driver`` timeout/retry keyword arguments."""
-    cfg = timeout_config if timeout_config is not None else get_neo4j_timeout_config(profile=profile)
+    if timeout_config is None:
+        cfg = get_neo4j_timeout_config(profile=profile)
+        return {
+            "connection_timeout": cfg["connection_timeout_sec"],
+            "connection_acquisition_timeout": cfg["connection_acquisition_timeout_sec"],
+            "max_transaction_retry_time": cfg["max_transaction_retry_time_sec"],
+        }
+
+    connection_timeout = validate_timeout_seconds(
+        timeout_config["connection_timeout_sec"],
+        field_name="connection_timeout_sec",
+    )
+    connection_acquisition_timeout = validate_timeout_seconds(
+        timeout_config["connection_acquisition_timeout_sec"],
+        field_name="connection_acquisition_timeout_sec",
+    )
+    max_transaction_retry_time = validate_timeout_seconds(
+        timeout_config["max_transaction_retry_time_sec"],
+        field_name="max_transaction_retry_time_sec",
+    )
+    if connection_acquisition_timeout < connection_timeout:
+        raise ValueError(
+            "Invalid Neo4j timeout relationship: "
+            f"connection_acquisition_timeout_sec ({connection_acquisition_timeout}s) "
+            f"must be greater than or equal to connection_timeout_sec ({connection_timeout}s)."
+        )
     return {
-        "connection_timeout": cfg["connection_timeout_sec"],
-        "connection_acquisition_timeout": cfg["connection_acquisition_timeout_sec"],
-        "max_transaction_retry_time": cfg["max_transaction_retry_time_sec"],
+        "connection_timeout": connection_timeout,
+        "connection_acquisition_timeout": connection_acquisition_timeout,
+        "max_transaction_retry_time": max_transaction_retry_time,
     }
 
 
