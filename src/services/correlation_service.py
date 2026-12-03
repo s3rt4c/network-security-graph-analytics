@@ -34,7 +34,7 @@ from typing import Iterable, List, Optional, Sequence, Union
 
 from neo4j import GraphDatabase
 
-from src.config import get_neo4j_config
+from src.config import get_neo4j_config, get_neo4j_driver_kwargs
 from src.correlation import CorrelationPolicy, SensorPairingPolicy, SensorPolicyMode
 from src.graph.correlation_repository import (
     AlertSelectionCursor,
@@ -204,9 +204,11 @@ def run_alert_flow_correlation(
     try:
         if owns_driver:
             cfg = get_neo4j_config()
+            driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
             active_driver = GraphDatabase.driver(
                 cfg["uri"],
                 auth=(cfg["username"], cfg["password"]),
+                **driver_kwargs,
             )
 
         active_driver.verify_connectivity()

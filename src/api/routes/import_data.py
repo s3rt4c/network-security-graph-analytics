@@ -10,7 +10,7 @@ Provides:
 import logging
 from typing import Optional
 from fastapi import APIRouter, UploadFile, File, Depends, HTTPException, status
-from neo4j.exceptions import ServiceUnavailable, AuthError
+from neo4j.exceptions import AuthError, IncompleteCommit, ServiceUnavailable
 
 from src.config import get_data_import_config
 from src.api.dependencies import get_write_repository
@@ -28,6 +28,13 @@ from src.api.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cross-version compatible HTTP status codes avoiding Starlette's deprecated
+# HTTP_413_REQUEST_ENTITY_TOO_LARGE and HTTP_422_UNPROCESSABLE_ENTITY aliases
+# while remaining compatible with older Starlette/FastAPI versions where the
+# renamed constants do not yet exist.
+_HTTP_413_CONTENT_TOO_LARGE = 413
+_HTTP_422_UNPROCESSABLE_CONTENT = 422
 
 router = APIRouter(prefix="/api/v1/import", tags=["Data Import"])
 
@@ -73,7 +80,7 @@ def validate_import_data(
 
     if traffic_file is None and alerts_file is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=_HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one file ('traffic_file' or 'alerts_file') must be provided.",
         )
 
@@ -87,7 +94,7 @@ def validate_import_data(
         return validation_res
     except FileTooLargeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=_HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         )
 
@@ -120,7 +127,7 @@ def import_workspace_data(
 
     if traffic_file is None and alerts_file is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=_HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one file ('traffic_file' or 'alerts_file') must be provided.",
         )
 
@@ -139,13 +146,22 @@ def import_workspace_data(
         )
     except FileTooLargeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            status_code=_HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         )
     except ImportValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=_HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
+        )
+    except IncompleteCommit:
+        logger.error(
+            "Database connection dropped during workspace replacement commit; "
+            "transaction commit outcome is uncertain and must be verified before retrying."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database service unavailable",
         )
     except (ConnectionError, ServiceUnavailable):
         logger.error("Database connection unavailable during workspace replacement.")

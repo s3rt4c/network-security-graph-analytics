@@ -44,6 +44,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from src.config import get_neo4j_driver_kwargs
 from src.correlation import CorrelationPolicy
 from src.graph.repository import AlertEventConflictError, ObservationConflictError
 from src.graph.schema import MigrationRequiredError, ensure_schema
@@ -474,7 +475,11 @@ def run_seed(
         neo4j_database=cfg["database"],
         manifest_path=manifest_path,
     ):
-        driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+        driver = GraphDatabase.driver(
+            cfg["uri"],
+            auth=(cfg["username"], cfg["password"]),
+            **get_neo4j_driver_kwargs(profile="cli"),
+        )
         manifest_created_or_updated = False
         current_manifest: Optional[Dict[str, Any]] = None
         completed_steps: List[str] = []
@@ -871,7 +876,11 @@ def run_status(
     resolved_manifest = Path(manifest_path)
     manifest_exists = resolved_manifest.exists() or resolved_manifest.is_symlink()
 
-    driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+    driver = GraphDatabase.driver(
+        cfg["uri"],
+        auth=(cfg["username"], cfg["password"]),
+        **get_neo4j_driver_kwargs(profile="cli"),
+    )
     try:
         try:
             driver.verify_connectivity()
@@ -1039,7 +1048,11 @@ def run_cleanup(
         neo4j_database=cfg["database"],
         manifest_path=resolved_manifest,
     ):
-        driver = GraphDatabase.driver(cfg["uri"], auth=(cfg["username"], cfg["password"]))
+        driver = GraphDatabase.driver(
+            cfg["uri"],
+            auth=(cfg["username"], cfg["password"]),
+            **get_neo4j_driver_kwargs(profile="cli"),
+        )
         try:
             driver.verify_connectivity()
             db_id, db_name = inspect_database_identity(driver, database=cfg["database"])

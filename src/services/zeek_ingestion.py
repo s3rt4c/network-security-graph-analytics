@@ -21,7 +21,7 @@ from typing import Optional, Sequence, Union
 
 from neo4j import GraphDatabase
 
-from src.config import get_neo4j_config
+from src.config import get_neo4j_config, get_neo4j_driver_kwargs
 from src.graph.repository import (
     Neo4jRepository,
     ObservationConflictError,
@@ -106,10 +106,12 @@ def ingest_zeek_conn_file(
         try:
             if owned_driver:
                 neo4j_cfg = get_neo4j_config()
+                driver_kwargs = get_neo4j_driver_kwargs(profile="cli")
                 logger.info("Connecting to Neo4j at %s ...", neo4j_cfg["uri"])
                 active_driver = GraphDatabase.driver(
                     neo4j_cfg["uri"],
                     auth=(neo4j_cfg["username"], neo4j_cfg["password"]),
+                    **driver_kwargs,
                 )
 
             active_driver.verify_connectivity()
