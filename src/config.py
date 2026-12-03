@@ -188,6 +188,42 @@ def _validate_punycode_label(label: str, entry_label: str) -> None:
         )
 
 
+def _serialize_whatwg_ipv6(addr: ipaddress.IPv6Address) -> str:
+    """Serialize an IPv6 address per WHATWG URL / RFC 5952 pure-hex browser Origin rules.
+
+    Unlike Python's ``IPv6Address.compressed`` (whose formatting of IPv4-mapped addresses
+    such as ``::ffff:127.0.0.1`` varies across Python versions), browsers always serialize
+    IPv6 origins as compressed lowercase 16-bit hex groups (e.g. ``[::ffff:7f00:1]``).
+    """
+    packed = addr.packed
+    groups = [int.from_bytes(packed[i : i + 2], "big") for i in range(0, 16, 2)]
+
+    best_start = -1
+    best_len = 0
+    cur_start = -1
+    cur_len = 0
+    for idx, val in enumerate(groups):
+        if val == 0:
+            if cur_start == -1:
+                cur_start = idx
+                cur_len = 1
+            else:
+                cur_len += 1
+            if cur_len > best_len:
+                best_start = cur_start
+                best_len = cur_len
+        else:
+            cur_start = -1
+            cur_len = 0
+
+    if best_len < 2:
+        return ":".join(f"{g:x}" for g in groups)
+
+    left = ":".join(f"{g:x}" for g in groups[:best_start])
+    right = ":".join(f"{g:x}" for g in groups[best_start + best_len :])
+    return f"{left}::{right}"
+
+
 def _validate_and_normalize_host(raw_host: str, entry_label: str) -> str:
     """Validate and normalize an origin host (IPv4 literal or strict ASCII/punycode hostname)."""
     if not raw_host:
@@ -345,7 +381,7 @@ def normalize_and_validate_cors_origin(raw_origin: str, *, entry_label: str = "C
             raise EnvironmentError(
                 f"Invalid {entry_label}: malformed IPv6 literal."
             ) from exc
-        normalized_host = f"[{ipv6_obj.compressed}]"
+        normalized_host = f"[{_serialize_whatwg_ipv6(ipv6_obj)}]"
     else:
         if "[" in authority or "]" in authority:
             raise EnvironmentError(

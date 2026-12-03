@@ -43,6 +43,14 @@ NEO4J_TRANSACTION_TIMEOUT_CODES = frozenset(
     }
 )
 
+# Neo4j 5.x driver rewrites Neo.TransientError.Transaction.LockClientStopped to ClientError
+# (for example, when a lock-waiting transaction is terminated by tx_timeout or shutdown).
+NEO4J_LOCK_CLIENT_STOPPED_CODES = frozenset(
+    {
+        "Neo.ClientError.Transaction.LockClientStopped",
+    }
+)
+
 
 _POOL_ACQUISITION_TIMEOUT_RE = re.compile(
     r"^failed to obtain a connection from the pool within "
@@ -193,6 +201,16 @@ def create_app() -> FastAPI:
             return JSONResponse(
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
                 content={"detail": "Database query timed out"},
+            )
+        if exc.code in NEO4J_LOCK_CLIENT_STOPPED_CODES:
+            logger.warning(
+                "Neo4j transaction lock client stopped on %s (code=%s)",
+                request.url.path,
+                exc.code,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"detail": "Database service temporarily busy or unavailable"},
             )
         if _is_pool_acquisition_timeout(exc):
             logger.warning(

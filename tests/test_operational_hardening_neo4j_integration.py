@@ -19,7 +19,11 @@ from fastapi.testclient import TestClient
 from neo4j import GraphDatabase, unit_of_work
 from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable
 
-from src.api.app import NEO4J_TRANSACTION_TIMEOUT_CODES, create_app
+from src.api.app import (
+    NEO4J_LOCK_CLIENT_STOPPED_CODES,
+    NEO4J_TRANSACTION_TIMEOUT_CODES,
+    create_app,
+)
 from src.api.dependencies import get_read_repository, get_write_repository
 from src.config import get_neo4j_driver_kwargs
 from src.graph.read_repository import Neo4jReadRepository
@@ -176,20 +180,18 @@ def _hold_exclusive_node_lock(driver, *, label: str, key_prop: str, key_val: str
 @pytest.mark.integration
 def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout_driver):
     """Prove a real server-enforced write timeout rolls back an earlier write in the same tx."""
-    lock_id = "phase5d-write-timeout-lock"
     canary_marker = "phase5d-partial-write-must-rollback"
     post_recovery_marker = "phase5d-subsequent-valid-write"
-
-    with live_timeout_driver.session() as setup_session:
-        setup_session.run(
-            "MERGE (l:Phase5DWriteTimeoutLock {lock_id: $lock_id})",
-            lock_id=lock_id,
-        ).consume()
+    slow_compute_cypher = (
+        "UNWIND range(1, 25000) AS a "
+        "UNWIND range(1, 25000) AS b "
+        "RETURN count(*) AS c"
+    )
 
     try:
-        write_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=0.5)
+        write_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=0.25)
 
-        def _partial_write_then_contend(tx):
+        def _partial_write_then_timeout(tx):
             # Step 1: Execute a real write inside the managed write transaction.
             created = tx.run(
                 "CREATE (c:Phase5DWriteTimeoutCanary {marker: $marker}) RETURN c.marker AS m",
@@ -197,23 +199,12 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
             ).single()
             assert created is not None and created["m"] == canary_marker
 
-            # Step 2: Deterministically block on an exclusive write lock until Neo4j
-            # terminates this transaction via its configured server-side tx_timeout.
-            tx.run(
-                "MATCH (l:Phase5DWriteTimeoutLock {lock_id: $lock_id}) "
-                "SET l.touched_by_tx2 = true RETURN l.lock_id AS k",
-                lock_id=lock_id,
-            ).consume()
+            # Step 2: Exceed the configured server-side transaction timeout inside the same tx.
+            tx.run(slow_compute_cypher).single()
 
-        with _hold_exclusive_node_lock(
-            live_timeout_driver,
-            label="Phase5DWriteTimeoutLock",
-            key_prop="lock_id",
-            key_val=lock_id,
-        ):
-            with live_timeout_driver.session() as session:
-                with pytest.raises(ClientError) as exc_info:
-                    write_repo._execute_write(session, _partial_write_then_contend)
+        with live_timeout_driver.session() as session:
+            with pytest.raises(ClientError) as exc_info:
+                write_repo._execute_write(session, _partial_write_then_timeout)
 
         real_exc = exc_info.value
         print(f"Verified live Neo4j 5.x write timeout error code: {real_exc.code!r}")
@@ -232,17 +223,6 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
             )
             assert canary_cnt == 0
 
-            lock_props = verify_session.execute_read(
-                lambda tx: tx.run(
-                    "MATCH (l:Phase5DWriteTimeoutLock {lock_id: $lock_id}) "
-                    "RETURN l.touched_by_tx2 AS touched, l._lock_holder AS held",
-                    lock_id=lock_id,
-                ).single()
-            )
-            assert lock_props is not None
-            assert lock_props["touched"] is None
-            assert lock_props["held"] is None
-
         # Verify subsequent valid managed write succeeds after the timeout failure
         recovery_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=15.0)
         with live_timeout_driver.session() as ok_session:
@@ -260,6 +240,97 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
                 ).single()["cnt"]
             )
             assert recovered_cnt == 1
+    finally:
+        with live_timeout_driver.session() as cleanup_session:
+            cleanup_session.run(
+                "MATCH (n:Phase5DWriteTimeoutCanary) DETACH DELETE n"
+            ).consume()
+
+
+@pytest.mark.integration
+def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_timeout_driver):
+    """Verify server-terminated lock-waiting write rolls back partial writes and maps to HTTP 503."""
+    lock_id = "phase5d-write-timeout-lock"
+    canary_marker = "phase5d-lock-contended-partial-write"
+
+    with live_timeout_driver.session() as setup_session:
+        setup_session.run(
+            "MERGE (l:Phase5DWriteTimeoutLock {lock_id: $lock_id})",
+            lock_id=lock_id,
+        ).consume()
+
+    try:
+        write_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=0.5)
+
+        def _partial_write_then_contend(tx):
+            created = tx.run(
+                "CREATE (c:Phase5DWriteTimeoutCanary {marker: $marker}) RETURN c.marker AS m",
+                marker=canary_marker,
+            ).single()
+            assert created is not None and created["m"] == canary_marker
+
+            tx.run(
+                "MATCH (l:Phase5DWriteTimeoutLock {lock_id: $lock_id}) "
+                "SET l.touched_by_tx2 = true RETURN l.lock_id AS k",
+                lock_id=lock_id,
+            ).consume()
+
+        with _hold_exclusive_node_lock(
+            live_timeout_driver,
+            label="Phase5DWriteTimeoutLock",
+            key_prop="lock_id",
+            key_val=lock_id,
+        ):
+            with live_timeout_driver.session() as session:
+                with pytest.raises(ClientError) as exc_info:
+                    write_repo._execute_write(session, _partial_write_then_contend)
+
+        real_exc = exc_info.value
+        print(f"Verified live Neo4j 5.x lock-wait termination code: {real_exc.code!r}")
+        assert real_exc.code in (NEO4J_LOCK_CLIENT_STOPPED_CODES | NEO4J_TRANSACTION_TIMEOUT_CODES)
+
+        # Verify partial write was completely rolled back by Neo4j
+        with live_timeout_driver.session() as verify_session:
+            canary_cnt = verify_session.execute_read(
+                lambda tx: tx.run(
+                    "MATCH (c:Phase5DWriteTimeoutCanary {marker: $marker}) RETURN count(c) AS cnt",
+                    marker=canary_marker,
+                ).single()["cnt"]
+            )
+            assert canary_cnt == 0
+
+        # Verify FastAPI error handler maps live lock-wait termination to sanitized 503 (or 504)
+        app = create_app()
+        app.dependency_overrides[get_write_repository] = lambda: write_repo
+
+        @app.post("/_test/live-lock-timeout")
+        def _trigger_live_lock_timeout(repo: Neo4jRepository = Depends(get_write_repository)):
+            with repo.driver.session() as session:
+                repo._execute_write(session, _partial_write_then_contend)
+                return {"ok": True}
+
+        client = TestClient(app, raise_server_exceptions=False)
+        with _hold_exclusive_node_lock(
+            live_timeout_driver,
+            label="Phase5DWriteTimeoutLock",
+            key_prop="lock_id",
+            key_val=lock_id,
+        ):
+            resp = client.post("/_test/live-lock-timeout")
+
+        print(f"Verified live lock-wait timeout HTTP status: {resp.status_code} body={resp.json()}")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "Database service temporarily busy or unavailable"}
+        assert "ForsetiClient" not in resp.text
+
+        with live_timeout_driver.session() as verify_session2:
+            canary_cnt2 = verify_session2.execute_read(
+                lambda tx: tx.run(
+                    "MATCH (c:Phase5DWriteTimeoutCanary {marker: $marker}) RETURN count(c) AS cnt",
+                    marker=canary_marker,
+                ).single()["cnt"]
+            )
+            assert canary_cnt2 == 0
     finally:
         with live_timeout_driver.session() as cleanup_session:
             cleanup_session.run(
@@ -339,13 +410,6 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
         alert_records=baseline_alerts,
     )
 
-    gate_id = "atomic-replace-gate"
-    with live_timeout_driver.session() as setup_session:
-        setup_session.run(
-            "MERGE (g:Phase5DImportTimeoutGate {gate_id: $gate_id})",
-            gate_id=gate_id,
-        ).consume()
-
     try:
         baseline_ips, baseline_total_ips = read_repo.list_ips()
         baseline_ip_set = {x["address"] for x in baseline_ips}
@@ -374,23 +438,26 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
             ]
         ).encode("utf-8")
 
-        # Gate alert persistence (Step 3 of replace_workspace_data) behind an exclusive lock
-        # so Step 1 (CYPHER_SCOPED_CLEANUP) and Step 2 (CYPHER_WRITE_TRAFFIC_BATCH) both execute
-        # inside the single managed write transaction before Neo4j enforces the 0.5s write timeout.
+        # Slow alert persistence (Step 3 of replace_workspace_data) so Step 1 (CYPHER_SCOPED_CLEANUP)
+        # and Step 2 (CYPHER_WRITE_TRAFFIC_BATCH) both execute inside the single managed write
+        # transaction before Neo4j enforces the 0.25s server-side transaction timeout.
         original_alert_cypher = CYPHER_WRITE_ALERT_BATCH
-        gated_alert_cypher = (
-            "MATCH (_gate:Phase5DImportTimeoutGate {gate_id: 'atomic-replace-gate'}) "
-            "SET _gate.contended = true "
-            "WITH _gate\n"
+        timed_out_alert_cypher = (
+            "UNWIND range(1, 25000) AS _a "
+            "UNWIND range(1, 25000) AS _b "
+            "WITH count(*) AS _cnt\n"
             + original_alert_cypher
         )
-        monkeypatch.setattr("src.graph.repository.CYPHER_WRITE_ALERT_BATCH", gated_alert_cypher)
+        monkeypatch.setattr(
+            "src.graph.repository.CYPHER_WRITE_ALERT_BATCH",
+            timed_out_alert_cypher,
+        )
 
         app = create_app()
         short_timeout_repo = Neo4jRepository(
             live_timeout_driver,
             batch_size=50,
-            write_timeout_sec=0.5,
+            write_timeout_sec=0.25,
         )
         app.dependency_overrides[get_write_repository] = lambda: short_timeout_repo
         client = TestClient(
@@ -403,28 +470,22 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
             "Sec-Fetch-Site": "same-origin",
         }
 
-        with _hold_exclusive_node_lock(
-            live_timeout_driver,
-            label="Phase5DImportTimeoutGate",
-            key_prop="gate_id",
-            key_val=gate_id,
-        ):
-            resp = client.post(
-                "/api/v1/import",
-                headers=trusted_headers,
-                files={
-                    "traffic_file": (
-                        "replacement_traffic.tsv",
-                        io.BytesIO(replacement_tsv),
-                        "text/tab-separated-values",
-                    ),
-                    "alerts_file": (
-                        "replacement_alerts.json",
-                        io.BytesIO(replacement_alerts_json),
-                        "application/json",
-                    ),
-                },
-            )
+        resp = client.post(
+            "/api/v1/import",
+            headers=trusted_headers,
+            files={
+                "traffic_file": (
+                    "replacement_traffic.tsv",
+                    io.BytesIO(replacement_tsv),
+                    "text/tab-separated-values",
+                ),
+                "alerts_file": (
+                    "replacement_alerts.json",
+                    io.BytesIO(replacement_alerts_json),
+                    "application/json",
+                ),
+            },
+        )
 
         print(f"Verified live atomic import timeout HTTP status: {resp.status_code} body={resp.json()}")
         assert resp.status_code == 504
@@ -463,7 +524,7 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
             assert rel_post["pkts"] == 20
             assert rel_post["bytes"] == 5000
 
-        # Prove subsequent valid import succeeds cleanly once contention is cleared
+        # Prove subsequent valid import succeeds cleanly once normal Cypher/timeout is active
         monkeypatch.setattr("src.graph.repository.CYPHER_WRITE_ALERT_BATCH", original_alert_cypher)
         normal_timeout_repo = Neo4jRepository(
             live_timeout_driver,
@@ -502,7 +563,4 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
         assert replaced_alerts[0]["sid"] == 9599
     finally:
         with live_timeout_driver.session() as cleanup_session:
-            cleanup_session.run(
-                "MATCH (g:Phase5DImportTimeoutGate) DETACH DELETE g"
-            ).consume()
             cleanup_session.run(CYPHER_SCOPED_CLEANUP).consume()

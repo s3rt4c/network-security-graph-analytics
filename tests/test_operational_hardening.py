@@ -1180,6 +1180,17 @@ class TestSanitizedNeo4jErrorMapping:
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Database service temporarily busy or unavailable"}
 
+    def test_lock_client_stopped_client_error_maps_to_503(self, monkeypatch):
+        _clear_hardening_env(monkeypatch)
+        exc = _make_neo4j_error(
+            ClientError,
+            "Neo.ClientError.Transaction.LockClientStopped",
+            "The transaction has been terminated, so no more locks can be acquired.",
+        )
+        resp = self._client_with_read_error(exc).get("/api/v1/network/ips")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "Database service temporarily busy or unavailable"}
+
     def test_unrelated_message_mentioning_pool_not_misclassified_as_503(self, monkeypatch):
         _clear_hardening_env(monkeypatch)
         # Bare ClientError with unrelated prefix/text must map to sanitized 500

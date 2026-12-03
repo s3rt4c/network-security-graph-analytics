@@ -519,7 +519,7 @@ All timeout environment variables accept strict unsigned finite decimals (`^[0-9
 | HTTP Status | Response `detail` | Trigger Conditions |
 |---|---|---|
 | `504 Gateway Timeout` | `"Database query timed out"` | Neo4j 5.x `ClientError` with code `Neo.ClientError.Transaction.TransactionTimedOut` or `Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration`. |
-| `503 Service Unavailable` | `"Database service temporarily busy or unavailable"` | `TransientError`, `SessionExpired`, or Neo4j 5.x pool acquisition timeout (bare `ClientError` with `code=None`, `classification=None`, matching the exact driver pool acquisition timeout message). |
+| `503 Service Unavailable` | `"Database service temporarily busy or unavailable"` | `TransientError`, `SessionExpired`, `Neo.ClientError.Transaction.LockClientStopped` (driver-rewritten when a lock-waiting transaction is terminated by timeout or shutdown), or Neo4j 5.x pool acquisition timeout (bare `ClientError` with `code=None`, `classification=None`, matching the exact driver pool acquisition timeout message). |
 | `503 Service Unavailable` | `"Database authentication failure"` | `AuthError`. |
 | `503 Service Unavailable` | `"Database service unavailable"` | `ConnectionError`, `ServiceUnavailable`, or `IncompleteCommit` (note: on `IncompleteCommit`, the server logs commit uncertainty without claiming rollback or commit; verify database state before retrying destructive imports). |
 | `500 Internal Server Error` | `"Internal server error"` | Unrelated `ClientError` (e.g. Cypher syntax/constraint errors — never misclassified as `504` or `503`), `DatabaseError`, and unhandled exceptions. No raw Cypher, Bolt URIs, credentials, or stack traces are exposed. |
