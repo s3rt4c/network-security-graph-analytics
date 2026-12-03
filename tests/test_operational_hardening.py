@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sys
 import warnings
 from unittest.mock import MagicMock, patch
 
@@ -236,11 +237,14 @@ class TestCorsCredentialsAndStarletteRuntime:
 
     def test_defense_in_depth_rejects_wildcard_or_malformed_even_if_helper_mocked(self, monkeypatch):
         _clear_hardening_env(monkeypatch)
-        with patch("src.api.app.get_cors_origins", return_value=["*"]):
+        app_module = sys.modules["src.api.app"]
+        with patch.object(app_module, "get_cors_origins", return_value=["*"]):
             with pytest.raises(EnvironmentError):
                 create_app()
 
-        with patch("src.api.app.get_cors_origins", return_value=["http://localhost:5173/trailing"]):
+        with patch.object(
+            app_module, "get_cors_origins", return_value=["http://localhost:5173/trailing"]
+        ):
             with pytest.raises(EnvironmentError):
                 create_app()
 
