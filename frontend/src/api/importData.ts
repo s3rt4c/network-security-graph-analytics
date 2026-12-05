@@ -1,8 +1,8 @@
 /**
- * API client functions for Browser Data Import (Phase 6.5).
+ * API client functions for Browser Data Import (Phase 6.5 / Phase 5D.1B).
  */
 
-import { request } from './client';
+import { getFrontendTimeoutConfig, request } from './client';
 import type {
   ImportStatusResponse,
   ImportValidationResponse,
@@ -16,19 +16,22 @@ export interface ImportFilesPayload {
 
 /**
  * Retrieve data import feature configuration and file size limits.
+ * Uses the standard interactive API request timeout (VITE_API_TIMEOUT_MS).
  */
-export async function getImportStatus(): Promise<ImportStatusResponse> {
-  return request<ImportStatusResponse>('/api/v1/import/status');
+export async function getImportStatus(signal?: AbortSignal): Promise<ImportStatusResponse> {
+  return request<ImportStatusResponse>('/api/v1/import/status', { signal });
 }
 
 /**
  * Statelessly validate uploaded datasets without modifying Neo4j.
+ * Uses the dedicated upload/import timeout budget (VITE_IMPORT_TIMEOUT_MS).
  *
  * NOTE: Does NOT manually set Content-Type header so the browser/runtime
  * automatically computes the multipart boundary.
  */
 export async function validateImportFiles(
-  payload: ImportFilesPayload
+  payload: ImportFilesPayload,
+  signal?: AbortSignal
 ): Promise<ImportValidationResponse> {
   const formData = new FormData();
   if (payload.trafficFile) {
@@ -41,17 +44,22 @@ export async function validateImportFiles(
   return request<ImportValidationResponse>('/api/v1/import/validate', {
     method: 'POST',
     body: formData,
+    signal,
+    timeoutMs: getFrontendTimeoutConfig().importTimeoutMs,
   });
 }
 
 /**
  * Re-validate and atomically replace active workspace data in Neo4j.
+ * Uses the dedicated upload/import timeout budget (VITE_IMPORT_TIMEOUT_MS).
+ * Never automatically retried by the frontend client.
  *
  * NOTE: Does NOT manually set Content-Type header so the browser/runtime
  * automatically computes the multipart boundary.
  */
 export async function importWorkspaceData(
-  payload: ImportFilesPayload
+  payload: ImportFilesPayload,
+  signal?: AbortSignal
 ): Promise<ImportResultResponse> {
   const formData = new FormData();
   if (payload.trafficFile) {
@@ -64,5 +72,7 @@ export async function importWorkspaceData(
   return request<ImportResultResponse>('/api/v1/import', {
     method: 'POST',
     body: formData,
+    signal,
+    timeoutMs: getFrontendTimeoutConfig().importTimeoutMs,
   });
 }

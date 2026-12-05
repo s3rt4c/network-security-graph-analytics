@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { isAbortError } from '../../api/client';
 import { getIPDetail, listIPPeers } from '../../api/network';
 import type { IPDetailResponse, PeerResponse } from '../../api/types';
+import { formatCompactReadError } from '../../utils/apiErrorHelpers';
 import { Tag } from '../common/Badge';
 import { Skeleton } from '../common/Skeleton';
 import { Pagination } from '../common/Pagination';
@@ -37,43 +39,46 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
   // Fetch IP details
   useEffect(() => {
     let isCancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
-    getIPDetail(address)
+    getIPDetail(address, controller.signal)
       .then((res) => {
-        if (!isCancelled) {
+        if (!isCancelled && !controller.signal.aborted) {
           setDetail(res);
           setLoading(false);
         }
       })
-      .catch((err: Error) => {
-        if (!isCancelled) {
-          setError(err.message);
+      .catch((err: unknown) => {
+        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
+          setError(formatCompactReadError(err, `Could not load details for ${address}`));
           setLoading(false);
         }
       });
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
   }, [address]);
 
   // Fetch Peers
   useEffect(() => {
     let isCancelled = false;
+    const controller = new AbortController();
     setPeersLoading(true);
 
-    listIPPeers(address, peerDirection, 10, peerOffset)
+    listIPPeers(address, peerDirection, 10, peerOffset, controller.signal)
       .then((res) => {
-        if (!isCancelled) {
+        if (!isCancelled && !controller.signal.aborted) {
           setPeers(res.items);
           setPeerTotal(res.total);
           setPeersLoading(false);
         }
       })
-      .catch(() => {
-        if (!isCancelled) {
+      .catch((err: unknown) => {
+        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
           setPeers([]);
           setPeersLoading(false);
         }
@@ -81,6 +86,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
   }, [address, peerDirection, peerOffset]);
 

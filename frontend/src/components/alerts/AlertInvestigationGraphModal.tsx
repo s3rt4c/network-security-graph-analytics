@@ -9,6 +9,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { getV2AlertInvestigationGraph } from '../../api/graph';
 import { getAlertEvent, getFlowObservation } from '../../api/observations';
 import type {
@@ -289,7 +290,8 @@ const AlertInvestigationGraphModalContent: React.FC<
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          graphReqIdRef.current !== reqId
+          graphReqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }
@@ -355,7 +357,8 @@ const AlertInvestigationGraphModalContent: React.FC<
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          alertReqIdRef.current !== reqId
+          alertReqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }
@@ -423,7 +426,8 @@ const AlertInvestigationGraphModalContent: React.FC<
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          flowReqIdRef.current !== reqId
+          flowReqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }

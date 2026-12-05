@@ -1,5 +1,6 @@
 import { ApiError } from '../api/client';
 import type { AlertFlowCorrelationResponse } from '../api/types';
+import { describeReadApiError, isBackendAuthFailure503 } from './apiErrorHelpers';
 
 export const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 
@@ -115,36 +116,19 @@ function buildServerAndNetworkErrorSummary(
   resourceLabel: string,
   fallbackVerb: string
 ): CorrelationErrorSummary {
-  if (err.status >= 500) {
-    return {
-      status: err.status,
-      title: `Internal Server Error (HTTP ${err.status})`,
-      message: `The backend server encountered an unexpected error while ${fallbackVerb}. No stack traces are exposed; please retry or inspect backend logs.`,
-      canRetry: true,
-    };
-  }
-
-  if (err.status === 0) {
-    return {
-      status: 0,
-      title: 'Network Connection Error',
-      message: `Could not connect to the API server while loading ${resourceLabel}. Verify backend availability and network connectivity, then retry.`,
-      canRetry: true,
-    };
-  }
-
+  const described = describeReadApiError(err, resourceLabel, fallbackVerb);
   return {
-    status: err.status,
-    title: `${resourceLabel} Request Failed (HTTP ${err.status})`,
-    message: `The ${resourceLabel} request could not be completed (HTTP ${err.status}).`,
-    canRetry: true,
+    status: described.status,
+    title: described.title,
+    message: described.message,
+    canRetry: described.canRetry,
   };
 }
 
 /**
  * Translate ApiError and unexpected fetch failures into clear, non-leaky UI messages
- * distinguishing 404 (missing AlertEvent), 422 (validation), 503 (DB unavailable),
- * 500 (internal error), and network failures.
+ * distinguishing 404 (missing AlertEvent), 422 (validation), 503 (DB unavailable/auth),
+ * 504 (timeout), 500 (internal error), client timeouts, invalid responses, and network failures.
  */
 export function describeCorrelationApiError(
   err: unknown,
@@ -175,12 +159,12 @@ export function describeCorrelationApiError(
       };
     }
 
-    if (err.status === 503) {
+    if (err.status === 503 && err.isJsonDetail && !isBackendAuthFailure503(err)) {
       return {
         status: 503,
         title: 'Database Service Temporarily Unavailable (HTTP 503)',
         message:
-          'The Neo4j graph database is currently unreachable. This indicates a backend service availability issue and does not mean the requested AlertEvent or correlations are missing.',
+          'The Neo4j database or backend service could not complete the request. This can indicate a connectivity, pool, lock, availability, or configuration issue and does not mean the requested AlertEvent or correlations are missing.',
         canRetry: true,
       };
     }
@@ -234,15 +218,6 @@ export function describeObservationDetailApiError(
         title: `Invalid ${displayName} Query Parameters (HTTP 422)`,
         message: err.detail || `The backend rejected the ${displayName} identifier or RoutingDomain parameter.`,
         canRetry: false,
-      };
-    }
-
-    if (err.status === 503) {
-      return {
-        status: 503,
-        title: 'Database Service Temporarily Unavailable (HTTP 503)',
-        message: `The Neo4j graph database is currently unreachable. This indicates a service availability issue and does not mean this ${displayName} is missing.`,
-        canRetry: true,
       };
     }
 

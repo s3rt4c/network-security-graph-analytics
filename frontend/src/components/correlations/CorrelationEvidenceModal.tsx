@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { getAlertEvent, getFlowObservation } from '../../api/observations';
 import type {
   AlertEventDetailResponse,
@@ -198,7 +199,8 @@ const CorrelationEvidenceModalContent: React.FC<CorrelationEvidenceModalContentP
           !isMountedRef.current ||
           activeDataKeyRef.current !== targetKey ||
           activeCorrelationRef.current !== target ||
-          alertReqIdRef.current !== reqId
+          alertReqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }
@@ -264,7 +266,8 @@ const CorrelationEvidenceModalContent: React.FC<CorrelationEvidenceModalContentP
           !isMountedRef.current ||
           activeDataKeyRef.current !== targetKey ||
           activeCorrelationRef.current !== target ||
-          flowReqIdRef.current !== reqId
+          flowReqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }

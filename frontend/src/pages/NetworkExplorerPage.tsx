@@ -1,7 +1,9 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { isAbortError } from '../api/client';
 import { getNeighborhood } from '../api/graph';
 import { listIPs } from '../api/network';
 import type { GraphNeighborhoodResponse, IPAddressResponse } from '../api/types';
+import { formatCompactReadError } from '../utils/apiErrorHelpers';
 import { CytoscapeCanvas } from '../components/graph/CytoscapeCanvas';
 import type { LayoutName, CytoscapeCanvasHandle } from '../components/graph/CytoscapeCanvas';
 import type { CytoscapeEdgeData } from '../components/graph/transformGraphData';
@@ -65,12 +67,26 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
   const [ipTotal, setIpTotal] = useState<number>(0);
   const IP_PAGE_SIZE = 50;
 
+  const isMountedRef = useRef<boolean>(true);
+  const graphReqIdRef = useRef<number>(0);
+  const graphControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      graphReqIdRef.current += 1;
+      graphControllerRef.current?.abort();
+      graphControllerRef.current = null;
+    };
+  }, []);
+
   // Fetch observed IPs when offset changes
   useEffect(() => {
-    let isCancelled = false;
-    listIPs(IP_PAGE_SIZE, ipOffset)
+    const controller = new AbortController();
+    listIPs(IP_PAGE_SIZE, ipOffset, controller.signal)
       .then((res) => {
-        if (!isCancelled) {
+        if (!controller.signal.aborted && isMountedRef.current) {
           setIpList(res.items);
           setIpTotal(res.total);
         }
@@ -79,27 +95,48 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
         // Fallback gracefully
       });
     return () => {
-      isCancelled = true;
+      controller.abort();
     };
   }, [ipOffset]);
 
-  // Execute graph query
+  // Execute graph query (AbortController + request-ID guarded against stale responses/timeouts)
   const handleFetchGraph = useCallback((addressToQuery: string) => {
-    if (!addressToQuery.trim()) return;
+    const trimmed = addressToQuery.trim();
+    if (!trimmed) return;
+
+    graphControllerRef.current?.abort();
+    const controller = new AbortController();
+    graphControllerRef.current = controller;
+    const reqId = ++graphReqIdRef.current;
 
     setLoading(true);
     setError(null);
     setSelectedNode(null);
     setSelectedEdge(null);
 
-    getNeighborhood(addressToQuery.trim(), depth, maxNodes)
+    getNeighborhood(trimmed, depth, maxNodes, controller.signal)
       .then((data) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== graphReqIdRef.current
+        ) {
+          return;
+        }
         setGraphData(data);
         setCenterInput(data.center);
         setLoading(false);
       })
-      .catch((err: Error) => {
-        setError(err.message);
+      .catch((err: unknown) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== graphReqIdRef.current ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        setError(formatCompactReadError(err, 'Failed to query graph neighborhood'));
         setGraphData(null);
         setLoading(false);
       });
@@ -321,13 +358,21 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
               textAlign: 'center',
             }}
           >
-            <div className="warning-banner" style={{ maxWidth: '500px' }}>
+            <div className="warning-banner" role="alert" style={{ maxWidth: '500px' }}>
               <strong>Neighborhood Query Error:</strong>
               <div style={{ marginTop: '0.25rem' }}>{error}</div>
             </div>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: '0.5rem' }}>
               Verify that the address is a valid IPv4/IPv6 address observed in the dataset.
             </p>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => handleFetchGraph(centerInput)}
+              style={{ marginTop: '0.75rem', fontSize: '0.8rem', padding: '0.35rem 0.75rem' }}
+            >
+              Retry Query
+            </button>
           </div>
         ) : graphData && graphData.nodes.length > 0 ? (
           <CytoscapeCanvas

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, Check, Copy, Eye, RefreshCw, Search } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { listFlowObservations } from '../../api/observations';
 import type { FlowObservationTriageItemResponse, SafeCount } from '../../api/types';
 import {
@@ -208,7 +209,8 @@ export const ZeekFlowsView: React.FC<ZeekFlowsViewProps> = ({
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          requestId !== requestIdRef.current
+          requestId !== requestIdRef.current ||
+          isAbortError(err)
         ) {
           return;
         }

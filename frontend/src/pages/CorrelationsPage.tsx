@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Network, Route } from 'lucide-react';
+import { isAbortError } from '../api/client';
 import { listTrafficAlertCorrelations } from '../api/correlations';
 import type { TrafficAlertCorrelationResponse } from '../api/types';
+import { formatCompactReadError } from '../utils/apiErrorHelpers';
 import { PriorityBadge, Tag } from '../components/common/Badge';
 import { Pagination } from '../components/common/Pagination';
 import { Skeleton } from '../components/common/Skeleton';
@@ -65,15 +67,16 @@ export const CorrelationsPage: React.FC<CorrelationsPageProps> = ({
         setError(null);
         setLoading(false);
       })
-      .catch((err: Error) => {
+      .catch((err: unknown) => {
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          requestId !== legacyRequestIdRef.current
+          requestId !== legacyRequestIdRef.current ||
+          isAbortError(err)
         ) {
           return;
         }
-        setError(err.message);
+        setError(formatCompactReadError(err, 'Failed to load legacy traffic-alert correlations'));
         setCorrelations([]);
         setTotal(0);
         setLoading(false);

@@ -1,7 +1,9 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { Copy, Check, Network, Route } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { listAlertFacts, getAlertFact } from '../../api/alerts';
 import type { AlertFactResponse } from '../../api/types';
+import { formatCompactReadError } from '../../utils/apiErrorHelpers';
 import { PriorityBadge, Tag } from '../common/Badge';
 import { Modal } from '../common/Modal';
 import { Pagination } from '../common/Pagination';
@@ -39,10 +41,28 @@ export const LegacyAlertFactsView: React.FC<LegacyAlertFactsViewProps> = ({ onNa
   const [selectedFactKey, setSelectedFactKey] = useState<string | null>(null);
   const [selectedFact, setSelectedFact] = useState<AlertFactResponse | null>(null);
   const [factLoading, setFactLoading] = useState<boolean>(false);
+  const [factError, setFactError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
+
+  const isMountedRef = useRef<boolean>(true);
+  const listReqIdRef = useRef<number>(0);
+  const factReqIdRef = useRef<number>(0);
+  const factControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      listReqIdRef.current += 1;
+      factReqIdRef.current += 1;
+      factControllerRef.current?.abort();
+      factControllerRef.current = null;
+    };
+  }, []);
 
   const loadAlerts = useCallback(
     (signal?: AbortSignal) => {
+      const reqId = ++listReqIdRef.current;
       const prioNum = priority ? Number(priority) : undefined;
       const sidNum = sid ? Number(sid) : undefined;
 
@@ -59,15 +79,22 @@ export const LegacyAlertFactsView: React.FC<LegacyAlertFactsViewProps> = ({ onNa
         signal
       )
         .then((res) => {
-          if (signal?.aborted) return;
+          if (signal?.aborted || !isMountedRef.current || reqId !== listReqIdRef.current) return;
           setAlerts(res.items);
           setTotal(res.total);
           setError(null);
           setLoading(false);
         })
-        .catch((err: Error) => {
-          if (signal?.aborted) return;
-          setError(err.message);
+        .catch((err: unknown) => {
+          if (
+            signal?.aborted ||
+            !isMountedRef.current ||
+            reqId !== listReqIdRef.current ||
+            isAbortError(err)
+          ) {
+            return;
+          }
+          setError(formatCompactReadError(err, 'Failed to load alert facts'));
           setAlerts([]);
           setTotal(0);
           setLoading(false);
@@ -108,18 +135,49 @@ export const LegacyAlertFactsView: React.FC<LegacyAlertFactsViewProps> = ({ onNa
     setOffset(newOffset);
   };
 
+  const handleCloseFactModal = () => {
+    factReqIdRef.current += 1;
+    factControllerRef.current?.abort();
+    factControllerRef.current = null;
+    setSelectedFactKey(null);
+    setFactError(null);
+  };
+
   const handleInspectFact = (factKey: string) => {
+    factControllerRef.current?.abort();
+    const controller = new AbortController();
+    factControllerRef.current = controller;
+    const reqId = ++factReqIdRef.current;
+
     setSelectedFactKey(factKey);
+    setSelectedFact(null);
+    setFactError(null);
     setFactLoading(true);
     setCopiedKey(false);
 
-    getAlertFact(factKey)
+    getAlertFact(factKey, controller.signal)
       .then((res) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== factReqIdRef.current
+        ) {
+          return;
+        }
         setSelectedFact(res);
         setFactLoading(false);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== factReqIdRef.current ||
+          isAbortError(err)
+        ) {
+          return;
+        }
         setSelectedFact(null);
+        setFactError(formatCompactReadError(err, 'Could not load alert fact details.'));
         setFactLoading(false);
       });
   };
@@ -421,7 +479,7 @@ export const LegacyAlertFactsView: React.FC<LegacyAlertFactsViewProps> = ({ onNa
       {/* Alert Fact Detail Modal */}
       <Modal
         isOpen={selectedFactKey !== null}
-        onClose={() => setSelectedFactKey(null)}
+        onClose={handleCloseFactModal}
         title="Alert Fact Details"
         maxWidth="650px"
       >
@@ -599,7 +657,7 @@ export const LegacyAlertFactsView: React.FC<LegacyAlertFactsViewProps> = ({ onNa
             )}
           </div>
         ) : (
-          <div className="warning-banner">Could not load alert fact details.</div>
+          <div className="warning-banner">{factError || 'Could not load alert fact details.'}</div>
         )}
       </Modal>
     </div>

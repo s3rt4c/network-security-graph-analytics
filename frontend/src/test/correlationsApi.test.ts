@@ -60,7 +60,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/v1/correlations/traffic-alerts?limit=25&offset=50');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
   });
 
   it('calls listAlertFlowCorrelations with default pagination and omits unset optional params', async () => {
@@ -116,7 +117,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(parsed.searchParams.get('verification_status')).toBe('verified');
     expect(parsed.searchParams.get('limit')).toBe('20');
     expect(parsed.searchParams.get('offset')).toBe('40');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
   });
 
   it('supports include_unverified=true and verification_status=unverified_incomplete', async () => {
@@ -166,7 +168,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(parsed.searchParams.get('limit')).toBe('10');
     expect(parsed.searchParams.get('offset')).toBe('5');
     expect(parsed.searchParams.has('verification_status')).toBe(false);
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.items).toEqual([]);
     expect(res.total).toBe(0);
   });
@@ -222,5 +225,83 @@ describe('Correlations API Client (V1 & V2)', () => {
     await expect(listAlertFlowCorrelations()).rejects.toMatchObject({
       status: 0,
     });
+  });
+
+  it('propagates caller AbortSignal cancellation and isolates caller signal on internal timeout across all correlation wrappers', async () => {
+    vi.useFakeTimers();
+    try {
+      const wrappers = [
+        (signal: AbortSignal) => listTrafficAlertCorrelations(10, 0, signal),
+        (signal: AbortSignal) => listAlertFlowCorrelations({ limit: 10 }, signal),
+        (signal: AbortSignal) => getAlertFlowCorrelationsForEvent(SAMPLE_EVENT_ID, { limit: 10 }, signal),
+      ];
+
+      for (const invoke of wrappers) {
+        // 1. Caller cancellation propagates to composed fetch signal and classifies as ABORTED
+        const caller = new AbortController();
+        let forwardedSignal: AbortSignal | undefined;
+        globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+          forwardedSignal = init?.signal ?? undefined;
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }) as unknown as typeof fetch;
+
+        const pending = invoke(caller.signal);
+        expect(forwardedSignal).toBeInstanceOf(AbortSignal);
+        expect(forwardedSignal).not.toBe(caller.signal);
+        expect(forwardedSignal?.aborted).toBe(false);
+
+        caller.abort();
+        expect(forwardedSignal?.aborted).toBe(true);
+        await expect(pending).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'ABORTED',
+          isAborted: true,
+          isTimeout: false,
+        });
+
+        // 2. Already-aborted caller signal short-circuits without calling fetch
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const fetchMock = vi.fn();
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        await expect(invoke(preAborted.signal)).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'ABORTED',
+          dispatched: false,
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        // 3. Internal timeout aborts composed signal without aborting caller signal
+        const timeoutCaller = new AbortController();
+        let timeoutForwarded: AbortSignal | undefined;
+        globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+          timeoutForwarded = init?.signal ?? undefined;
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }) as unknown as typeof fetch;
+
+        const timeoutPending = invoke(timeoutCaller.signal);
+        const timeoutAssert = expect(timeoutPending).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'TIMEOUT',
+          isTimeout: true,
+          isAborted: false,
+        });
+        await vi.advanceTimersByTimeAsync(30000);
+        await timeoutAssert;
+        expect(timeoutForwarded?.aborted).toBe(true);
+        expect(timeoutCaller.signal.aborted).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

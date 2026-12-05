@@ -139,7 +139,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.pathname).toBe(`/api/v1/alert-events/${SAMPLE_EVENT_ID}`);
     expect(parsed.searchParams.get('routing_domain_id')).toBe('corp#scope&1');
     expect(init.method).toBeUndefined();
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.timestamp_epoch_decimal).toBe('1795428002.123456789123');
     expect(res.flow_id).toBe('18446744073709551615');
   });
@@ -169,7 +170,8 @@ describe('Observations Detail API Client (V2)', () => {
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(`/api/v1/flow-observations/${SAMPLE_OBS_ID}?routing_domain_id=demo-v2-corp`);
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.start_epoch_decimal).toBe('1795428000.123456789');
     expect(res.orig_bytes).toBe(640);
   });
@@ -254,7 +256,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428065123456789');
     expect(parsed.searchParams.get('limit')).toBe('50');
     expect(parsed.searchParams.get('offset')).toBe('0');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.total).toBe('9007199254740992');
     expect(res.items[0].sid).toBe('9007199254740992');
     expect(res.items[0].has_persisted_correlation).toBe(false);
@@ -385,7 +388,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.searchParams.get('start_epoch_ns')).toBe('1795428180000000000');
     expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428180000000001');
     expect(parsed.searchParams.get('offset')).toBe('9007199254740992');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.total).toBe('9007199254740995');
     expect(res.items[0].has_persisted_correlation).toBe(false);
     expect(res.items[0].start_epoch_decimal).toBe('1795428180.000000001');
@@ -460,5 +464,84 @@ describe('Observations Detail API Client (V2)', () => {
 
     expect(describeFlowTriageListApiError(new ApiError(503, 'down'), {}).status).toBe(503);
     expect(describeFlowTriageListApiError(new ApiError(422, 'bad ip'), {}).canRetry).toBe(false);
+  });
+
+  it('propagates caller AbortSignal cancellation and isolates caller signal on internal timeout across all observation wrappers', async () => {
+    vi.useFakeTimers();
+    try {
+      const wrappers = [
+        (signal: AbortSignal) => getAlertEvent(SAMPLE_EVENT_ID, 'demo-v2-corp', signal),
+        (signal: AbortSignal) => getFlowObservation(SAMPLE_OBS_ID, 'demo-v2-corp', signal),
+        (signal: AbortSignal) => listAlertEvents({ limit: 10 }, signal),
+        (signal: AbortSignal) => listFlowObservations({ limit: 10 }, signal),
+      ];
+
+      for (const invoke of wrappers) {
+        // 1. Caller abort propagates to composed fetch signal and classifies as ABORTED
+        const caller = new AbortController();
+        let forwardedSignal: AbortSignal | undefined;
+        globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+          forwardedSignal = init?.signal ?? undefined;
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }) as unknown as typeof fetch;
+
+        const pending = invoke(caller.signal);
+        expect(forwardedSignal).toBeInstanceOf(AbortSignal);
+        expect(forwardedSignal).not.toBe(caller.signal);
+        expect(forwardedSignal?.aborted).toBe(false);
+
+        caller.abort();
+        expect(forwardedSignal?.aborted).toBe(true);
+        await expect(pending).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'ABORTED',
+          isAborted: true,
+          isTimeout: false,
+        });
+
+        // 2. Already-aborted caller signal prevents fetch invocation
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const fetchMock = vi.fn();
+        globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+        await expect(invoke(preAborted.signal)).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'ABORTED',
+          dispatched: false,
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+
+        // 3. Internal timeout aborts composed signal without mutating caller signal
+        const timeoutCaller = new AbortController();
+        let timeoutForwarded: AbortSignal | undefined;
+        globalThis.fetch = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+          timeoutForwarded = init?.signal ?? undefined;
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }) as unknown as typeof fetch;
+
+        const timeoutPending = invoke(timeoutCaller.signal);
+        const timeoutAssert = expect(timeoutPending).rejects.toMatchObject({
+          name: 'ApiError',
+          kind: 'TIMEOUT',
+          isTimeout: true,
+          isAborted: false,
+        });
+        await vi.advanceTimersByTimeAsync(30000);
+        await timeoutAssert;
+        expect(timeoutForwarded?.aborted).toBe(true);
+        expect(timeoutCaller.signal.aborted).toBe(false);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

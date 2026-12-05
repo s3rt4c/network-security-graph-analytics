@@ -523,3 +523,14 @@ All timeout environment variables accept strict unsigned finite decimals (`^[0-9
 | `503 Service Unavailable` | `"Database authentication failure"` | `AuthError`. |
 | `503 Service Unavailable` | `"Database service unavailable"` | `ConnectionError`, `ServiceUnavailable`, or `IncompleteCommit` (note: on `IncompleteCommit`, the server logs commit uncertainty without claiming rollback or commit; verify database state before retrying destructive imports). |
 | `500 Internal Server Error` | `"Internal server error"` | Unrelated `ClientError` (e.g. Cypher syntax/constraint errors — never misclassified as `504` or `503`), `DatabaseError`, and unhandled exceptions. No raw Cypher, Bolt URIs, credentials, or stack traces are exposed. |
+
+---
+
+## Frontend Request Deadlines & Error Handling (Phase 5D.1B)
+
+- **Build-Time Frontend Timeout Variables:**
+  - `VITE_API_TIMEOUT_MS` (default: `30000` ms) governs standard interactive reads (`GET` endpoints including `/health`, `/ready`, and `/api/v1/import/status`).
+  - `VITE_IMPORT_TIMEOUT_MS` (default: `120000` ms) governs multipart upload endpoints (`POST /api/v1/import/validate` and `POST /api/v1/import`).
+  - Accepted format: strict base-10 positive integer milliseconds in `[100, 3600000]`. Vite statically inlines `VITE_*` values at build/dev startup without build-time validation; invalid, empty, zero, negative, float, scientific-notation, or overflow values throw `ApiConfigError` fail-fast at browser module initialization (`frontend/src/api/client.ts`) rather than silently disabling deadlines. Never store backend secrets in `VITE_*` variables.
+- **Client vs. Server Timeout Boundaries:** Client deadlines cover waiting for response headers and reading response bodies (synchronous `JSON.parse()` cannot be preempted by a JS timer). A client timeout or `AbortController` cancellation stops browser waiting only and does **not** guarantee cancellation or rollback of a synchronous FastAPI/Neo4j transaction, nor does a proxy `HTTP 504` or generic `HTTP 503` prove rollback of a destructive import.
+- **No Automatic Frontend Retries:** Interactive read views rely on explicit user-triggered Retry/Refresh actions (no automatic HTTP retry storms), periodic health checks do not overlap while in flight, and destructive `POST /api/v1/import` calls are never auto-retried and enforce explicit uncertain-outcome verification before resubmission (see [IMPORT_SECURITY.md](IMPORT_SECURITY.md) and [frontend/README.md](../frontend/README.md)).
