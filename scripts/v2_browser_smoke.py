@@ -1636,7 +1636,7 @@ def _run_intercepted_resilience_browser_checks(
             cancel_page = browser.new_page(viewport={"width": 1280, "height": 800})
             cancel_page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
             cancel_page.add_init_script(
-                f"""() => {{
+                f"""(() => {{
                     window.__delayedBranchStarted = false;
                     window.__delayedBranchAborted = false;
                     const origFetch = window.fetch.bind(window);
@@ -1681,7 +1681,7 @@ def _run_intercepted_resilience_browser_checks(
                         }}
                         return origFetch(input, init);
                     }};
-                }}"""
+                }})();"""
             )
             cancel_page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
             cancel_page.get_by_role("button", name="Open Suricata Events").click()
