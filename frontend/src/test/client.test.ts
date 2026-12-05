@@ -657,4 +657,190 @@ describe('HTTP API Client', () => {
       expect((impInit.headers as Record<string, string>)['Content-Type']).toBeUndefined();
     });
   });
+
+  // --- Independent Security Review Regression Tests (Phase 5D.1B-R) ---
+
+  describe('Allowlisted sanitization, FastAPI array validation, and post-header abort races', () => {
+    it.each([
+      ['internal HTTP URL on 422', 422, { detail: 'Invalid routing_domain_id http://10.0.0.15:8000/internal' }, 'http://10.0.0.15'],
+      ['PostgreSQL URI on 404', 404, { detail: 'postgresql://admin:pw@10.0.0.5/db not found' }, 'postgresql://'],
+      ['Cypher CALL db on 422', 422, { detail: 'CALL db.labels() YIELD label RETURN label' }, 'CALL db.labels'],
+      ['Cypher MATCH path= on 422', 422, { detail: 'MATCH p = shortestPath((a)-[*]-(b)) RETURN p' }, 'shortestPath'],
+      ['single-line stack trace on 422', 422, { detail: 'at com.neo4j.Driver.connect(Driver.java:123)' }, 'Driver.java'],
+      ['raw OperationalError on 422', 422, { detail: 'OperationalError: could not connect to 10.1.2.3' }, 'OperationalError'],
+      ['HTTP Basic credential on 403', 403, { detail: 'Basic YWRtaW46c2VjcmV0' }, 'YWRtaW46'],
+      ['JWT token on 401', 401, { detail: 'Invalid token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig' }, 'eyJhbGci'],
+      ['filesystem path on 422', 422, { detail: 'Invalid routing_domain_id /etc/neo4j/neo4j.conf' }, '/etc/neo4j'],
+      ['HTML entity tag on 422', 422, { detail: '&lt;script&gt;alert(1)&lt;/script&gt;' }, '&lt;script&gt;'],
+      ['arbitrary proxy 400 text', 400, { detail: 'Upstream WAF custom block reason 9912' }, 'Upstream WAF'],
+      ['arbitrary proxy 403 text', 403, { detail: 'Cloudflare WAF denied request from 10.0.0.5' }, 'Cloudflare WAF'],
+      ['unknown structured 409 object', 409, { detail: { code: 'DB_DEADLOCK', message: 'Internal lock on shard-3' } }, 'shard-3'],
+      ['empty JSON object on 403', 403, {}, 'nonexistent-check'],
+      ['non-detail JSON object on 422', 422, { error: 'proxy validation error' }, 'proxy validation'],
+    ])(
+      'rejects and sanitizes unsafe or non-contract HTTP detail (%s) with isJsonDetail=false',
+      async (_label, status, body, forbiddenSubstr) => {
+        globalThis.fetch = vi.fn().mockResolvedValueOnce(
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ) as unknown as typeof fetch;
+
+        try {
+          await request('/api/v1/test');
+          expect.unreachable('Expected ApiError');
+        } catch (err) {
+          const apiErr = err as ApiError;
+          expect(apiErr).toBeInstanceOf(ApiError);
+          expect(apiErr.status).toBe(status);
+          expect(apiErr.kind).toBe('HTTP');
+          expect(apiErr.isJsonDetail).toBe(false);
+          expect(apiErr.detail).not.toContain(forbiddenSubstr);
+        }
+      }
+    );
+
+    it('strictly validates FastAPI 422 error arrays without leaking input/ctx or accepting bogus objects', async () => {
+      // Valid FastAPI array with sensitive input/ctx properties -> extracts ONLY safe msg
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: [
+              {
+                loc: ['query', 'limit'],
+                msg: 'Input should be less than or equal to 200',
+                type: 'less_than_equal',
+                input: 'SUPER_SECRET_INPUT_VALUE',
+                ctx: { internal_trace: 'secret_ctx_value' },
+              },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        )
+      ) as unknown as typeof fetch;
+
+      try {
+        await request('/api/v1/alert-events');
+        expect.unreachable('Expected 422 ApiError');
+      } catch (err) {
+        const apiErr = err as ApiError;
+        expect(apiErr.status).toBe(422);
+        expect(apiErr.isJsonDetail).toBe(true);
+        expect(apiErr.isValidationErrorArray).toBe(true);
+        expect(apiErr.detail).toBe('Input should be less than or equal to 200');
+        expect(apiErr.detail).not.toContain('SUPER_SECRET_INPUT_VALUE');
+        expect(apiErr.detail).not.toContain('secret_ctx_value');
+      }
+
+      // Bogus non-FastAPI array -> fails closed with isJsonDetail=false (never fabricates 'Validation error')
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: [{ foo: 'bar' }] }), {
+          status: 422,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      ) as unknown as typeof fetch;
+
+      await expect(request('/api/v1/alert-events')).rejects.toMatchObject({
+        status: 422,
+        isJsonDetail: false,
+        isValidationErrorArray: false,
+      });
+
+      // Mixed array with unsafe/Pydantic repr diagnostic -> fails closed
+      globalThis.fetch = vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: [
+              { loc: ['query', 'x'], msg: 'Field required' },
+              { loc: ['query', 'y'], msg: "Value error, bad token got 'secret123'" },
+            ],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        )
+      ) as unknown as typeof fetch;
+
+      try {
+        await request('/api/v1/alert-events');
+        expect.unreachable('Expected 422 ApiError');
+      } catch (err) {
+        const apiErr = err as ApiError;
+        expect(apiErr.isJsonDetail).toBe(false);
+        expect(apiErr.detail).not.toContain('secret123');
+      }
+    });
+
+    it('sanitizes transport errors containing internal host/port details', async () => {
+      globalThis.fetch = vi.fn().mockRejectedValueOnce(
+        new TypeError('connect ECONNREFUSED 10.20.30.40:8000')
+      ) as unknown as typeof fetch;
+
+      try {
+        await request('/health');
+        expect.unreachable('Expected NETWORK ApiError');
+      } catch (err) {
+        const apiErr = err as ApiError;
+        expect(apiErr.kind).toBe('NETWORK');
+        expect(apiErr.detail).toBe('Network failure');
+        expect(apiErr.message).not.toContain('10.20.30.40');
+        expect(apiErr.message).not.toContain('ECONNREFUSED');
+      }
+    });
+
+    it('marks pre-dispatch abort as dispatched=false and enforces post-header abort on HTTP 204 and stalled error bodies', async () => {
+      vi.useFakeTimers();
+
+      // 1. Pre-dispatch already-aborted signal -> dispatched === false
+      const preAborted = new AbortController();
+      preAborted.abort();
+      globalThis.fetch = vi.fn() as unknown as typeof fetch;
+      await expect(request('/api/v1/import', { signal: preAborted.signal })).rejects.toMatchObject({
+        kind: 'ABORTED',
+        dispatched: false,
+      });
+
+      // 2. HTTP 204 resolving right as caller aborts in same tick -> throws ABORTED, never returns undefined
+      const raceCaller = new AbortController();
+      const cancelSpy = vi.fn().mockResolvedValue(undefined);
+      let resolve204!: (resp: unknown) => void;
+      globalThis.fetch = vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolve204 = resolve;
+          })
+      ) as unknown as typeof fetch;
+
+      const p204 = request('/api/v1/empty', { signal: raceCaller.signal, timeoutMs: 5000 });
+      resolve204({
+        ok: true,
+        status: 204,
+        body: { locked: false, cancel: cancelSpy },
+      });
+      raceCaller.abort();
+
+      await expect(p204).rejects.toMatchObject({
+        kind: 'ABORTED',
+        isAborted: true,
+        dispatched: true,
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Stalled error response body (HTTP 503 headers received, body hangs) -> bounded by single deadline
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => new Promise<string>(() => {}),
+      }) as unknown as typeof fetch;
+
+      const stalledErrBody = request('/api/v1/stalled-err', { timeoutMs: 750 });
+      const errBodyAssert = expect(stalledErrBody).rejects.toMatchObject({
+        kind: 'TIMEOUT',
+        isTimeout: true,
+        timeoutMs: 750,
+      });
+      await vi.advanceTimersByTimeAsync(750);
+      await errBodyAssert;
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
 });

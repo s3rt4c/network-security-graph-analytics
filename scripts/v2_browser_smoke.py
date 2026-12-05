@@ -1578,12 +1578,13 @@ def _run_intercepted_resilience_browser_checks(
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
 
-            fail_alert_events_503 = {"active": True}
-            fail_flow_obs_504 = {"active": True}
+            fail_alert_events_503 = {"active": True, "delivered": 0}
+            fail_flow_obs_504 = {"active": True, "delivered": 0}
 
             def _intercept_503_while_active(route) -> None:
                 qs = parse_qs(urlparse(route.request.url).query)
                 if fail_alert_events_503["active"] and qs.get("limit") == ["50"]:
+                    fail_alert_events_503["delivered"] += 1
                     route.fulfill(
                         status=503,
                         content_type="application/json",
@@ -1595,6 +1596,7 @@ def _run_intercepted_resilience_browser_checks(
             def _intercept_504_html_while_active(route) -> None:
                 qs = parse_qs(urlparse(route.request.url).query)
                 if fail_flow_obs_504["active"] and qs.get("limit") == ["50"]:
+                    fail_flow_obs_504["delivered"] += 1
                     route.fulfill(
                         status=504,
                         content_type="text/html",
@@ -1611,8 +1613,17 @@ def _run_intercepted_resilience_browser_checks(
             page.get_by_text("Database Service Temporarily Unavailable (HTTP 503)").wait_for(
                 timeout=10000
             )
+            assert fail_alert_events_503["delivered"] >= 1, (
+                "Expected intercepted HTTP 503 to be delivered before Suricata retry"
+            )
             fail_alert_events_503["active"] = False
-            page.get_by_role("button", name="Retry loading Suricata AlertEvents").click()
+            with page.expect_response(
+                lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                and parse_qs(urlparse(r.url).query).get("limit") == ["50"],
+                timeout=10000,
+            ) as suri_retry_resp:
+                page.get_by_role("button", name="Retry loading Suricata AlertEvents").click()
+            assert suri_retry_resp.value.status == 200
             page.get_by_role("table", name="Suricata AlertEvents").get_by_text(
                 "SYNTHETIC Demo Strong Match TLS Observation"
             ).wait_for(timeout=10000)
@@ -1621,11 +1632,20 @@ def _run_intercepted_resilience_browser_checks(
             page.route("**/api/v1/flow-observations?*", _intercept_504_html_while_active)
             page.get_by_role("tab", name="Zeek Flows").click()
             page.get_by_text("Gateway Timeout (HTTP 504)").wait_for(timeout=10000)
+            assert fail_flow_obs_504["delivered"] >= 1, (
+                "Expected intercepted HTTP 504 HTML to be delivered before Zeek retry"
+            )
             assert "nginx/1.25" not in page.inner_text("body"), (
                 "Raw proxy HTML detail leaked into UI on HTTP 504"
             )
             fail_flow_obs_504["active"] = False
-            page.get_by_role("button", name="Retry loading Zeek FlowObservations").click()
+            with page.expect_response(
+                lambda r: urlparse(r.url).path == "/api/v1/flow-observations"
+                and parse_qs(urlparse(r.url).query).get("limit") == ["50"],
+                timeout=10000,
+            ) as zeek_retry_resp:
+                page.get_by_role("button", name="Retry loading Zeek FlowObservations").click()
+            assert zeek_retry_resp.value.status == 200
             page.get_by_role("table", name="Zeek FlowObservations").get_by_text(
                 "CDemoCorpStrong01"
             ).wait_for(timeout=10000)
@@ -1639,13 +1659,17 @@ def _run_intercepted_resilience_browser_checks(
                 f"""(() => {{
                     window.__delayedBranchStarted = false;
                     window.__delayedBranchAborted = false;
+                    window.__delayedBranchResolved = false;
+                    window.__delayedBranchSignalWasActive = false;
                     const origFetch = window.fetch.bind(window);
                     window.fetch = (input, init) => {{
                         const url = typeof input === 'string' ? input : input.url;
                         if (url.includes('/api/v1/alert-events') && url.includes('routing_domain_id={branch_domain}')) {{
                             window.__delayedBranchStarted = true;
+                            window.__delayedBranchSignalWasActive = Boolean(init && init.signal && !init.signal.aborted);
                             return new Promise((resolve, reject) => {{
                                 const timer = setTimeout(() => {{
+                                    window.__delayedBranchResolved = true;
                                     resolve(new Response(JSON.stringify({{
                                         items: [{{
                                             event_id: 'f'.repeat(64),
@@ -1694,6 +1718,12 @@ def _run_intercepted_resilience_browser_checks(
             cancel_page.get_by_role("textbox", name="RoutingDomain").fill(branch_domain)
             cancel_page.get_by_role("button", name="Apply Filters").click()
             cancel_page.wait_for_function("() => window.__delayedBranchStarted === true", timeout=5000)
+            assert cancel_page.evaluate("() => window.__delayedBranchSignalWasActive") is True, (
+                "Expected delayed GET request to receive an active non-aborted AbortSignal"
+            )
+            assert cancel_page.evaluate("() => window.__delayedBranchResolved") is False, (
+                "Expected delayed GET request to still be pending before filter-change supersession"
+            )
 
             cancel_page.get_by_role("textbox", name="RoutingDomain").fill(corp_domain)
             with cancel_page.expect_response(
@@ -1706,6 +1736,9 @@ def _run_intercepted_resilience_browser_checks(
 
             assert cancel_page.evaluate("() => window.__delayedBranchAborted") is True, (
                 "Expected filter change to abort in-flight delayed GET via AbortController"
+            )
+            assert cancel_page.evaluate("() => window.__delayedBranchResolved") is False, (
+                "Expected aborted delayed GET never to resolve its stale timer response"
             )
             cancel_table.get_by_text("SYNTHETIC Demo Strong Match TLS Observation").wait_for(
                 timeout=10000
@@ -1736,6 +1769,7 @@ def _run_intercepted_resilience_browser_checks(
                     )
                     return
                 if path == "/api/v1/import/validate":
+                    assert route.request.method.upper() == "POST"
                     route.fulfill(
                         status=200,
                         content_type="application/json",
@@ -1769,6 +1803,7 @@ def _run_intercepted_resilience_browser_checks(
                     )
                     return
                 if path == "/api/v1/import":
+                    assert route.request.method.upper() == "POST"
                     intercepted_import_posts["count"] += 1
                     route.fulfill(
                         status=504,
@@ -1807,6 +1842,14 @@ def _run_intercepted_resilience_browser_checks(
             assert ack_box.is_disabled() is True
             assert import_page.get_by_role("button", name="Import & Analyze").is_disabled() is True
 
+            # Verify minimal same-tab sessionStorage marker holds zero filenames/telemetry/secrets
+            stored_marker_raw = import_page.evaluate(
+                "() => window.sessionStorage.getItem('nsga.uncertainImport.v1')"
+            )
+            assert stored_marker_raw is not None
+            assert "synthetic.tsv" not in stored_marker_raw
+            assert "192.0.2.10" not in stored_marker_raw
+
             # Exercise real read-only workspace inspection without falsely marking commit/rollback
             import_page.get_by_test_id("inspect-workspace-state-btn").click()
             snapshot_box = import_page.get_by_test_id("workspace-inspection-snapshot")
@@ -1815,9 +1858,15 @@ def _run_intercepted_resilience_browser_checks(
             snapshot_box.get_by_text("9", exact=True).wait_for(timeout=10000)
             assert uncertainty_panel.is_visible() is True
 
-            # Explicit operator unlock still requires fresh destructive confirmation checkbox
+            # Explicit operator unlock clears marker and still requires fresh destructive confirmation checkbox
             import_page.get_by_test_id("acknowledge-uncertainty-btn").click()
             uncertainty_panel.wait_for(state="detached", timeout=10000)
+            assert (
+                import_page.evaluate(
+                    "() => window.sessionStorage.getItem('nsga.uncertainImport.v1')"
+                )
+                is None
+            )
             assert ack_box.is_checked() is False
             assert ack_box.is_disabled() is False
             assert import_page.get_by_role("button", name="Import & Analyze").is_disabled() is True

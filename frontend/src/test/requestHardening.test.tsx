@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { App, type NavigationContext } from '../App';
@@ -5,10 +6,15 @@ import type { ActiveView } from '../components/layout/Header';
 import { AlertExplorerPage } from '../pages/AlertExplorerPage';
 import { ImportDataPage } from '../pages/ImportDataPage';
 import { NetworkExplorerPage } from '../pages/NetworkExplorerPage';
+import { OverviewPage } from '../pages/OverviewPage';
 import {
   DEFAULT_API_TIMEOUT_MS,
   DEFAULT_IMPORT_TIMEOUT_MS,
 } from '../api/client';
+import {
+  UNCERTAIN_IMPORT_STORAGE_KEY,
+  readUncertainImportMarker,
+} from '../utils/apiErrorHelpers';
 import type {
   ImportStatusResponse,
   ImportValidationResponse,
@@ -69,11 +75,13 @@ describe('Phase 5D.1B Component Request Hardening & Uncertainty Regression Tests
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    window.sessionStorage.clear();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     globalThis.fetch = originalFetch;
+    window.sessionStorage.clear();
   });
 
   // --- Read Timeout, HTTP 503/504, Retry, Cancellation, Stale Race & Malformed Guards ---
@@ -313,11 +321,72 @@ describe('Phase 5D.1B Component Request Hardening & Uncertainty Regression Tests
     });
     expect(healthCalls).toBe(1);
 
+    // At t=45s, trigger a manual retry so a check is actively in flight across the t=60s poll tick
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(30000);
+      await vi.advanceTimersByTimeAsync(15000);
+    });
+    const retryBtn = screen.getByRole('button', { name: /retry connection/i });
+    fireEvent.click(retryBtn);
+    expect(healthCalls).toBe(2);
+
+    // Advance 15s to t=60s while manual check #2 is STILL in flight -> periodic poll MUST skip!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15000);
     });
     expect(healthCalls).toBe(2);
 
+    // Advance 60s past timeout of check #2 to t=120s -> next periodic poll runs cleanly
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60000);
+    });
+    expect(healthCalls).toBe(3);
+
+    unmount();
+  });
+
+  it('handles React StrictMode double-mount and null health/ready payloads cleanly in App.tsx', async () => {
+    let healthAttempts = 0;
+    globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes('/health')) {
+        healthAttempts += 1;
+        if (init?.signal?.aborted) {
+          return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        return Promise.resolve(
+          new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        );
+      }
+      if (url.includes('/ready')) {
+        return Promise.resolve(
+          new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ items: [], total: 0, limit: 1, offset: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    }) as unknown as typeof fetch;
+
+    const { unmount } = render(
+      <StrictMode>
+        <App />
+      </StrictMode>
+    );
+
+    // Null /ready payload safely transitions to DB error banner without uncaught TypeError
+    expect(await screen.findByText(/Neo4j Database Unavailable \(HTTP 503\)/i)).toBeInTheDocument();
+    expect(healthAttempts).toBeGreaterThanOrEqual(2);
+
+    // Retry button is enabled (healthInFlightRef was NOT left stuck by StrictMode cleanup)
+    const retryBtn = screen.getByRole('button', { name: /retry connection/i });
+    expect(retryBtn).not.toBeDisabled();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(healthAttempts).toBeGreaterThanOrEqual(3);
+    });
     unmount();
   });
 
@@ -664,5 +733,528 @@ describe('Phase 5D.1B Component Request Hardening & Uncertainty Regression Tests
     } finally {
       window.scrollTo = originalScrollTo;
     }
+  });
+
+  // --- Phase 5D.1B-R Independent Review Hardening Regression Tests ---
+
+  it('enforces App-level import ownership across navigation, blocks concurrent POSTs and premature acknowledgement while in flight, and recovers after late failure', async () => {
+    const originalScrollTo = window.scrollTo;
+    window.scrollTo = vi.fn();
+
+    let importPostCount = 0;
+    let rejectFirstImport: ((err: unknown) => void) | null = null;
+
+    try {
+      globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+        if (url.includes('/health')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ok', app: 'neo4j_project' }),
+          });
+        }
+        if (url.includes('/ready')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ready', database: 'connected' }),
+          });
+        }
+        if (url.includes('/api/v1/import/status')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_STATUS_ENABLED) });
+        }
+        if (url.includes('/api/v1/import/validate')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_VALIDATION_VALID) });
+        }
+        if (url.endsWith('/api/v1/import')) {
+          importPostCount += 1;
+          if (importPostCount === 1) {
+            return new Promise((_resolve, reject) => {
+              rejectFirstImport = reject;
+            });
+          }
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_RESULT_VALID) });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+        });
+      }) as unknown as typeof fetch;
+
+      render(<App />);
+
+      // 1. Navigate to Import Data, validate, and start destructive import #1
+      fireEvent.click(screen.getByRole('button', { name: /import data/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Network Traffic')).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId('traffic-file-input'), {
+        target: { files: [new File(['tsv'], 'traffic.tsv')] },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-acknowledge-checkbox')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+      fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+      expect(importPostCount).toBe(1);
+
+      // 2. Leave ImportDataPage before import #1 settles
+      fireEvent.click(screen.getByRole('button', { name: 'Overview' }));
+      const banner = await screen.findByTestId('app-uncertain-import-banner');
+      expect(within(banner).getByText(/Import in progress — outcome unknown:/i)).toBeInTheDocument();
+
+      // 3. Return to ImportDataPage while import #1 is STILL in flight
+      fireEvent.click(screen.getByRole('button', { name: /Return to Import Data/i }));
+      expect(await screen.findByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+      expect(screen.getByTestId('import-still-in-flight-notice')).toBeInTheDocument();
+
+      // 4. Operator CANNOT acknowledge or dispatch a duplicate POST while op #1 is observable in flight
+      const ackBtn = screen.getByTestId('acknowledge-uncertainty-btn');
+      expect(ackBtn).toBeDisabled();
+      expect(screen.getByTestId('traffic-file-input')).toBeDisabled();
+      fireEvent.click(ackBtn);
+      expect(screen.getByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+      expect(importPostCount).toBe(1);
+
+      // 5. Original request rejects late -> in-flight notice clears, acknowledgement unlocks
+      await act(async () => {
+        rejectFirstImport?.(new TypeError('Failed to fetch'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('import-still-in-flight-notice')).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+      expect(screen.getByTestId('acknowledge-uncertainty-btn')).not.toBeDisabled();
+
+      // 6. Explicit acknowledgement + fresh file validation & confirmation -> import #2 succeeds
+      fireEvent.click(screen.getByTestId('acknowledge-uncertainty-btn'));
+      expect(screen.queryByTestId('import-uncertain-outcome-panel')).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId('traffic-file-input'), {
+        target: { files: [new File(['tsv'], 'traffic.tsv')] },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-acknowledge-checkbox')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+      fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+
+      expect(await screen.findByText('Analysis Imported Successfully')).toBeInTheDocument();
+      expect(importPostCount).toBe(2);
+      expect(window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY)).toBeNull();
+    } finally {
+      window.scrollTo = originalScrollTo;
+    }
+  });
+
+  it('keeps uncertainty visible when an import interrupted by navigation resolves late with HTTP 200', async () => {
+    const originalScrollTo = window.scrollTo;
+    window.scrollTo = vi.fn();
+    let resolveFirstImport: ((res: unknown) => void) | null = null;
+
+    try {
+      globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+        if (url.includes('/health')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ok', app: 'neo4j_project' }),
+          });
+        }
+        if (url.includes('/ready')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ready', database: 'connected' }),
+          });
+        }
+        if (url.includes('/api/v1/import/status')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_STATUS_ENABLED) });
+        }
+        if (url.includes('/api/v1/import/validate')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_VALIDATION_VALID) });
+        }
+        if (url.endsWith('/api/v1/import')) {
+          return new Promise((resolve) => {
+            resolveFirstImport = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+        });
+      }) as unknown as typeof fetch;
+
+      render(<App />);
+
+      fireEvent.click(screen.getByRole('button', { name: /import data/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Network Traffic')).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByTestId('traffic-file-input'), {
+        target: { files: [new File(['tsv'], 'traffic.tsv')] },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-acknowledge-checkbox')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+      fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+
+      // Navigate away, then return before settlement
+      fireEvent.click(screen.getByRole('button', { name: 'Overview' }));
+      expect(await screen.findByTestId('app-uncertain-import-banner')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /Return to Import Data/i }));
+      expect(await screen.findByTestId('import-still-in-flight-notice')).toBeInTheDocument();
+
+      // Original import resolves late with HTTP 200 -> uncertainty MUST remain until explicitly acknowledged
+      await act(async () => {
+        resolveFirstImport?.({ ok: true, json: () => Promise.resolve(MOCK_RESULT_VALID) });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('import-still-in-flight-notice')).not.toBeInTheDocument();
+      });
+      const panel = screen.getByTestId('import-uncertain-outcome-panel');
+      expect(within(panel).getByText(/late HTTP 200 response after navigation/i)).toBeInTheDocument();
+      expect(screen.getByTestId('acknowledge-uncertainty-btn')).not.toBeDisabled();
+    } finally {
+      window.scrollTo = originalScrollTo;
+    }
+  });
+
+  it.each([
+    [
+      'non-contract proxy 403 JSON',
+      () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ detail: 'Blocked by edge WAF rule 942100' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ),
+    ],
+    [
+      'non-contract proxy 409 JSON',
+      () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ detail: 'Upstream resource conflict' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ),
+    ],
+    [
+      'empty 413 JSON object',
+      () =>
+        Promise.resolve(
+          new Response(JSON.stringify({}), {
+            status: 413,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ),
+    ],
+    [
+      'malformed 422 validation array',
+      () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ detail: [{ unexpected: true }] }), {
+            status: 422,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ),
+    ],
+    [
+      'HTTP 200 with workspace_replaced=false',
+      () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({ ...MOCK_RESULT_VALID, workspace_replaced: false }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          )
+        ),
+    ],
+  ])(
+    'conservatively treats %s as uncertain outcome rather than known_rejected or success',
+    async (_label, responseFactory) => {
+      const { unmount } = await renderValidatedImportPage((url) => {
+        if (url.endsWith('/api/v1/import')) {
+          return responseFactory();
+        }
+        return Promise.reject(new Error(`Unexpected url ${url}`));
+      });
+
+      fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+      fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+
+      expect(await screen.findByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+      expect(screen.queryByText('Analysis Imported Successfully')).not.toBeInTheDocument();
+      unmount();
+    }
+  );
+
+  it('classifies documented backend HTTP 409 lock contention as known_rejected without uncertain panel', async () => {
+    const { unmount } = await renderValidatedImportPage((url) => {
+      if (url.endsWith('/api/v1/import')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ detail: 'Another data import is already in progress.' }),
+            {
+              status: 409,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          )
+        );
+      }
+      return Promise.reject(new Error(`Unexpected url ${url}`));
+    });
+
+    fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+
+    expect(
+      await screen.findByText(/Another data import is already in progress\./i)
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('import-uncertain-outcome-panel')).not.toBeInTheDocument();
+    unmount();
+  });
+
+  it('rejects malformed validation payload without crashing React and reports partial inspection read errors honestly', async () => {
+    let phase: 'bad_validate' | 'uncertain_and_partial_inspect' = 'bad_validate';
+
+    globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/api/v1/import/status')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_STATUS_ENABLED) });
+      }
+      if (url.endsWith('/api/v1/import/validate')) {
+        if (phase === 'bad_validate') {
+          // Malformed nested FileValidationResult (missing sample_errors array and warning_counts)
+          return Promise.resolve({
+            ok: true,
+            json: () =>
+              Promise.resolve({
+                valid: true,
+                can_import: true,
+                message: 'ok',
+                traffic: { provided: true },
+                alerts: { provided: false },
+              }),
+          });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_VALIDATION_VALID) });
+      }
+      if (url.endsWith('/api/v1/import')) {
+        return Promise.reject(new TypeError('Failed to fetch'));
+      }
+      if (url.includes('/api/v1/network/analytics/summary')) {
+        return Promise.resolve(
+          new Response('<html><body>503 Service Unavailable</body></html>', {
+            status: 503,
+            headers: { 'Content-Type': 'text/html' },
+          })
+        );
+      }
+      if (url.includes('/api/v1/alerts')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(null) });
+      }
+      if (
+        url.includes('/api/v1/alert-events') ||
+        url.includes('/api/v1/flow-observations')
+      ) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 5, limit: 1, offset: 0 }),
+        });
+      }
+      return Promise.reject(new Error(`Unexpected URL ${url}`));
+    }) as unknown as typeof fetch;
+
+    render(<ImportDataPage />);
+    await waitFor(() => {
+      expect(screen.getByText('Network Traffic')).toBeInTheDocument();
+    });
+
+    // 1. Malformed validation response shows error instead of crashing during render
+    fireEvent.change(screen.getByTestId('traffic-file-input'), {
+      target: { files: [new File(['tsv'], 'traffic.tsv')] },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+    expect(
+      await screen.findByText(/Validation received an unexpected or malformed response/i)
+    ).toBeInTheDocument();
+
+    // 2. Valid validation -> transport failure on import -> partial workspace inspection errors visible
+    phase = 'uncertain_and_partial_inspect';
+    fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('replace-acknowledge-checkbox')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+    expect(await screen.findByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('inspect-workspace-state-btn'));
+    const snapshot = await screen.findByTestId('workspace-inspection-snapshot');
+    expect(within(snapshot).getByText(/Traffic analytics summary:/i)).toBeInTheDocument();
+    expect(
+      within(snapshot).getByText(/Legacy AlertFacts: Received an unexpected or malformed response\./i)
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('import-uncertain-outcome-panel')).toBeInTheDocument();
+  });
+
+  it('persists minimal non-sensitive uncertain import marker across same-tab reloads and rejects corrupted/stale markers safely', async () => {
+    const originalScrollTo = window.scrollTo;
+    window.scrollTo = vi.fn();
+
+    try {
+      globalThis.fetch = vi.fn().mockImplementation((url: string) => {
+        if (url.includes('/health')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ok', app: 'neo4j_project' }),
+          });
+        }
+        if (url.includes('/ready')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ status: 'ready', database: 'connected' }),
+          });
+        }
+        if (url.includes('/api/v1/import/status')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_STATUS_ENABLED) });
+        }
+        if (url.includes('/api/v1/import/validate')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(MOCK_VALIDATION_VALID) });
+        }
+        if (url.endsWith('/api/v1/import')) {
+          return new Promise(() => {});
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 }),
+        });
+      }) as unknown as typeof fetch;
+
+      const { unmount } = render(<App />);
+
+      fireEvent.click(screen.getByRole('button', { name: /import data/i }));
+      await waitFor(() => {
+        expect(screen.getByText('Network Traffic')).toBeInTheDocument();
+      });
+
+      const sensitiveFilename = 'corp-secret-10.99.88.77-dump.tsv';
+      fireEvent.change(screen.getByTestId('traffic-file-input'), {
+        target: { files: [new File(['src\tdst\n10.99.88.77\t192.0.2.1'], sensitiveFilename)] },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /validate files/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-acknowledge-checkbox')).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByTestId('replace-acknowledge-checkbox'));
+      fireEvent.click(screen.getByRole('button', { name: /import & analyze/i }));
+
+      // Verify marker exists and contains ZERO filename, IP, file payload, or raw exception strings
+      const rawMarker = window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY);
+      expect(rawMarker).not.toBeNull();
+      expect(rawMarker).not.toContain(sensitiveFilename);
+      expect(rawMarker).not.toContain('10.99.88.77');
+      const parsed = JSON.parse(rawMarker!);
+      expect(parsed).toMatchObject({
+        version: 1,
+        state: 'in_flight',
+        trafficSelected: true,
+        alertsSelected: false,
+      });
+
+      // Simulate accidental same-tab page reload (unmount + remount App)
+      unmount();
+      const remounted = render(<App />);
+
+      // Hydrated uncertainty reminder appears immediately on Overview
+      expect(await screen.findByTestId('app-uncertain-import-banner')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Return to Import Data/i }));
+      const panel = await screen.findByTestId('import-uncertain-outcome-panel');
+      expect(
+        within(panel).getByText(/Page was reloaded while a destructive workspace import/i)
+      ).toBeInTheDocument();
+
+      // Explicit acknowledgement clears the marker
+      fireEvent.click(screen.getByTestId('acknowledge-uncertainty-btn'));
+      expect(window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY)).toBeNull();
+      remounted.unmount();
+
+      // Corrupted, wrong-version, and stale (>24h) markers are rejected & cleaned up safely
+      window.sessionStorage.setItem(UNCERTAIN_IMPORT_STORAGE_KEY, '{not-json');
+      expect(readUncertainImportMarker()).toBeNull();
+      expect(window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY)).toBeNull();
+
+      window.sessionStorage.setItem(
+        UNCERTAIN_IMPORT_STORAGE_KEY,
+        JSON.stringify({
+          version: 1,
+          state: 'uncertain',
+          occurredAtIso: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+          statusCode: 504,
+          errorKind: 'HTTP',
+          trafficSelected: true,
+          alertsSelected: false,
+        })
+      );
+      expect(readUncertainImportMarker()).toBeNull();
+      expect(window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY)).toBeNull();
+
+      // Unavailable storage (SecurityError) degrades gracefully to null
+      const getItemSpy = vi
+        .spyOn(Storage.prototype, 'getItem')
+        .mockImplementation(() => {
+          throw new DOMException('Storage disabled', 'SecurityError');
+        });
+      expect(readUncertainImportMarker()).toBeNull();
+      getItemSpy.mockRestore();
+    } finally {
+      window.scrollTo = originalScrollTo;
+    }
+  });
+
+  it('surfaces OverviewPage error banner when all V1 summary fetches fail and treats proxy HTML 503 generically on ZeekFlowsView', async () => {
+    globalThis.fetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response('<html><body><h1>503 Service Temporarily Unavailable</h1>haproxy</body></html>', {
+          status: 503,
+          headers: { 'Content-Type': 'text/html' },
+        })
+      )
+    ) as unknown as typeof fetch;
+
+    const overview = render(<OverviewPage onNavigate={vi.fn()} />);
+    expect(
+      await screen.findByText(
+        /Database or backend service is currently unavailable\. \(Ensure backend API is running/i
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/haproxy/i)).not.toBeInTheDocument();
+    overview.unmount();
+
+    const zeek = render(<AlertExplorerPage initialTab="zeek" />);
+    expect(await screen.findByText('Service Unavailable (HTTP 503)')).toBeInTheDocument();
+    expect(
+      screen.queryByText('Database Service Temporarily Unavailable (HTTP 503)')
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/haproxy/i)).not.toBeInTheDocument();
+    zeek.unmount();
   });
 });
