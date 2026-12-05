@@ -1625,7 +1625,7 @@ def _run_intercepted_resilience_browser_checks(
                 "Raw proxy HTML detail leaked into UI on HTTP 504"
             )
             fail_flow_obs_504["active"] = False
-            page.get_by_role("button", name="Retry", exact=True).click()
+            page.get_by_role("button", name="Retry loading Zeek FlowObservations").click()
             page.get_by_role("table", name="Zeek FlowObservations").get_by_text(
                 "CDemoCorpStrong01"
             ).wait_for(timeout=10000)
