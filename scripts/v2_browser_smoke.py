@@ -1781,7 +1781,9 @@ def _run_intercepted_resilience_browser_checks(
             import_page.route("**/api/v1/import**", _intercept_import_routes)
             import_page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
             import_page.get_by_role("button", name="Import Data", exact=True).click()
-            import_page.get_by_role("heading", name="Network Traffic").wait_for(timeout=10000)
+            import_page.get_by_role("heading", name="Network Traffic", exact=True).wait_for(
+                timeout=10000
+            )
 
             import_page.get_by_test_id("traffic-file-input").set_input_files(
                 {
