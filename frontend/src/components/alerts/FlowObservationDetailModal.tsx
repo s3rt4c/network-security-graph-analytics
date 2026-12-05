@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { isAbortError } from '../../api/client';
 import { getFlowObservation } from '../../api/observations';
 import type {
   FlowObservationDetailResponse,
@@ -147,7 +148,8 @@ const FlowObservationDetailModalContent: React.FC<FlowObservationDetailModalCont
           controller.signal.aborted ||
           !isMountedRef.current ||
           activeTargetRef.current !== currentTarget ||
-          reqIdRef.current !== reqId
+          reqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { getAlertEvent } from '../../api/observations';
 import type { AlertEventDetailResponse, AlertEventTriageItemResponse } from '../../api/types';
 import {
@@ -124,7 +125,8 @@ const AlertEventDetailModalContent: React.FC<AlertEventDetailModalContentProps> 
           controller.signal.aborted ||
           !isMountedRef.current ||
           activeTargetRef.current !== currentTarget ||
-          reqIdRef.current !== reqId
+          reqIdRef.current !== reqId ||
+          isAbortError(err)
         ) {
           return;
         }

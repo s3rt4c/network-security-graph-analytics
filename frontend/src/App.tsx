@@ -8,6 +8,7 @@ import { AlertExplorerPage } from './pages/AlertExplorerPage';
 import { CorrelationsPage } from './pages/CorrelationsPage';
 import { PathFinderPage } from './pages/PathFinderPage';
 import { ImportDataPage } from './pages/ImportDataPage';
+import type { UncertainImportRecord } from './utils/apiErrorHelpers';
 
 export interface NavigationContext {
   centerIp?: string;
@@ -25,13 +26,24 @@ export const App: React.FC = () => {
   const [dbStatus, setDbStatus] = useState<'ready' | 'error' | 'loading'>('loading');
   const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
   const healthRequestIdRef = useRef<number>(0);
+  const healthControllerRef = useRef<AbortController | null>(null);
+  const healthInFlightRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
+
+  // Narrowly scoped in-memory uncertain import state (no raw files/secrets/browser storage)
+  // so an uncertain workspace replacement remains visible while navigating to inspect views.
+  const [uncertainImport, setUncertainImport] = useState<UncertainImportRecord | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
       healthRequestIdRef.current += 1;
+      healthInFlightRef.current = false;
+      if (healthControllerRef.current) {
+        healthControllerRef.current.abort();
+        healthControllerRef.current = null;
+      }
     };
   }, []);
 
@@ -48,49 +60,80 @@ export const App: React.FC = () => {
     nonce: number;
   }>({ tab: 'legacy', nonce: 0 });
 
-  // Check system health and readiness (request-ID guarded against stale out-of-order responses)
-  const checkHealth = useCallback(() => {
+  // Check system health and readiness (request-ID + AbortController guarded; avoids overlapping polls)
+  const checkHealth = useCallback((source: 'init' | 'poll' | 'manual' = 'poll') => {
+    if (source === 'poll' && healthInFlightRef.current) {
+      return;
+    }
+
+    if (healthControllerRef.current) {
+      healthControllerRef.current.abort();
+      healthControllerRef.current = null;
+    }
+
+    const controller = new AbortController();
+    healthControllerRef.current = controller;
+    healthInFlightRef.current = true;
     const requestId = ++healthRequestIdRef.current;
 
-    Promise.allSettled([getHealth(), getReady()]).then(([healthRes, readyRes]) => {
-      if (!isMountedRef.current || requestId !== healthRequestIdRef.current) {
-        return;
-      }
+    Promise.allSettled([getHealth(controller.signal), getReady(controller.signal)]).then(
+      ([healthRes, readyRes]) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          requestId !== healthRequestIdRef.current
+        ) {
+          return;
+        }
 
-      if (healthRes.status === 'fulfilled') {
-        setApiStatus(healthRes.value.status === 'ok' ? 'ok' : 'error');
-      } else {
-        setApiStatus('error');
-      }
+        if (healthControllerRef.current === controller) {
+          healthControllerRef.current = null;
+        }
+        healthInFlightRef.current = false;
 
-      if (readyRes.status === 'fulfilled') {
-        setDbStatus(
-          readyRes.value.status === 'ready' && readyRes.value.database === 'connected'
-            ? 'ready'
-            : 'error'
-        );
-      } else {
-        setDbStatus('error');
-      }
+        if (healthRes.status === 'fulfilled') {
+          setApiStatus(healthRes.value.status === 'ok' ? 'ok' : 'error');
+        } else {
+          setApiStatus('error');
+        }
 
-      setIsCheckingHealth(false);
-    });
+        if (readyRes.status === 'fulfilled') {
+          setDbStatus(
+            readyRes.value.status === 'ready' && readyRes.value.database === 'connected'
+              ? 'ready'
+              : 'error'
+          );
+        } else {
+          setDbStatus('error');
+        }
+
+        setIsCheckingHealth(false);
+      }
+    );
   }, []);
 
   const handleManualHealthRetry = useCallback(() => {
     setIsCheckingHealth(true);
-    checkHealth();
+    checkHealth('manual');
   }, [checkHealth]);
 
   useEffect(() => {
-    checkHealth();
-    // Conservative check every 60 seconds
-    const interval = setInterval(checkHealth, 60000);
-    return () => clearInterval(interval);
+    checkHealth('init');
+    // Conservative check every 60 seconds (never overlaps an in-flight health check)
+    const interval = setInterval(() => checkHealth('poll'), 60000);
+    return () => {
+      clearInterval(interval);
+      if (healthControllerRef.current) {
+        healthControllerRef.current.abort();
+        healthControllerRef.current = null;
+      }
+      healthInFlightRef.current = false;
+    };
   }, [checkHealth]);
 
   // Clear cross-view investigation context upon successful workspace replacement
   const handleImportSuccess = () => {
+    setUncertainImport(null);
     setCenterIp(null);
     setPathSourceIp(null);
     setPathTargetIp(null);
@@ -165,6 +208,37 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Cross-view reminder while an uncertain destructive import remains unacknowledged */}
+      {uncertainImport && activeView !== 'import' && (
+        <div
+          className="warning-banner"
+          role="alert"
+          data-testid="app-uncertain-import-banner"
+          style={{
+            margin: '0.85rem 1.5rem 0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '1rem',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <strong>Import outcome unknown:</strong> A recent workspace replacement did not finish
+            with a confirmed response. Verify current workspace data before attempting another
+            import.
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setActiveView('import')}
+            style={{ fontSize: '0.75rem', padding: '0.25rem 0.6rem', flexShrink: 0 }}
+          >
+            Return to Import Data
+          </button>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <main style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
         {activeView === 'overview' && <OverviewPage onNavigate={handleNavigate} />}
@@ -199,6 +273,8 @@ export const App: React.FC = () => {
           <ImportDataPage
             onNavigate={handleNavigate}
             onImportSuccess={handleImportSuccess}
+            uncertainImport={uncertainImport}
+            onUncertainImportChange={setUncertainImport}
           />
         )}
       </main>

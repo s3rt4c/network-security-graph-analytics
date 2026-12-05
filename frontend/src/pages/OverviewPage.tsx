@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { isAbortError } from '../api/client';
 import {
   listIPs,
   listLayer2,
@@ -10,6 +11,7 @@ import type { EndpointAnalyticsSortBy } from '../api/network';
 import { listAlertFacts } from '../api/alerts';
 import { listAlertFlowCorrelations, listTrafficAlertCorrelations } from '../api/correlations';
 import { listAlertEvents } from '../api/observations';
+import { formatCompactReadError } from '../utils/apiErrorHelpers';
 import type { NavigationContext } from '../App';
 import type {
   ActiveView,
@@ -136,34 +138,31 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
 
       if (alertsRes.status === 'fulfilled') {
         setV2AlertEventsTotal(alertsRes.value.total);
-      } else {
+      } else if (!isAbortError(alertsRes.reason)) {
         setV2AlertEventsTotal(null);
         errors.push(
-          alertsRes.reason instanceof Error
-            ? alertsRes.reason.message
-            : 'Failed to load Suricata AlertEvent count'
+          formatCompactReadError(alertsRes.reason, 'Failed to load Suricata AlertEvent count')
         );
       }
 
       if (verifiedRes.status === 'fulfilled') {
         setV2VerifiedTotal(verifiedRes.value.total);
-      } else {
+      } else if (!isAbortError(verifiedRes.reason)) {
         setV2VerifiedTotal(null);
         errors.push(
-          verifiedRes.reason instanceof Error
-            ? verifiedRes.reason.message
-            : 'Failed to load verified correlation count'
+          formatCompactReadError(verifiedRes.reason, 'Failed to load verified correlation count')
         );
       }
 
       if (unverifiedIncompleteRes.status === 'fulfilled') {
         setV2UnverifiedIncompleteTotal(unverifiedIncompleteRes.value.total);
-      } else {
+      } else if (!isAbortError(unverifiedIncompleteRes.reason)) {
         setV2UnverifiedIncompleteTotal(null);
         errors.push(
-          unverifiedIncompleteRes.reason instanceof Error
-            ? unverifiedIncompleteRes.reason.message
-            : 'Failed to load unverified incomplete correlation count'
+          formatCompactReadError(
+            unverifiedIncompleteRes.reason,
+            'Failed to load unverified incomplete correlation count'
+          )
         );
       }
 
@@ -190,18 +189,19 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
   // Initial load for counts and analytics summary
   useEffect(() => {
     let isCancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
 
     Promise.allSettled([
-      listIPs(1, 0),
-      listLayer2(1, 0),
-      listAlertFacts({ limit: 1, offset: 0 }),
-      listCommunications({ limit: 1, offset: 0 }),
-      listTrafficAlertCorrelations(1, 0),
+      listIPs(1, 0, controller.signal),
+      listLayer2(1, 0, controller.signal),
+      listAlertFacts({ limit: 1, offset: 0 }, controller.signal),
+      listCommunications({ limit: 1, offset: 0 }, controller.signal),
+      listTrafficAlertCorrelations(1, 0, controller.signal),
     ])
       .then(([ips, l2, alerts, comms, corrs]) => {
-        if (isCancelled) return;
+        if (isCancelled || controller.signal.aborted) return;
         if (ips.status === 'fulfilled') setIpCount(ips.value.total);
         if (l2.status === 'fulfilled') setL2Count(l2.value.total);
         if (alerts.status === 'fulfilled') setAlertCount(alerts.value.total);
@@ -209,48 +209,50 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
         if (corrs.status === 'fulfilled') setCorrCount(corrs.value.total);
         setLoading(false);
       })
-      .catch((err: Error) => {
-        if (!isCancelled) {
-          setError(err.message || 'Failed to load entity statistics');
+      .catch((err: unknown) => {
+        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
+          setError(formatCompactReadError(err, 'Failed to load entity statistics'));
           setLoading(false);
         }
       });
 
     // Fetch Traffic Analytics Summary
     setAnalyticsLoading(true);
-    getTrafficAnalyticsSummary()
+    getTrafficAnalyticsSummary(controller.signal)
       .then((res) => {
-        if (!isCancelled) {
+        if (!isCancelled && !controller.signal.aborted) {
           setAnalyticsSummary(res);
           setAnalyticsLoading(false);
         }
       })
-      .catch((err: Error) => {
-        if (!isCancelled) {
-          setAnalyticsError(err.message || 'Failed to load traffic analytics summary');
+      .catch((err: unknown) => {
+        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
+          setAnalyticsError(formatCompactReadError(err, 'Failed to load traffic analytics summary'));
           setAnalyticsLoading(false);
         }
       });
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
   }, []);
 
   // Fetch Endpoint Rankings on sort change
   useEffect(() => {
     let isCancelled = false;
+    const controller = new AbortController();
     setEndpointsLoading(true);
 
-    listEndpointAnalytics(endpointSort, 8, 0)
+    listEndpointAnalytics(endpointSort, 8, 0, controller.signal)
       .then((res) => {
-        if (!isCancelled) {
+        if (!isCancelled && !controller.signal.aborted) {
           setEndpoints(res.items);
           setEndpointsLoading(false);
         }
       })
-      .catch(() => {
-        if (!isCancelled) {
+      .catch((err: unknown) => {
+        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
           setEndpoints([]);
           setEndpointsLoading(false);
         }
@@ -258,6 +260,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
 
     return () => {
       isCancelled = true;
+      controller.abort();
     };
   }, [endpointSort]);
 

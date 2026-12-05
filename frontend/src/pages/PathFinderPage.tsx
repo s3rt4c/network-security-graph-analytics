@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { isAbortError } from '../api/client';
 import { getShortestPath } from '../api/graph';
 import type { PathResponse } from '../api/types';
+import { formatCompactReadError } from '../utils/apiErrorHelpers';
 import { Tag } from '../components/common/Badge';
 import { Skeleton } from '../components/common/Skeleton';
 import type { ActiveView } from '../components/layout/Header';
@@ -25,6 +27,20 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isMountedRef = useRef<boolean>(true);
+  const pathReqIdRef = useRef<number>(0);
+  const pathControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      pathReqIdRef.current += 1;
+      pathControllerRef.current?.abort();
+      pathControllerRef.current = null;
+    };
+  }, []);
+
   useEffect(() => {
     if (initialSourceIp) setSource(initialSourceIp);
     if (initialTargetIp) setTarget(initialTargetIp);
@@ -37,17 +53,37 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
       return;
     }
 
+    pathControllerRef.current?.abort();
+    const controller = new AbortController();
+    pathControllerRef.current = controller;
+    const reqId = ++pathReqIdRef.current;
+
     setLoading(true);
     setError(null);
     setPathResult(null);
 
-    getShortestPath(source.trim(), target.trim(), maxHops)
+    getShortestPath(source.trim(), target.trim(), maxHops, controller.signal)
       .then((res) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== pathReqIdRef.current
+        ) {
+          return;
+        }
         setPathResult(res);
         setLoading(false);
       })
-      .catch((err: Error) => {
-        setError(err.message || 'Failed to calculate communication path');
+      .catch((err: unknown) => {
+        if (
+          controller.signal.aborted ||
+          !isMountedRef.current ||
+          reqId !== pathReqIdRef.current ||
+          isAbortError(err)
+        ) {
+          return;
+        }
+        setError(formatCompactReadError(err, 'Failed to calculate communication path'));
         setLoading(false);
       });
   };
