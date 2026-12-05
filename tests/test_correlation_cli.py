@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
+import stat
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
@@ -370,6 +373,102 @@ def test_sensor_pairs_file_rejects_missing_directory_non_utf8_and_oversized(tmp_
     huge.write_bytes(b'{"s1": ["' + (b"a" * (MAX_SENSOR_PAIRS_FILE_BYTES + 10)) + b'"]}')
     with pytest.raises(ValueError, match="1 MiB"):
         load_sensor_pairs_file(str(huge))
+
+
+@pytest.mark.parametrize("fake_mode", [stat.S_IFIFO | 0o600, stat.S_IFCHR | 0o600])
+def test_sensor_pairs_file_rejects_non_regular_files_via_fstat(
+    tmp_path: Path, monkeypatch, fake_mode: int
+):
+    dummy = tmp_path / "pairs.json"
+    dummy.write_text('{"s1": ["z1"]}', encoding="utf-8")
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(
+        "src.services.correlation_service.os.fstat",
+        lambda fd: SimpleNamespace(st_mode=fake_mode, st_size=14),
+    )
+    monkeypatch.setattr("src.services.correlation_service.os.close", _tracking_close)
+
+    with pytest.raises(ValueError, match="regular file"):
+        load_sensor_pairs_file(str(dummy))
+
+    # Opened file descriptor must be closed cleanly on rejection (no fd leak)
+    assert len(closed_fds) == 1
+
+
+def test_sensor_pairs_file_rejects_devnull_and_posix_fifo(tmp_path: Path):
+    # OS null device (/dev/null on POSIX, NUL on Windows) is a character device, never a regular file
+    with pytest.raises(ValueError, match="regular file"):
+        load_sensor_pairs_file(os.devnull)
+
+    # On POSIX, a real FIFO with no writer must fail immediately via O_NONBLOCK without hanging
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "pairs.fifo"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ValueError, match="regular file"):
+            load_sensor_pairs_file(str(fifo_path))
+
+
+@pytest.mark.parametrize(
+    "deep_json",
+    [
+        "[" * 5000 + "]" * 5000,
+        '{"a":' * 5000 + "1" + "}" * 5000,
+    ],
+)
+def test_sensor_pairs_file_rejects_deeply_nested_json_without_unhandled_recursion_error(
+    tmp_path: Path, monkeypatch, capsys, deep_json: str
+):
+    nested_file = tmp_path / "deep.json"
+    nested_file.write_text(deep_json, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="malformed or excessively nested JSON"):
+        load_sensor_pairs_file(str(nested_file))
+
+    exception_logged = False
+
+    def _fail_if_exception_logged(*args, **kwargs):
+        nonlocal exception_logged
+        exception_logged = True
+
+    monkeypatch.setattr("src.services.correlation_service.logger.exception", _fail_if_exception_logged)
+    monkeypatch.setattr(
+        "src.services.correlation_service.run_alert_flow_correlation",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("Runner must not be invoked")),
+    )
+
+    rc = cli_main([
+        "--sensor-policy-mode", "EXPLICIT_PAIRS",
+        "--sensor-pairs-file", str(nested_file),
+    ])
+    assert rc == 1
+    assert exception_logged is False
+    captured_io = capsys.readouterr()
+    assert captured_io.out == ""
+    assert "ERROR:" in captured_io.err
+
+
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        "allow_tolerance_match",
+        "allow_missing_zeek_end",
+        "require_community_id",
+        "disallow_default_domain",
+    ],
+)
+def test_build_correlation_policy_from_args_enforces_strict_bools(bad_field: str):
+    parser = _build_arg_parser()
+    args = parser.parse_args([])
+    setattr(args, bad_field, "yes")
+    with pytest.raises(ValueError, match="bool"):
+        build_correlation_policy_from_args(args)
 
 
 # ---------------------------------------------------------------------------

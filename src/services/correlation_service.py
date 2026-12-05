@@ -31,7 +31,6 @@ from decimal import Decimal, InvalidOperation
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import stat
 import sys
@@ -426,8 +425,9 @@ def load_sensor_pairs_file(file_path: str) -> Dict[str, List[str]]:
     Expected schema:
         ``{ "suricata_sensor_id": ["zeek_sensor_id", ...] }``
 
-    Rejects missing files, directories, files exceeding 1 MiB (via bounded read),
-    invalid UTF-8, malformed JSON, duplicate raw or case/whitespace-normalized keys,
+    Rejects missing files, directories, non-regular files (FIFOs/devices/sockets),
+    files exceeding 1 MiB (via fstat + bounded read), invalid UTF-8, malformed or
+    excessively nested JSON, duplicate raw or case/whitespace-normalized keys,
     empty objects/lists, non-list values (including strings-as-iterables, numbers,
     booleans, nulls, nested objects/arrays), and control characters. Clock-offset fields
     are not accepted in this schema.
@@ -437,20 +437,42 @@ def load_sensor_pairs_file(file_path: str) -> Dict[str, List[str]]:
             "Invalid --sensor-pairs-file: expected a non-empty file path without control characters."
         )
 
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"--sensor-pairs-file not found: {file_path}")
-    if path.is_dir():
-        raise ValueError(f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}")
-
-    st = os.stat(path)
-    if stat.S_ISREG(st.st_mode) and st.st_size > MAX_SENSOR_PAIRS_FILE_BYTES:
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(file_path, open_flags)
+    except IsADirectoryError as exc:
         raise ValueError(
-            f"Invalid --sensor-pairs-file: file exceeds maximum allowed size of "
-            f"{MAX_SENSOR_PAIRS_FILE_BYTES} bytes (1 MiB)."
-        )
+            f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+        ) from exc
+    except PermissionError as exc:
+        if os.path.isdir(file_path):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+            ) from exc
+        raise
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"--sensor-pairs-file not found: {file_path}") from exc
 
-    with open(path, "rb") as fh:
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path must be a regular file: {file_path}"
+            )
+        if st.st_size > MAX_SENSOR_PAIRS_FILE_BYTES:
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: file exceeds maximum allowed size of "
+                f"{MAX_SENSOR_PAIRS_FILE_BYTES} bytes (1 MiB)."
+            )
+    except Exception:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as fh:
         raw_bytes = fh.read(MAX_SENSOR_PAIRS_FILE_BYTES + 1)
 
     if len(raw_bytes) > MAX_SENSOR_PAIRS_FILE_BYTES:
@@ -470,8 +492,10 @@ def load_sensor_pairs_file(file_path: str) -> Dict[str, List[str]]:
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_json_constant,
         )
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid --sensor-pairs-file: malformed JSON ({exc}).") from exc
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(
+            f"Invalid --sensor-pairs-file: malformed or excessively nested JSON ({exc})."
+        ) from exc
 
     if not isinstance(parsed, dict) or not parsed:
         raise ValueError(
@@ -580,15 +604,19 @@ def build_correlation_policy_from_args(args: argparse.Namespace) -> CorrelationP
         sensor_pairs=args.sensor_pairs,
         sensor_pairs_file=args.sensor_pairs_file,
     )
+    if not isinstance(args.disallow_default_domain, bool):
+        raise ValueError(
+            f"disallow_default_domain must be a bool, got {args.disallow_default_domain!r}"
+        )
     return CorrelationPolicy(
         pre_start_tolerance_sec=pre_start,
         post_end_tolerance_sec=post_end,
         point_observation_post_tolerance_sec=point_post,
-        allow_tolerance_match=bool(args.allow_tolerance_match),
-        allow_missing_zeek_end=bool(args.allow_missing_zeek_end),
+        allow_tolerance_match=args.allow_tolerance_match,
+        allow_missing_zeek_end=args.allow_missing_zeek_end,
         sensor_policy=sensor_policy,
-        require_community_id=bool(args.require_community_id),
-        allow_default_domain=not bool(args.disallow_default_domain),
+        require_community_id=args.require_community_id,
+        allow_default_domain=not args.disallow_default_domain,
         candidate_cap=args.candidate_cap,
     )
 
