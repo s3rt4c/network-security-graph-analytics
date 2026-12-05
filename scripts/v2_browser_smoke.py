@@ -1578,12 +1578,12 @@ def _run_intercepted_resilience_browser_checks(
             page = browser.new_page(viewport={"width": 1280, "height": 800})
             page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
 
-            alert_events_503_remaining = {"count": 1}
-            flow_obs_504_remaining = {"count": 1}
+            fail_alert_events_503 = {"active": True}
+            fail_flow_obs_504 = {"active": True}
 
-            def _intercept_503_once(route) -> None:
-                if alert_events_503_remaining["count"] > 0:
-                    alert_events_503_remaining["count"] -= 1
+            def _intercept_503_while_active(route) -> None:
+                qs = parse_qs(urlparse(route.request.url).query)
+                if fail_alert_events_503["active"] and qs.get("limit") == ["50"]:
                     route.fulfill(
                         status=503,
                         content_type="application/json",
@@ -1592,9 +1592,9 @@ def _run_intercepted_resilience_browser_checks(
                     return
                 route.continue_()
 
-            def _intercept_504_html_once(route) -> None:
-                if flow_obs_504_remaining["count"] > 0:
-                    flow_obs_504_remaining["count"] -= 1
+            def _intercept_504_html_while_active(route) -> None:
+                qs = parse_qs(urlparse(route.request.url).query)
+                if fail_flow_obs_504["active"] and qs.get("limit") == ["50"]:
                     route.fulfill(
                         status=504,
                         content_type="text/html",
@@ -1606,28 +1606,30 @@ def _run_intercepted_resilience_browser_checks(
             page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
             page.get_by_text("API Liveness").wait_for(timeout=15000)
 
-            page.route("**/api/v1/alert-events?*", _intercept_503_once)
+            page.route("**/api/v1/alert-events?*", _intercept_503_while_active)
             page.get_by_role("button", name="Open Suricata Events").click()
             page.get_by_text("Database Service Temporarily Unavailable (HTTP 503)").wait_for(
                 timeout=10000
             )
+            fail_alert_events_503["active"] = False
             page.get_by_role("button", name="Retry loading Suricata AlertEvents").click()
             page.get_by_role("table", name="Suricata AlertEvents").get_by_text(
                 "SYNTHETIC Demo Strong Match TLS Observation"
             ).wait_for(timeout=10000)
-            page.unroute("**/api/v1/alert-events?*", _intercept_503_once)
+            page.unroute("**/api/v1/alert-events?*", _intercept_503_while_active)
 
-            page.route("**/api/v1/flow-observations?*", _intercept_504_html_once)
+            page.route("**/api/v1/flow-observations?*", _intercept_504_html_while_active)
             page.get_by_role("tab", name="Zeek Flows").click()
             page.get_by_text("Gateway Timeout (HTTP 504)").wait_for(timeout=10000)
             assert "nginx/1.25" not in page.inner_text("body"), (
                 "Raw proxy HTML detail leaked into UI on HTTP 504"
             )
+            fail_flow_obs_504["active"] = False
             page.get_by_role("button", name="Retry", exact=True).click()
             page.get_by_role("table", name="Zeek FlowObservations").get_by_text(
                 "CDemoCorpStrong01"
             ).wait_for(timeout=10000)
-            page.unroute("**/api/v1/flow-observations?*", _intercept_504_html_once)
+            page.unroute("**/api/v1/flow-observations?*", _intercept_504_html_while_active)
             page.close()
 
             # --- Scenario 3: Delayed GET + Filter-Change Cancellation & Stale Response Safety ---
