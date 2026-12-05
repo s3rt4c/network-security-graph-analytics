@@ -46,7 +46,11 @@ from src.ingestion.v2_models import (
     compute_v2_flow_key,
     scoped_ip_id,
 )
-from src.services.correlation_service import run_alert_flow_correlation
+from src.services.correlation_service import (
+    _build_arg_parser,
+    build_correlation_policy_from_args,
+    run_alert_flow_correlation,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -1279,5 +1283,149 @@ def test_w_only_uncorrelated_progress_and_explicit_event_ids_limit(live_driver):
             obs_ids=[f.observation_id for f in flows],
             def_ids=sorted({a.alert_definition_id for a in alerts}),
             scoped_ids=sorted({a.src_scoped_id for a in alerts} | {a.dst_scoped_id for a in alerts}),
+            domain_ids=[dom],
+        )
+
+
+def test_x_cli_built_policy_explicit_pairs_tolerances_and_dry_run(live_driver, tmp_path):
+    """TEST X: CLI-built CorrelationPolicy (EXPLICIT_PAIRS, exact Decimal tolerances, opt-in flags, dry-run) against live Neo4j."""
+    dom = "it-5d3-x"
+    # Alert 1 fires 1.5s after flow end on suricata-edge; two Zeek sensors observed the flow
+    a_tol = _make_alert(
+        tag="x-tol",
+        domain=dom,
+        sensor_id="suricata-edge",
+        src_ip="192.0.2.121",
+        dst_ip="198.51.100.121",
+        timestamp_source="2026-11-20T18:42:01.500000+0000",
+        timestamp_epoch_decimal=Decimal("1795200121.5"),
+    )
+    f_edge = _make_flow(
+        tag="x-edge",
+        domain=dom,
+        sensor_id="zeek-edge",
+        src_ip=a_tol.src_ip,
+        dst_ip=a_tol.dst_ip,
+        start_epoch=Decimal("1795200100"),
+        end_epoch=Decimal("1795200120"),
+        duration=Decimal("20"),
+    )
+    f_core = _make_flow(
+        tag="x-core",
+        domain=dom,
+        sensor_id="zeek-core",
+        src_ip=a_tol.src_ip,
+        dst_ip=a_tol.dst_ip,
+        start_epoch=Decimal("1795200100"),
+        end_epoch=Decimal("1795200120"),
+        duration=Decimal("20"),
+    )
+    # Alert 2 matches a Zeek flow with missing end_epoch within point-observation post tolerance
+    a_no_end = _make_alert(
+        tag="x-no-end",
+        domain=dom,
+        sensor_id="suricata-edge",
+        src_ip="192.0.2.122",
+        dst_ip="198.51.100.122",
+        timestamp_source="2026-11-20T18:41:42.000000+0000",
+        timestamp_epoch_decimal=Decimal("1795200102"),
+    )
+    f_no_end = _make_flow(
+        tag="x-no-end",
+        domain=dom,
+        sensor_id="zeek-edge",
+        src_ip=a_no_end.src_ip,
+        dst_ip=a_no_end.dst_ip,
+        start_epoch=Decimal("1795200100"),
+        end_epoch=None,
+        duration=None,
+    )
+
+    _seed(live_driver, [a_tol, a_no_end], [f_edge, f_core, f_no_end])
+    pairs_file = tmp_path / "sensor_pairs.json"
+    pairs_file.write_text('{"suricata-edge": ["zeek-edge"]}', encoding="utf-8")
+
+    try:
+        parser = _build_arg_parser()
+
+        # 1. Nonzero tolerance WITHOUT --allow-tolerance-match must NOT promote to STRONG
+        pol_no_optin = build_correlation_policy_from_args(
+            parser.parse_args([
+                "--post-end-tolerance-sec", "2.0",
+                "--sensor-policy-mode", "EXPLICIT_PAIRS",
+                "--sensor-pair", "suricata-edge=zeek-edge",
+            ])
+        )
+        res_no_optin = run_alert_flow_correlation(
+            event_ids=[a_tol.event_id],
+            policy=pol_no_optin,
+            driver=live_driver,
+        )
+        assert res_no_optin.insufficient == 1
+        assert res_no_optin.strong == 0
+        assert res_no_optin.correlations_created == 0
+        assert _edge_rows(live_driver, a_tol.event_id) == []
+
+        # 2. Same tolerances WITH --allow-tolerance-match + --allow-missing-zeek-end via --sensor-pairs-file
+        pol_optin = build_correlation_policy_from_args(
+            parser.parse_args([
+                "--post-end-tolerance-sec", "2.0",
+                "--point-observation-post-tolerance-sec", "5",
+                "--allow-tolerance-match",
+                "--allow-missing-zeek-end",
+                "--sensor-policy-mode", "EXPLICIT_PAIRS",
+                "--sensor-pairs-file", str(pairs_file),
+            ])
+        )
+
+        # Dry-run evaluates both as STRONG while writing ZERO edges
+        dry_sum = run_alert_flow_correlation(
+            event_ids=[a_tol.event_id, a_no_end.event_id],
+            policy=pol_optin,
+            dry_run=True,
+            driver=live_driver,
+        )
+        assert dry_sum.dry_run is True
+        assert dry_sum.strong == 2
+        assert dry_sum.correlations_created == 0
+        assert dry_sum.batches_committed == 0
+        assert _edge_rows(live_driver, a_tol.event_id) == []
+        assert _edge_rows(live_driver, a_no_end.event_id) == []
+
+        # Live write run persists both edges with exact CLI policy_fingerprint and temporal relations
+        live_sum = run_alert_flow_correlation(
+            event_ids=[a_tol.event_id, a_no_end.event_id],
+            policy=pol_optin,
+            dry_run=False,
+            driver=live_driver,
+        )
+        assert live_sum.strong == 2
+        assert live_sum.correlations_created == 2
+        assert live_sum.policy_fingerprint == pol_optin.policy_fingerprint
+
+        tol_edges = _edge_rows(live_driver, a_tol.event_id)
+        assert len(tol_edges) == 1
+        assert tol_edges[0]["observation_id"] == f_edge.observation_id
+        assert tol_edges[0]["props"]["policy_fingerprint"] == pol_optin.policy_fingerprint
+        assert tol_edges[0]["props"]["temporal_relation"] == TemporalRelation.WITHIN_POST_TOLERANCE.value
+        assert tol_edges[0]["props"]["temporal_delta_decimal"] == "1.5"
+
+        no_end_edges = _edge_rows(live_driver, a_no_end.event_id)
+        assert len(no_end_edges) == 1
+        assert no_end_edges[0]["observation_id"] == f_no_end.observation_id
+        assert no_end_edges[0]["props"]["policy_fingerprint"] == pol_optin.policy_fingerprint
+        assert no_end_edges[0]["props"]["temporal_relation"] == TemporalRelation.NEAR_START_NO_END.value
+    finally:
+        _cleanup_test_entities(
+            live_driver,
+            event_ids=[a_tol.event_id, a_no_end.event_id],
+            obs_ids=[f_edge.observation_id, f_core.observation_id, f_no_end.observation_id],
+            def_ids=sorted({a_tol.alert_definition_id, a_no_end.alert_definition_id}),
+            scoped_ids=sorted({
+                a_tol.src_scoped_id,
+                a_tol.dst_scoped_id,
+                a_no_end.src_scoped_id,
+                a_no_end.dst_scoped_id,
+            }),
             domain_ids=[dom],
         )
