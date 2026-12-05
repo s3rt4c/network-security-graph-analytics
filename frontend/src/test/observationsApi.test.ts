@@ -139,7 +139,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.pathname).toBe(`/api/v1/alert-events/${SAMPLE_EVENT_ID}`);
     expect(parsed.searchParams.get('routing_domain_id')).toBe('corp#scope&1');
     expect(init.method).toBeUndefined();
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.timestamp_epoch_decimal).toBe('1795428002.123456789123');
     expect(res.flow_id).toBe('18446744073709551615');
   });
@@ -169,7 +170,8 @@ describe('Observations Detail API Client (V2)', () => {
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(`/api/v1/flow-observations/${SAMPLE_OBS_ID}?routing_domain_id=demo-v2-corp`);
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.start_epoch_decimal).toBe('1795428000.123456789');
     expect(res.orig_bytes).toBe(640);
   });
@@ -254,7 +256,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428065123456789');
     expect(parsed.searchParams.get('limit')).toBe('50');
     expect(parsed.searchParams.get('offset')).toBe('0');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.total).toBe('9007199254740992');
     expect(res.items[0].sid).toBe('9007199254740992');
     expect(res.items[0].has_persisted_correlation).toBe(false);
@@ -385,7 +388,8 @@ describe('Observations Detail API Client (V2)', () => {
     expect(parsed.searchParams.get('start_epoch_ns')).toBe('1795428180000000000');
     expect(parsed.searchParams.get('end_epoch_ns')).toBe('1795428180000000001');
     expect(parsed.searchParams.get('offset')).toBe('9007199254740992');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.total).toBe('9007199254740995');
     expect(res.items[0].has_persisted_correlation).toBe(false);
     expect(res.items[0].start_epoch_decimal).toBe('1795428180.000000001');
