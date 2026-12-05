@@ -1,4 +1,5 @@
 import { ApiError } from '../api/client';
+import { describeReadApiError } from './apiErrorHelpers';
 import {
   formatSafeCount,
   normalizeRoutingDomainInput,
@@ -169,33 +170,25 @@ export function describeFlowTriageListApiError(
       };
     }
 
-    if (err.status === 503) {
+    if (
+      err.kind === 'TIMEOUT' ||
+      err.kind === 'INVALID_RESPONSE' ||
+      err.kind === 'NETWORK' ||
+      err.kind === 'ABORTED' ||
+      err.status === 503 ||
+      err.status === 504 ||
+      err.status >= 500
+    ) {
+      const described = describeReadApiError(
+        err,
+        'Zeek FlowObservations',
+        'retrieving Zeek FlowObservations'
+      );
       return {
-        status: 503,
-        title: 'Database Service Temporarily Unavailable (HTTP 503)',
-        message:
-          'The Neo4j graph database is currently unreachable. This indicates a service availability issue and does not mean Zeek FlowObservations are absent.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status >= 500) {
-      return {
-        status: err.status,
-        title: `Internal Server Error (HTTP ${err.status})`,
-        message:
-          'The backend server encountered an unexpected or fail-closed integrity error while retrieving Zeek FlowObservations. No stack traces are exposed; please retry or inspect backend logs.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status === 0) {
-      return {
-        status: 0,
-        title: 'Network Connection Error',
-        message:
-          'Could not connect to the API server while loading Zeek FlowObservations. Verify backend availability and retry.',
-        canRetry: true,
+        status: described.status,
+        title: described.title,
+        message: described.message,
+        canRetry: described.canRetry,
       };
     }
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Eye, Info, RefreshCw, Search, ShieldAlert } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import {
   getAlertFlowCorrelationsForEvent,
   listAlertFlowCorrelations,
@@ -123,6 +124,25 @@ export const AlertFlowCorrelationsView: React.FC = () => {
         ) {
           return;
         }
+        if (
+          !res ||
+          !Array.isArray(res.items) ||
+          typeof res.total !== 'number' ||
+          !Number.isSafeInteger(res.total) ||
+          res.total < 0
+        ) {
+          setItems([]);
+          setTotal(0);
+          setError({
+            status: null,
+            title: 'Unexpected Server Response',
+            message:
+              'The API returned an unexpected payload structure while loading persisted alert-flow correlations. Retry or inspect backend logs.',
+            canRetry: true,
+          });
+          setLoading(false);
+          return;
+        }
         setItems(res.items);
         setTotal(res.total);
         setError(null);
@@ -132,7 +152,8 @@ export const AlertFlowCorrelationsView: React.FC = () => {
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          requestId !== requestIdRef.current
+          requestId !== requestIdRef.current ||
+          isAbortError(err)
         ) {
           return;
         }

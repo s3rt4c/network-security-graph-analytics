@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Eye, Network, RefreshCw, Search, ShieldAlert } from 'lucide-react';
+import { isAbortError } from '../../api/client';
 import { listAlertEvents } from '../../api/observations';
 import type {
   AlertEventDetailResponse,
@@ -26,6 +27,14 @@ import { AlertInvestigationGraphModal } from './AlertInvestigationGraphModal';
 import { SuricataSeverityBadge } from './SuricataSeverityBadge';
 
 const PAGE_LIMIT = 50;
+const NON_NEG_INT_STR_RE = /^\d+$/;
+
+function isValidSafeCount(value: unknown): value is SafeCount {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0;
+  }
+  return typeof value === 'string' && NON_NEG_INT_STR_RE.test(value);
+}
 
 interface AppliedAlertTriageQuery {
   routingDomainId?: string;
@@ -127,6 +136,25 @@ export const SuricataEventsView: React.FC<SuricataEventsViewProps> = ({
         ) {
           return;
         }
+        if (
+          !res ||
+          !Array.isArray(res.items) ||
+          !isValidSafeCount(res.total) ||
+          !isValidSafeCount(res.offset)
+        ) {
+          setItems([]);
+          setTotal(0);
+          setResponseOffset(0);
+          setError({
+            status: null,
+            title: 'Unexpected Server Response',
+            message:
+              'The API returned an unexpected payload structure while loading Suricata AlertEvents. Retry or inspect backend logs.',
+            canRetry: true,
+          });
+          setLoading(false);
+          return;
+        }
         setItems(res.items);
         setTotal(res.total);
         setResponseOffset(res.offset);
@@ -137,7 +165,8 @@ export const SuricataEventsView: React.FC<SuricataEventsViewProps> = ({
         if (
           controller.signal.aborted ||
           !isMountedRef.current ||
-          requestId !== requestIdRef.current
+          requestId !== requestIdRef.current ||
+          isAbortError(err)
         ) {
           return;
         }

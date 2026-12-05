@@ -1,5 +1,6 @@
 import { ApiError } from '../api/client';
 import type { SafeCount } from '../api/types';
+import { describeReadApiError } from './apiErrorHelpers';
 import {
   normalizeRoutingDomainInput,
   validateRoutingDomainInput,
@@ -208,33 +209,25 @@ export function describeAlertTriageListApiError(
       };
     }
 
-    if (err.status === 503) {
+    if (
+      err.kind === 'TIMEOUT' ||
+      err.kind === 'INVALID_RESPONSE' ||
+      err.kind === 'NETWORK' ||
+      err.kind === 'ABORTED' ||
+      err.status === 503 ||
+      err.status === 504 ||
+      err.status >= 500
+    ) {
+      const described = describeReadApiError(
+        err,
+        'Suricata AlertEvents',
+        'retrieving Suricata AlertEvents'
+      );
       return {
-        status: 503,
-        title: 'Database Service Temporarily Unavailable (HTTP 503)',
-        message:
-          'The Neo4j graph database is currently unreachable. This indicates a service availability issue and does not mean Suricata AlertEvents are absent.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status >= 500) {
-      return {
-        status: err.status,
-        title: `Internal Server Error (HTTP ${err.status})`,
-        message:
-          'The backend server encountered an unexpected error while retrieving Suricata AlertEvents. No stack traces are exposed; please retry or inspect backend logs.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status === 0) {
-      return {
-        status: 0,
-        title: 'Network Connection Error',
-        message:
-          'Could not connect to the API server while loading Suricata AlertEvents. Verify backend availability and retry.',
-        canRetry: true,
+        status: described.status,
+        title: described.title,
+        message: described.message,
+        canRetry: described.canRetry,
       };
     }
 
@@ -286,33 +279,25 @@ export function describeV2InvestigationGraphApiError(
       };
     }
 
-    if (err.status === 503) {
+    if (
+      err.kind === 'TIMEOUT' ||
+      err.kind === 'INVALID_RESPONSE' ||
+      err.kind === 'NETWORK' ||
+      err.kind === 'ABORTED' ||
+      err.status === 503 ||
+      err.status === 504 ||
+      err.status >= 500
+    ) {
+      const described = describeReadApiError(
+        err,
+        'the V2 investigation graph',
+        'retrieving the V2 investigation graph'
+      );
       return {
-        status: 503,
-        title: 'Database Service Temporarily Unavailable (HTTP 503)',
-        message:
-          'The Neo4j graph database is currently unreachable. This indicates a backend service availability issue and does not mean the AlertEvent is missing.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status >= 500) {
-      return {
-        status: err.status,
-        title: `Internal Server Error (HTTP ${err.status})`,
-        message:
-          'The backend server encountered an unexpected or fail-closed integrity error while retrieving the V2 investigation graph. No stack traces are exposed.',
-        canRetry: true,
-      };
-    }
-
-    if (err.status === 0) {
-      return {
-        status: 0,
-        title: 'Network Connection Error',
-        message:
-          'Could not connect to the API server while loading the V2 investigation graph. Verify backend availability and retry.',
-        canRetry: true,
+        status: described.status,
+        title: described.title,
+        message: described.message,
+        canRetry: described.canRetry,
       };
     }
 

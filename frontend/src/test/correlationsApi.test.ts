@@ -60,7 +60,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe('/api/v1/correlations/traffic-alerts?limit=25&offset=50');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
   });
 
   it('calls listAlertFlowCorrelations with default pagination and omits unset optional params', async () => {
@@ -116,7 +117,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(parsed.searchParams.get('verification_status')).toBe('verified');
     expect(parsed.searchParams.get('limit')).toBe('20');
     expect(parsed.searchParams.get('offset')).toBe('40');
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
   });
 
   it('supports include_unverified=true and verification_status=unverified_incomplete', async () => {
@@ -166,7 +168,8 @@ describe('Correlations API Client (V1 & V2)', () => {
     expect(parsed.searchParams.get('limit')).toBe('10');
     expect(parsed.searchParams.get('offset')).toBe('5');
     expect(parsed.searchParams.has('verification_status')).toBe(false);
-    expect(init.signal).toBe(controller.signal);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal).not.toBe(controller.signal);
     expect(res.items).toEqual([]);
     expect(res.total).toBe(0);
   });

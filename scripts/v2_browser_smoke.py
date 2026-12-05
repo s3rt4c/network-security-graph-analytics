@@ -1510,6 +1510,19 @@ def run_browser_smoke() -> None:
         assert post_browser_snapshot == pre_browser_snapshot, (
             "Browser interaction altered disposable Neo4j graph or schema snapshot!"
         )
+
+        # 6. Phase 5D.1B: Isolated intercepted browser resilience checks (separate browser session;
+        # simulated 503/504/delayed-abort/import-uncertainty routes never mutate Neo4j).
+        _run_intercepted_resilience_browser_checks(
+            vite_url=f"http://{_VITE_HOST}:{_VITE_PORT}/",
+            corp_domain=_CORP_DOMAIN,
+            branch_domain=_BRANCH_DOMAIN,
+        )
+        post_resilience_snapshot = _snapshot_full_disposable_graph(driver)
+        assert post_resilience_snapshot == pre_browser_snapshot, (
+            "Intercepted browser resilience checks altered disposable Neo4j graph or schema snapshot!"
+        )
+
         smoke_succeeded = True
         print("V2 BROWSER E2E SMOKE PASSED: Neo4j -> FastAPI -> React Chromium read-only flow verified.")
     finally:
@@ -1537,6 +1550,288 @@ def run_browser_smoke() -> None:
                             f"Post-smoke cleanup left {remaining} residual node(s) in disposable Neo4j."
                         )
         driver.close()
+
+
+def _run_intercepted_resilience_browser_checks(
+    *,
+    vite_url: str,
+    corp_domain: str,
+    branch_domain: str,
+) -> None:
+    """Run targeted Chromium resilience checks using controlled Playwright route interception.
+
+    Clearly separated from the real-backend read-only smoke pass:
+    - Simulated HTTP 503 + user Retry recovery on Suricata Events.
+    - Simulated HTTP 504 HTML proxy error sanitization + user Retry recovery on Zeek Flows.
+    - Simulated delayed GET + filter-change AbortController cancellation + stale-response safety.
+    - Fully isolated intercepted Import uncertainty flow (POST /api/v1/import intercepted at browser
+      route layer and never sent to FastAPI/Neo4j), followed by real read-only workspace inspection.
+    """
+    from playwright.sync_api import sync_playwright
+
+    resilience_page_errors: List[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            # --- Scenario 1 & 2: Intercepted HTTP 503 / 504 + User-Triggered Read Retry Recovery ---
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
+
+            fail_alert_events_503 = {"active": True}
+            fail_flow_obs_504 = {"active": True}
+
+            def _intercept_503_while_active(route) -> None:
+                qs = parse_qs(urlparse(route.request.url).query)
+                if fail_alert_events_503["active"] and qs.get("limit") == ["50"]:
+                    route.fulfill(
+                        status=503,
+                        content_type="application/json",
+                        body=json.dumps({"detail": "Database service temporarily busy or unavailable"}),
+                    )
+                    return
+                route.continue_()
+
+            def _intercept_504_html_while_active(route) -> None:
+                qs = parse_qs(urlparse(route.request.url).query)
+                if fail_flow_obs_504["active"] and qs.get("limit") == ["50"]:
+                    route.fulfill(
+                        status=504,
+                        content_type="text/html",
+                        body="<html><body><h1>504 Gateway Time-out</h1>nginx/1.25</body></html>",
+                    )
+                    return
+                route.continue_()
+
+            page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
+            page.get_by_text("API Liveness").wait_for(timeout=15000)
+
+            page.route("**/api/v1/alert-events?*", _intercept_503_while_active)
+            page.get_by_role("button", name="Open Suricata Events").click()
+            page.get_by_text("Database Service Temporarily Unavailable (HTTP 503)").wait_for(
+                timeout=10000
+            )
+            fail_alert_events_503["active"] = False
+            page.get_by_role("button", name="Retry loading Suricata AlertEvents").click()
+            page.get_by_role("table", name="Suricata AlertEvents").get_by_text(
+                "SYNTHETIC Demo Strong Match TLS Observation"
+            ).wait_for(timeout=10000)
+            page.unroute("**/api/v1/alert-events?*", _intercept_503_while_active)
+
+            page.route("**/api/v1/flow-observations?*", _intercept_504_html_while_active)
+            page.get_by_role("tab", name="Zeek Flows").click()
+            page.get_by_text("Gateway Timeout (HTTP 504)").wait_for(timeout=10000)
+            assert "nginx/1.25" not in page.inner_text("body"), (
+                "Raw proxy HTML detail leaked into UI on HTTP 504"
+            )
+            fail_flow_obs_504["active"] = False
+            page.get_by_role("button", name="Retry loading Zeek FlowObservations").click()
+            page.get_by_role("table", name="Zeek FlowObservations").get_by_text(
+                "CDemoCorpStrong01"
+            ).wait_for(timeout=10000)
+            page.unroute("**/api/v1/flow-observations?*", _intercept_504_html_while_active)
+            page.close()
+
+            # --- Scenario 3: Delayed GET + Filter-Change Cancellation & Stale Response Safety ---
+            cancel_page = browser.new_page(viewport={"width": 1280, "height": 800})
+            cancel_page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
+            cancel_page.add_init_script(
+                f"""(() => {{
+                    window.__delayedBranchStarted = false;
+                    window.__delayedBranchAborted = false;
+                    const origFetch = window.fetch.bind(window);
+                    window.fetch = (input, init) => {{
+                        const url = typeof input === 'string' ? input : input.url;
+                        if (url.includes('/api/v1/alert-events') && url.includes('routing_domain_id={branch_domain}')) {{
+                            window.__delayedBranchStarted = true;
+                            return new Promise((resolve, reject) => {{
+                                const timer = setTimeout(() => {{
+                                    resolve(new Response(JSON.stringify({{
+                                        items: [{{
+                                            event_id: 'f'.repeat(64),
+                                            routing_domain_id: '{branch_domain}',
+                                            source_type: 'suricata',
+                                            sensor_id: 'suricata-branch-01',
+                                            sid: 9999999,
+                                            signature: 'STALE_DELAYED_BRANCH_RESPONSE',
+                                            severity: 1,
+                                            category: 'Test',
+                                            src_ip: '192.0.2.99',
+                                            dst_ip: '198.51.100.99',
+                                            src_port: 1234,
+                                            dst_port: 80,
+                                            protocol: 'TCP',
+                                            timestamp_source: '2026-11-23T10:00:00Z',
+                                            timestamp_epoch_decimal: '1795428000',
+                                            has_persisted_correlation: false
+                                        }}],
+                                        total: 1,
+                                        limit: 50,
+                                        offset: 0
+                                    }}), {{ status: 200, headers: {{ 'Content-Type': 'application/json' }} }}));
+                                }}, 1500);
+                                if (init && init.signal) {{
+                                    init.signal.addEventListener('abort', () => {{
+                                        window.__delayedBranchAborted = true;
+                                        clearTimeout(timer);
+                                        reject(new DOMException('Aborted', 'AbortError'));
+                                    }}, {{ once: true }});
+                                }}
+                            }});
+                        }}
+                        return origFetch(input, init);
+                    }};
+                }})();"""
+            )
+            cancel_page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
+            cancel_page.get_by_role("button", name="Open Suricata Events").click()
+            cancel_table = cancel_page.get_by_role("table", name="Suricata AlertEvents")
+            cancel_table.get_by_text("SYNTHETIC Demo Strong Match TLS Observation").wait_for(
+                timeout=10000
+            )
+
+            # Start slow branch query, then immediately supersede with corp filter
+            cancel_page.get_by_role("textbox", name="RoutingDomain").fill(branch_domain)
+            cancel_page.get_by_role("button", name="Apply Filters").click()
+            cancel_page.wait_for_function("() => window.__delayedBranchStarted === true", timeout=5000)
+
+            cancel_page.get_by_role("textbox", name="RoutingDomain").fill(corp_domain)
+            with cancel_page.expect_response(
+                lambda r: urlparse(r.url).path == "/api/v1/alert-events"
+                and parse_qs(urlparse(r.url).query).get("routing_domain_id") == [corp_domain],
+                timeout=15000,
+            ) as corp_resp_info:
+                cancel_page.get_by_role("button", name="Apply Filters").click()
+            assert corp_resp_info.value.status == 200
+
+            assert cancel_page.evaluate("() => window.__delayedBranchAborted") is True, (
+                "Expected filter change to abort in-flight delayed GET via AbortController"
+            )
+            cancel_table.get_by_text("SYNTHETIC Demo Strong Match TLS Observation").wait_for(
+                timeout=10000
+            )
+            assert cancel_table.get_by_text("STALE_DELAYED_BRANCH_RESPONSE").count() == 0
+            assert cancel_page.get_by_text("Request Timed Out").count() == 0
+            assert cancel_page.get_by_text("Network Connection Error").count() == 0
+            cancel_page.close()
+
+            # --- Scenario 4: Isolated Intercepted Import Uncertainty Flow (zero backend POSTs) ---
+            import_page = browser.new_page(viewport={"width": 1280, "height": 800})
+            import_page.on("pageerror", lambda err: resilience_page_errors.append(str(err)))
+            intercepted_import_posts = {"count": 0}
+
+            def _intercept_import_routes(route) -> None:
+                path = urlparse(route.request.url).path
+                if path == "/api/v1/import/status":
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "enabled": True,
+                                "max_file_size_bytes": 10485760,
+                                "max_file_size_mb": 10,
+                            }
+                        ),
+                    )
+                    return
+                if path == "/api/v1/import/validate":
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "valid": True,
+                                "can_import": True,
+                                "traffic": {
+                                    "provided": True,
+                                    "filename": "synthetic.tsv",
+                                    "total_raw_records": 1,
+                                    "valid_records": 1,
+                                    "skipped_records": 0,
+                                    "duplicate_records": 0,
+                                    "warning_counts": {},
+                                    "sample_errors": [],
+                                },
+                                "alerts": {
+                                    "provided": False,
+                                    "filename": None,
+                                    "total_raw_records": None,
+                                    "valid_records": None,
+                                    "skipped_records": None,
+                                    "duplicate_records": None,
+                                    "warning_counts": {},
+                                    "sample_errors": [],
+                                },
+                                "message": "Validation succeeded: 1 dataset(s) ready for analysis.",
+                            }
+                        ),
+                    )
+                    return
+                if path == "/api/v1/import":
+                    intercepted_import_posts["count"] += 1
+                    route.fulfill(
+                        status=504,
+                        content_type="application/json",
+                        body=json.dumps({"detail": "Database query timed out"}),
+                    )
+                    return
+                route.abort()
+
+            import_page.route("**/api/v1/import**", _intercept_import_routes)
+            import_page.goto(vite_url, wait_until="domcontentloaded", timeout=30000)
+            import_page.get_by_role("button", name="Import Data", exact=True).click()
+            import_page.get_by_role("heading", name="Network Traffic", exact=True).wait_for(
+                timeout=10000
+            )
+
+            import_page.get_by_test_id("traffic-file-input").set_input_files(
+                {
+                    "name": "synthetic.tsv",
+                    "mimeType": "text/tab-separated-values",
+                    "buffer": b"192.0.2.10\t198.51.100.20\tTCP\t00:11:22:33:44:55\t66:77:88:99:aa:bb\t1\t100\n",
+                }
+            )
+            import_page.get_by_role("button", name="Validate Files").click()
+            ack_box = import_page.get_by_test_id("replace-acknowledge-checkbox")
+            ack_box.wait_for(timeout=10000)
+            ack_box.check()
+            import_page.get_by_role("button", name="Import & Analyze").click()
+
+            uncertainty_panel = import_page.get_by_test_id("import-uncertain-outcome-panel")
+            uncertainty_panel.get_by_text("Import outcome unknown.").wait_for(timeout=10000)
+            assert intercepted_import_posts["count"] == 1, (
+                f"Expected strictly 1 intercepted import POST (no auto-retry), got {intercepted_import_posts['count']}"
+            )
+            assert ack_box.is_checked() is False
+            assert ack_box.is_disabled() is True
+            assert import_page.get_by_role("button", name="Import & Analyze").is_disabled() is True
+
+            # Exercise real read-only workspace inspection without falsely marking commit/rollback
+            import_page.get_by_test_id("inspect-workspace-state-btn").click()
+            snapshot_box = import_page.get_by_test_id("workspace-inspection-snapshot")
+            snapshot_box.get_by_text("Current Read-Only Workspace Snapshot").wait_for(timeout=10000)
+            snapshot_box.get_by_text("7", exact=True).wait_for(timeout=10000)
+            snapshot_box.get_by_text("9", exact=True).wait_for(timeout=10000)
+            assert uncertainty_panel.is_visible() is True
+
+            # Explicit operator unlock still requires fresh destructive confirmation checkbox
+            import_page.get_by_test_id("acknowledge-uncertainty-btn").click()
+            uncertainty_panel.wait_for(state="detached", timeout=10000)
+            assert ack_box.is_checked() is False
+            assert ack_box.is_disabled() is False
+            assert import_page.get_by_role("button", name="Import & Analyze").is_disabled() is True
+            import_page.close()
+        finally:
+            browser.close()
+
+    assert not resilience_page_errors, (
+        f"Uncaught browser JS errors during intercepted resilience checks: {resilience_page_errors}"
+    )
+    print(
+        "INTERCEPTED BROWSER RESILIENCE CHECKS PASSED: "
+        "HTTP 503/504 recovery, delayed GET abort/stale safety, and isolated import uncertainty verified."
+    )
 
 
 if __name__ == "__main__":
