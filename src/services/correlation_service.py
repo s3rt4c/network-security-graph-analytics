@@ -27,10 +27,14 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import json
 import logging
+import os
+import re
+import stat
 import sys
-from typing import Iterable, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from neo4j import GraphDatabase
 
@@ -47,8 +51,14 @@ from src.graph.schema import (
     ensure_schema,
     verify_schema_read_only,
 )
+from src.ingestion.v2_models import format_canonical_decimal
 
 logger = logging.getLogger(__name__)
+
+# Strict unsigned base-10 decimal grammar (no sign, whitespace, underscores, or exponent)
+_STRICT_NON_NEGATIVE_DECIMAL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+MAX_DECIMAL_ARG_LENGTH = 64
+MAX_SENSOR_PAIRS_FILE_BYTES = 1024 * 1024  # 1 MiB hard cap for --sensor-pairs-file
 
 
 @dataclass(frozen=True)
@@ -288,6 +298,329 @@ def run_alert_flow_correlation(
     )
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if value contains any ASCII C0/DEL or Unicode C1 control character."""
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def parse_non_negative_decimal_arg(
+    raw: Optional[str],
+    *,
+    flag_name: str,
+) -> Decimal:
+    """Parse a strict unsigned base-10 decimal CLI argument in seconds without float coercion.
+
+    Contract:
+    - ``None`` (flag omitted) returns ``Decimal("0")``.
+    - Explicit strings must match ``^[0-9]+(?:\\.[0-9]+)?$`` with length <= 64 and ASCII digits only.
+    - Rejects empty/whitespace strings, leading/trailing whitespace, control characters, signs
+      (``+``/``-``), underscores, scientific notation (``1e-3``), ``NaN``/``Infinity``, leading or
+      trailing dots (``.5`` / ``5.``), and non-ASCII digits.
+    - Preserves full exact Decimal precision (including sub-nanosecond values) and verifies
+      compatibility with ``format_canonical_decimal()``.
+    """
+    if raw is None:
+        return Decimal("0")
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {flag_name}: expected a decimal string, got {type(raw).__name__}.")
+    if _has_control_chars(raw):
+        raise ValueError(f"Invalid {flag_name}: control characters are not permitted.")
+    if not raw:
+        raise ValueError(f"Invalid {flag_name}: empty value is not permitted.")
+    if len(raw) > MAX_DECIMAL_ARG_LENGTH:
+        raise ValueError(
+            f"Invalid {flag_name}: value exceeds maximum length of {MAX_DECIMAL_ARG_LENGTH} characters."
+        )
+    if not raw.isascii() or not _STRICT_NON_NEGATIVE_DECIMAL_RE.fullmatch(raw):
+        raise ValueError(
+            f"Invalid {flag_name}: expected an unsigned finite base-10 decimal in seconds "
+            "(digits with optional fractional part, e.g. '0', '0.5', '1.25')."
+        )
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid {flag_name}: could not parse decimal value {raw!r}.") from exc
+
+    if not value.is_finite() or value < 0:
+        raise ValueError(f"Invalid {flag_name}: must be a finite non-negative Decimal.")
+
+    format_canonical_decimal(value)
+    return value
+
+
+def _validate_cli_sensor_id(raw: Any, *, label: str) -> str:
+    """Validate and canonically normalize a sensor ID provided via CLI flags or JSON."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {label}: expected a non-empty string, got {type(raw).__name__}.")
+    if _has_control_chars(raw):
+        raise ValueError(f"Invalid {label}: control characters are not permitted.")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(f"Invalid {label}: sensor ID must be non-empty.")
+    return cleaned.lower()
+
+
+def parse_sensor_pair_arg(raw: str) -> Tuple[str, str]:
+    """Parse one ``SURICATA_SENSOR=ZEEK_SENSOR`` CLI argument strictly."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid --sensor-pair: expected a string, got {type(raw).__name__}.")
+    if _has_control_chars(raw):
+        raise ValueError("Invalid --sensor-pair: control characters are not permitted.")
+    if raw.count("=") != 1:
+        raise ValueError(
+            "Invalid --sensor-pair: expected exactly one '=' separator in 'SURICATA_SENSOR=ZEEK_SENSOR'."
+        )
+    left, right = raw.split("=", 1)
+    suricata_id = _validate_cli_sensor_id(left, label="suricata_sensor_id in --sensor-pair")
+    zeek_id = _validate_cli_sensor_id(right, label="zeek_sensor_id in --sensor-pair")
+    return suricata_id, zeek_id
+
+
+def parse_sensor_pair_args(raw_pairs: Sequence[str]) -> Dict[str, List[str]]:
+    """Parse repeatable ``--sensor-pair`` values into a deterministic canonical mapping."""
+    if isinstance(raw_pairs, (str, bytes)) or not raw_pairs:
+        raise ValueError("At least one --sensor-pair entry is required.")
+    merged: Dict[str, set[str]] = {}
+    for entry in raw_pairs:
+        suricata_id, zeek_id = parse_sensor_pair_arg(entry)
+        merged.setdefault(suricata_id, set()).add(zeek_id)
+    return {s_id: sorted(z_ids) for s_id, z_ids in sorted(merged.items())}
+
+
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """JSON object_pairs_hook rejecting duplicate raw or normalized sensor ID keys."""
+    result: Dict[str, Any] = {}
+    seen_raw: set[str] = set()
+    seen_norm: Dict[str, str] = {}
+    for key, value in pairs:
+        if not isinstance(key, str):
+            raise ValueError("Invalid --sensor-pairs-file: JSON object keys must be strings.")
+        if _has_control_chars(key):
+            raise ValueError(
+                "Invalid --sensor-pairs-file: control characters are not permitted in JSON keys."
+            )
+        norm_key = key.strip().lower()
+        if not norm_key:
+            raise ValueError("Invalid --sensor-pairs-file: JSON keys must be non-empty sensor IDs.")
+        if key in seen_raw:
+            raise ValueError(f"Invalid --sensor-pairs-file: duplicate key {key!r}.")
+        if norm_key in seen_norm:
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: duplicate normalized suricata_sensor_id {norm_key!r} "
+                f"(conflicts with {seen_norm[norm_key]!r})."
+            )
+        seen_raw.add(key)
+        seen_norm[norm_key] = key
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid --sensor-pairs-file: non-standard JSON constant {token!r} is not permitted.")
+
+
+def load_sensor_pairs_file(file_path: str) -> Dict[str, List[str]]:
+    """Load and strictly validate a UTF-8 JSON explicit sensor-pairs file (max 1 MiB).
+
+    Expected schema:
+        ``{ "suricata_sensor_id": ["zeek_sensor_id", ...] }``
+
+    Rejects missing files, directories, non-regular files (FIFOs/devices/sockets),
+    files exceeding 1 MiB (via fstat + bounded read), invalid UTF-8, malformed or
+    excessively nested JSON, duplicate raw or case/whitespace-normalized keys,
+    empty objects/lists, non-list values (including strings-as-iterables, numbers,
+    booleans, nulls, nested objects/arrays), and control characters. Clock-offset fields
+    are not accepted in this schema.
+    """
+    if not isinstance(file_path, str) or _has_control_chars(file_path) or not file_path.strip():
+        raise ValueError(
+            "Invalid --sensor-pairs-file: expected a non-empty file path without control characters."
+        )
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(file_path, open_flags)
+    except IsADirectoryError as exc:
+        raise ValueError(
+            f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+        ) from exc
+    except PermissionError as exc:
+        if os.path.isdir(file_path):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+            ) from exc
+        raise
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"--sensor-pairs-file not found: {file_path}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path is a directory, not a file: {file_path}"
+            )
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: path must be a regular file: {file_path}"
+            )
+        if st.st_size > MAX_SENSOR_PAIRS_FILE_BYTES:
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: file exceeds maximum allowed size of "
+                f"{MAX_SENSOR_PAIRS_FILE_BYTES} bytes (1 MiB)."
+            )
+    except Exception:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as fh:
+        raw_bytes = fh.read(MAX_SENSOR_PAIRS_FILE_BYTES + 1)
+
+    if len(raw_bytes) > MAX_SENSOR_PAIRS_FILE_BYTES:
+        raise ValueError(
+            f"Invalid --sensor-pairs-file: file exceeds maximum allowed size of "
+            f"{MAX_SENSOR_PAIRS_FILE_BYTES} bytes (1 MiB)."
+        )
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid --sensor-pairs-file: file must be valid UTF-8 ({exc}).") from exc
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(
+            f"Invalid --sensor-pairs-file: malformed or excessively nested JSON ({exc})."
+        ) from exc
+
+    if not isinstance(parsed, dict) or not parsed:
+        raise ValueError(
+            "Invalid --sensor-pairs-file: root must be a non-empty JSON object mapping "
+            "suricata_sensor_id to a non-empty list of zeek_sensor_id strings."
+        )
+
+    normalized: Dict[str, List[str]] = {}
+    for raw_suricata, raw_zeek_list in parsed.items():
+        s_id = _validate_cli_sensor_id(
+            raw_suricata,
+            label="suricata_sensor_id key in --sensor-pairs-file",
+        )
+        if not isinstance(raw_zeek_list, list) or not raw_zeek_list:
+            raise ValueError(
+                f"Invalid --sensor-pairs-file: value for {raw_suricata!r} must be a non-empty JSON list "
+                "of non-empty zeek_sensor_id strings."
+            )
+        zeek_set: set[str] = set()
+        for idx, raw_zeek in enumerate(raw_zeek_list):
+            if not isinstance(raw_zeek, str):
+                raise ValueError(
+                    f"Invalid --sensor-pairs-file: entry #{idx} for {raw_suricata!r} must be a non-empty "
+                    f"string, got {type(raw_zeek).__name__}."
+                )
+            zeek_set.add(
+                _validate_cli_sensor_id(
+                    raw_zeek,
+                    label=f"zeek_sensor_id[{idx}] for {raw_suricata!r} in --sensor-pairs-file",
+                )
+            )
+        normalized[s_id] = sorted(zeek_set)
+
+    return {s_id: normalized[s_id] for s_id in sorted(normalized)}
+
+
+def build_sensor_pairing_policy(
+    *,
+    mode: str,
+    sensor_pairs: Optional[Sequence[str]] = None,
+    sensor_pairs_file: Optional[str] = None,
+) -> SensorPairingPolicy:
+    """Build a validated SensorPairingPolicy from CLI arguments with strict fail-closed rules."""
+    has_cli_pairs = sensor_pairs is not None
+    has_pairs_file = sensor_pairs_file is not None
+
+    if has_cli_pairs and has_pairs_file:
+        raise ValueError(
+            "--sensor-pair and --sensor-pairs-file are mutually exclusive; "
+            "specify only one source of explicit sensor pairs."
+        )
+
+    try:
+        policy_mode = SensorPolicyMode(mode)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported --sensor-policy-mode: {mode!r}.") from exc
+
+    if policy_mode != SensorPolicyMode.EXPLICIT_PAIRS:
+        if has_cli_pairs or has_pairs_file:
+            raise ValueError(
+                f"--sensor-pair and --sensor-pairs-file require --sensor-policy-mode "
+                f"{SensorPolicyMode.EXPLICIT_PAIRS.value} (got {policy_mode.value})."
+            )
+        if policy_mode == SensorPolicyMode.SAME_SENSOR_ID:
+            return SensorPairingPolicy.same_sensor_id()
+        return SensorPairingPolicy.any_in_domain()
+
+    if not has_cli_pairs and not has_pairs_file:
+        raise ValueError(
+            f"--sensor-policy-mode {SensorPolicyMode.EXPLICIT_PAIRS.value} requires either "
+            "repeatable --sensor-pair or --sensor-pairs-file."
+        )
+
+    if has_cli_pairs:
+        pairs_map = parse_sensor_pair_args(sensor_pairs)
+    else:
+        assert sensor_pairs_file is not None
+        pairs_map = load_sensor_pairs_file(sensor_pairs_file)
+
+    return SensorPairingPolicy.from_explicit_pairs(pairs_map)
+
+
+def build_correlation_policy_from_args(args: argparse.Namespace) -> CorrelationPolicy:
+    """Construct a validated CorrelationPolicy from parsed CLI arguments.
+
+    Precedence & Safety:
+    - Policy defaults are the base (0s tolerances, allow_tolerance_match=False,
+      allow_missing_zeek_end=False, ANY_IN_DOMAIN); explicit CLI flags override defaults.
+    - Nonzero temporal tolerances never auto-enable ``allow_tolerance_match`` or
+      ``allow_missing_zeek_end``.
+    """
+    pre_start = parse_non_negative_decimal_arg(
+        args.pre_start_tolerance_sec,
+        flag_name="--pre-start-tolerance-sec",
+    )
+    post_end = parse_non_negative_decimal_arg(
+        args.post_end_tolerance_sec,
+        flag_name="--post-end-tolerance-sec",
+    )
+    point_post = parse_non_negative_decimal_arg(
+        args.point_observation_post_tolerance_sec,
+        flag_name="--point-observation-post-tolerance-sec",
+    )
+    sensor_policy = build_sensor_pairing_policy(
+        mode=args.sensor_policy_mode,
+        sensor_pairs=args.sensor_pairs,
+        sensor_pairs_file=args.sensor_pairs_file,
+    )
+    if not isinstance(args.disallow_default_domain, bool):
+        raise ValueError(
+            f"disallow_default_domain must be a bool, got {args.disallow_default_domain!r}"
+        )
+    return CorrelationPolicy(
+        pre_start_tolerance_sec=pre_start,
+        post_end_tolerance_sec=post_end,
+        point_observation_post_tolerance_sec=point_post,
+        allow_tolerance_match=args.allow_tolerance_match,
+        allow_missing_zeek_end=args.allow_missing_zeek_end,
+        sensor_policy=sensor_policy,
+        require_community_id=args.require_community_id,
+        allow_default_domain=not args.disallow_default_domain,
+        candidate_cap=args.candidate_cap,
+    )
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run bounded Zeek-Suricata AlertEvent correlation and reconciliation (Phase 4B)."
@@ -333,10 +666,70 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum FlowObservation candidates per AlertEvent before failing closed (default: 200).",
     )
     parser.add_argument(
+        "--pre-start-tolerance-sec",
+        type=str,
+        default=None,
+        help=(
+            "Optional non-negative base-10 decimal tolerance in seconds before Zeek flow start "
+            "(default: 0; does NOT auto-enable --allow-tolerance-match)."
+        ),
+    )
+    parser.add_argument(
+        "--post-end-tolerance-sec",
+        type=str,
+        default=None,
+        help=(
+            "Optional non-negative base-10 decimal tolerance in seconds after Zeek flow end "
+            "(default: 0; does NOT auto-enable --allow-tolerance-match)."
+        ),
+    )
+    parser.add_argument(
+        "--point-observation-post-tolerance-sec",
+        type=str,
+        default=None,
+        help=(
+            "Optional non-negative base-10 decimal tolerance in seconds after Zeek flow start "
+            "for point observations or missing Zeek end (default: 0)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-tolerance-match",
+        action="store_true",
+        help="Explicit opt-in allowing tolerance-window matches to qualify for automatic STRONG correlation.",
+    )
+    parser.add_argument(
+        "--allow-missing-zeek-end",
+        action="store_true",
+        help="Explicit opt-in allowing NEAR_START_NO_END matches to qualify for automatic STRONG correlation.",
+    )
+    parser.add_argument(
         "--sensor-policy-mode",
-        choices=[SensorPolicyMode.ANY_IN_DOMAIN.value, SensorPolicyMode.SAME_SENSOR_ID.value],
+        choices=[
+            SensorPolicyMode.ANY_IN_DOMAIN.value,
+            SensorPolicyMode.SAME_SENSOR_ID.value,
+            SensorPolicyMode.EXPLICIT_PAIRS.value,
+        ],
         default=SensorPolicyMode.ANY_IN_DOMAIN.value,
         help="Cross-sensor pairing policy (default: ANY_IN_DOMAIN).",
+    )
+    parser.add_argument(
+        "--sensor-pair",
+        action="append",
+        dest="sensor_pairs",
+        default=None,
+        help=(
+            "Explicit Suricata-to-Zeek sensor pairing in 'SURICATA_SENSOR=ZEEK_SENSOR' format "
+            "(repeatable; requires --sensor-policy-mode EXPLICIT_PAIRS; mutually exclusive with --sensor-pairs-file)."
+        ),
+    )
+    parser.add_argument(
+        "--sensor-pairs-file",
+        type=str,
+        default=None,
+        help=(
+            "Path to UTF-8 JSON file mapping {\"suricata_sensor_id\": [\"zeek_sensor_id\", ...]} "
+            "(max 1 MiB; requires --sensor-policy-mode EXPLICIT_PAIRS; mutually exclusive with --sensor-pair)."
+        ),
     )
     parser.add_argument(
         "--require-community-id",
@@ -366,17 +759,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     try:
-        sensor_policy = (
-            SensorPairingPolicy.same_sensor_id()
-            if args.sensor_policy_mode == SensorPolicyMode.SAME_SENSOR_ID.value
-            else SensorPairingPolicy.any_in_domain()
-        )
-        policy = CorrelationPolicy(
-            sensor_policy=sensor_policy,
-            require_community_id=args.require_community_id,
-            allow_default_domain=not args.disallow_default_domain,
-            candidate_cap=args.candidate_cap,
-        )
+        policy = build_correlation_policy_from_args(args)
         summary = run_alert_flow_correlation(
             policy=policy,
             routing_domain_id=args.routing_domain_id,
@@ -394,6 +777,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         MigrationRequiredError,
         SchemaNotReadyError,
         EnvironmentError,
+        OSError,
     ) as exc:
         logger.error("Correlation runner failed: %s", exc)
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -115,11 +115,23 @@ Edges are created strictly for `COMPLETE` + `STRONG` (`auto_correlate_allowed=Tr
   - **Concurrent changes between pages:** New alerts inserted strictly after `next_cursor` are picked up on subsequent pages; backfilled historical alerts inserted at or before `next_cursor` are covered on the next full pass starting from `after_cursor=None`. A single bounded page with `has_more=True` never claims complete workspace coverage.
   - **Explicit `event_ids` safety:** Passing more than `max_alerts` distinct explicit `event_ids` raises `ValueError` rather than silently truncating requested IDs; `after_cursor` cannot be combined with explicit `event_ids`.
   - **`only_uncorrelated=True` boundary:** Filters to alerts currently lacking outgoing `:CORRELATED_WITH` edges and is **unsuitable for stale-edge revalidation** (it skips previously correlated alerts that may have become `AMBIGUOUS` or `REJECTED`). Use default `only_uncorrelated=False` with keyset pagination for full reconciliation sweeps.
+- **CLI Policy Configuration & Precedence (Phase 5D.3):**
+  - Policy defaults remain the conservative base (`0` tolerances, `allow_tolerance_match=False`, `allow_missing_zeek_end=False`, `ANY_IN_DOMAIN`, `candidate_cap=200`); explicit CLI flags override defaults and omitting all new flags produces the exact default `CorrelationPolicy()` and `policy_fingerprint`.
+  - **Temporal Tolerance Flags (Exact `Decimal`):**
+    - `--pre-start-tolerance-sec`, `--post-end-tolerance-sec`, and `--point-observation-post-tolerance-sec` accept only strict unsigned ASCII base-10 decimal strings matching `^[0-9]+(?:\.[0-9]+)?$` (max 64 characters; never converted via `float`, preserving sub-nanosecond precision). Empty strings, whitespace, control characters, signs (`+`/`-`), underscores, scientific notation (`1e-3`), `NaN`/`Infinity`, and leading/trailing dots (`.5` / `5.`) fail closed with exit code `1` before contacting Neo4j.
+    - Passing nonzero temporal tolerances **never** auto-enables `--allow-tolerance-match` or `--allow-missing-zeek-end`. Automatic `STRONG` promotion for tolerance-window or `NEAR_START_NO_END` matches always requires explicit opt-in via `--allow-tolerance-match` and/or `--allow-missing-zeek-end`.
+  - **Sensor Pairing Policy (`EXPLICIT_PAIRS`):**
+    - `--sensor-policy-mode` supports `ANY_IN_DOMAIN` (default), `SAME_SENSOR_ID`, and `EXPLICIT_PAIRS`.
+    - Explicit pairs may be supplied via **either** repeatable `--sensor-pair SURICATA_SENSOR=ZEEK_SENSOR` **or** `--sensor-pairs-file <path.json>` (bounded UTF-8 JSON file, max 1 MiB, schema `{"suricata_sensor_id": ["zeek_sensor_id", ...]}`).
+    - **Fail-closed precedence & mutual exclusion:** `--sensor-pair` and `--sensor-pairs-file` are mutually exclusive, both require explicit `--sensor-policy-mode EXPLICIT_PAIRS` (never silently switching modes), and `--sensor-policy-mode EXPLICIT_PAIRS` without either source fails closed. Repeatable `--sensor-pair` flags targeting the same normalized Suricata sensor merge deterministically (order- and case-insensitive); `--sensor-pairs-file` strictly rejects duplicate raw or case/whitespace-normalized keys, non-list values, empty lists/strings, and control characters.
+    - **Deferred Scope:** Sensor clock-offset CLI exposure (`pair_clock_offsets`) remains explicitly deferred and is not accepted in `--sensor-pairs-file` or CLI flags.
 - CLI invocation:
   ```bash
   python -m src.services.correlation_service --routing-domain-id corp --batch-size 100 --dry-run
   python -m src.services.correlation_service --routing-domain-id corp --max-alerts 500 --after-cursor '{"event_id":"...","timestamp_epoch_ns":1795200110000000000}'
   python -m src.services.correlation_service --routing-domain-id corp --only-uncorrelated --max-alerts 500
+  python -m src.services.correlation_service --routing-domain-id corp --post-end-tolerance-sec 1.5 --allow-tolerance-match --sensor-policy-mode EXPLICIT_PAIRS --sensor-pair suricata-edge=zeek-edge --sensor-pair suricata-edge=zeek-dmz --dry-run
+  python -m src.services.correlation_service --routing-domain-id corp --point-observation-post-tolerance-sec 2.0 --allow-missing-zeek-end --sensor-policy-mode EXPLICIT_PAIRS --sensor-pairs-file ./sensor_pairs.json --dry-run
   ```
 
 ---
