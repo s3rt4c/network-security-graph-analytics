@@ -136,8 +136,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
 
       const errors: string[] = [];
 
-      if (alertsRes.status === 'fulfilled') {
+      if (
+        alertsRes.status === 'fulfilled' &&
+        alertsRes.value &&
+        typeof alertsRes.value === 'object'
+      ) {
         setV2AlertEventsTotal(alertsRes.value.total);
+      } else if (alertsRes.status === 'fulfilled') {
+        setV2AlertEventsTotal(null);
+        errors.push('Received an unexpected or malformed response from the server.');
       } else if (!isAbortError(alertsRes.reason)) {
         setV2AlertEventsTotal(null);
         errors.push(
@@ -145,8 +152,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
         );
       }
 
-      if (verifiedRes.status === 'fulfilled') {
+      if (
+        verifiedRes.status === 'fulfilled' &&
+        verifiedRes.value &&
+        typeof verifiedRes.value === 'object'
+      ) {
         setV2VerifiedTotal(verifiedRes.value.total);
+      } else if (verifiedRes.status === 'fulfilled') {
+        setV2VerifiedTotal(null);
+        errors.push('Received an unexpected or malformed response from the server.');
       } else if (!isAbortError(verifiedRes.reason)) {
         setV2VerifiedTotal(null);
         errors.push(
@@ -154,8 +168,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
         );
       }
 
-      if (unverifiedIncompleteRes.status === 'fulfilled') {
+      if (
+        unverifiedIncompleteRes.status === 'fulfilled' &&
+        unverifiedIncompleteRes.value &&
+        typeof unverifiedIncompleteRes.value === 'object'
+      ) {
         setV2UnverifiedIncompleteTotal(unverifiedIncompleteRes.value.total);
+      } else if (unverifiedIncompleteRes.status === 'fulfilled') {
+        setV2UnverifiedIncompleteTotal(null);
+        errors.push('Received an unexpected or malformed response from the server.');
       } else if (!isAbortError(unverifiedIncompleteRes.reason)) {
         setV2UnverifiedIncompleteTotal(null);
         errors.push(
@@ -199,22 +220,34 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
       listAlertFacts({ limit: 1, offset: 0 }, controller.signal),
       listCommunications({ limit: 1, offset: 0 }, controller.signal),
       listTrafficAlertCorrelations(1, 0, controller.signal),
-    ])
-      .then(([ips, l2, alerts, comms, corrs]) => {
-        if (isCancelled || controller.signal.aborted) return;
-        if (ips.status === 'fulfilled') setIpCount(ips.value.total);
-        if (l2.status === 'fulfilled') setL2Count(l2.value.total);
-        if (alerts.status === 'fulfilled') setAlertCount(alerts.value.total);
-        if (comms.status === 'fulfilled') setCommCount(comms.value.total);
-        if (corrs.status === 'fulfilled') setCorrCount(corrs.value.total);
-        setLoading(false);
-      })
-      .catch((err: unknown) => {
-        if (!isCancelled && !controller.signal.aborted && !isAbortError(err)) {
-          setError(formatCompactReadError(err, 'Failed to load entity statistics'));
-          setLoading(false);
-        }
-      });
+    ]).then(([ips, l2, alerts, comms, corrs]) => {
+      if (isCancelled || controller.signal.aborted) return;
+      const results = [ips, l2, alerts, comms, corrs] as const;
+      if (ips.status === 'fulfilled' && ips.value && typeof ips.value === 'object') {
+        setIpCount(ips.value.total);
+      }
+      if (l2.status === 'fulfilled' && l2.value && typeof l2.value === 'object') {
+        setL2Count(l2.value.total);
+      }
+      if (alerts.status === 'fulfilled' && alerts.value && typeof alerts.value === 'object') {
+        setAlertCount(alerts.value.total);
+      }
+      if (comms.status === 'fulfilled' && comms.value && typeof comms.value === 'object') {
+        setCommCount(comms.value.total);
+      }
+      if (corrs.status === 'fulfilled' && corrs.value && typeof corrs.value === 'object') {
+        setCorrCount(corrs.value.total);
+      }
+      const nonAbortRejections = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected' && !isAbortError(r.reason)
+      );
+      if (nonAbortRejections.length === results.length) {
+        setError(
+          formatCompactReadError(nonAbortRejections[0].reason, 'Failed to load entity statistics')
+        );
+      }
+      setLoading(false);
+    });
 
     // Fetch Traffic Analytics Summary
     setAnalyticsLoading(true);

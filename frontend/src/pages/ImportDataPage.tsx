@@ -15,7 +15,12 @@ import {
   Search,
 } from 'lucide-react';
 import { ApiError, isAbortError } from '../api/client';
-import { getImportStatus, validateImportFiles, importWorkspaceData } from '../api/importData';
+import {
+  getImportStatus,
+  validateImportFiles,
+  importWorkspaceData,
+  type ImportFilesPayload,
+} from '../api/importData';
 import { getTrafficAnalyticsSummary } from '../api/network';
 import { listAlertFacts } from '../api/alerts';
 import { listAlertEvents, listFlowObservations } from '../api/observations';
@@ -28,7 +33,11 @@ import type {
   TrafficMetricsMode,
 } from '../api/types';
 import type { ActiveView } from '../components/layout/Header';
-import type { NavigationContext } from '../App';
+import type {
+  ActiveImportOperation,
+  DestructiveImportDispatchOutcome,
+  NavigationContext,
+} from '../App';
 import { Skeleton } from '../components/common/Skeleton';
 import {
   classifyDestructiveImportFailure,
@@ -45,6 +54,9 @@ interface ImportDataPageProps {
   onImportSuccess?: () => void;
   uncertainImport?: UncertainImportRecord | null;
   onUncertainImportChange?: (record: UncertainImportRecord | null) => void;
+  activeImportOperation?: ActiveImportOperation | null;
+  onExecuteImport?: (payload: ImportFilesPayload) => Promise<DestructiveImportDispatchOutcome>;
+  onAcknowledgeUncertainImport?: () => void;
 }
 
 interface WorkspaceInspectionSnapshot {
@@ -70,6 +82,9 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   onImportSuccess,
   uncertainImport: controlledUncertainImport,
   onUncertainImportChange,
+  activeImportOperation = null,
+  onExecuteImport,
+  onAcknowledgeUncertainImport,
 }) => {
   // Status state
   const [statusLoading, setStatusLoading] = useState<boolean>(true);
@@ -82,9 +97,13 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   const [trafficSizeError, setTrafficSizeError] = useState<string | null>(null);
   const [alertsSizeError, setAlertsSizeError] = useState<string | null>(null);
 
-  // Validation state (stateless, non-mutating)
+  // Validation state (stateless, non-mutating) and exact validated File object binding
   const [validating, setValidating] = useState<boolean>(false);
   const [validationResult, setValidationResult] = useState<ImportValidationResponse | null>(null);
+  const [validatedFiles, setValidatedFiles] = useState<{
+    trafficFile: File | null;
+    alertsFile: File | null;
+  } | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   // Replacement & Import state (destructive mutation)
@@ -93,24 +112,29 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   const [importResult, setImportResult] = useState<ImportResultResponse | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
+  const isControlledUncertain =
+    onExecuteImport !== undefined ||
+    onAcknowledgeUncertainImport !== undefined ||
+    onUncertainImportChange !== undefined;
+
   // Uncertain outcome state (controlled by App when mounted inside App, local fallback standalone)
   const [localUncertainImport, setLocalUncertainImport] = useState<UncertainImportRecord | null>(
     null
   );
-  const activeUncertainImport =
-    onUncertainImportChange !== undefined
-      ? (controlledUncertainImport ?? null)
-      : localUncertainImport;
+  const activeUncertainImport = isControlledUncertain
+    ? (controlledUncertainImport ?? null)
+    : localUncertainImport;
+  const isImportInFlight = importing || Boolean(activeImportOperation);
 
   const updateUncertainImport = useCallback(
     (record: UncertainImportRecord | null) => {
       if (onUncertainImportChange) {
         onUncertainImportChange(record);
-      } else {
+      } else if (!isControlledUncertain) {
         setLocalUncertainImport(record);
       }
     },
-    [onUncertainImportChange]
+    [isControlledUncertain, onUncertainImportChange]
   );
 
   // Post-uncertainty read-only workspace inspection state
@@ -131,6 +155,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   const validateControllerRef = useRef<AbortController | null>(null);
   const validatingRef = useRef<boolean>(false);
   const importingRef = useRef<boolean>(false);
+  const localImportOpIdRef = useRef<number>(0);
   const inspectionReqIdRef = useRef<number>(0);
   const inspectionControllerRef = useRef<AbortController | null>(null);
   const filesSelectionRef = useRef<{ trafficSelected: boolean; alertsSelected: boolean }>({
@@ -164,9 +189,8 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
       inspectionControllerRef.current?.abort();
       inspectionControllerRef.current = null;
 
-      // Navigating away while a destructive import is still in flight does NOT cancel
-      // the backend Neo4j transaction; surface uncertainty in parent app state.
-      if (importingRef.current && onUncertainImportChangeRef.current) {
+      // Legacy fallback if mounted with onUncertainImportChange without App-owned onExecuteImport.
+      if (importingRef.current && onUncertainImportChangeRef.current && !onExecuteImport) {
         onUncertainImportChangeRef.current({
           occurredAtIso: new Date().toISOString(),
           statusCode: null,
@@ -179,7 +203,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
         });
       }
     };
-  }, []);
+  }, [onExecuteImport]);
 
   // Fetch status on mount or retry (AbortController + request-ID guarded)
   const fetchStatus = useCallback(() => {
@@ -269,11 +293,13 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
 
   // Invalidate downstream validation and import state (preserves unresolved uncertain-outcome warning)
   const invalidateStaleState = () => {
+    validateReqIdRef.current += 1;
     validateControllerRef.current?.abort();
     validateControllerRef.current = null;
     validatingRef.current = false;
     setValidating(false);
     setValidationResult(null);
+    setValidatedFiles(null);
     setValidationError(null);
     setAcknowledged(false);
     setImportResult(null);
@@ -282,7 +308,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
 
   // Handle Traffic file change
   const handleTrafficChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (importingRef.current) return;
+    if (importingRef.current || Boolean(activeImportOperation)) return;
     const file = e.target.files?.[0] || null;
     invalidateStaleState();
 
@@ -302,7 +328,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   };
 
   const handleClearTraffic = () => {
-    if (importingRef.current) return;
+    if (importingRef.current || Boolean(activeImportOperation)) return;
     setTrafficFile(null);
     setTrafficSizeError(null);
     if (trafficInputRef.current) trafficInputRef.current.value = '';
@@ -311,7 +337,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
 
   // Handle Alerts file change
   const handleAlertsChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (importingRef.current) return;
+    if (importingRef.current || Boolean(activeImportOperation)) return;
     const file = e.target.files?.[0] || null;
     invalidateStaleState();
 
@@ -331,7 +357,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   };
 
   const handleClearAlerts = () => {
-    if (importingRef.current) return;
+    if (importingRef.current || Boolean(activeImportOperation)) return;
     setAlertsFile(null);
     setAlertsSizeError(null);
     if (alertsInputRef.current) alertsInputRef.current.value = '';
@@ -342,29 +368,28 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   const handleValidate = async () => {
     if (!trafficFile && !alertsFile) return;
     if (trafficSizeError || alertsSizeError) return;
-    if (validatingRef.current || importingRef.current) return;
+    if (validatingRef.current || importingRef.current || Boolean(activeImportOperation)) return;
 
     validateControllerRef.current?.abort();
     const controller = new AbortController();
     validateControllerRef.current = controller;
     const reqId = ++validateReqIdRef.current;
+    const filesSnapshot = {
+      trafficFile,
+      alertsFile,
+    };
 
     validatingRef.current = true;
     setValidating(true);
     setValidationError(null);
     setValidationResult(null);
+    setValidatedFiles(null);
     setAcknowledged(false);
     setImportResult(null);
     setImportError(null);
 
     try {
-      const res = await validateImportFiles(
-        {
-          trafficFile,
-          alertsFile,
-        },
-        controller.signal
-      );
+      const res = await validateImportFiles(filesSnapshot, controller.signal);
       if (
         controller.signal.aborted ||
         !isMountedRef.current ||
@@ -379,6 +404,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
         return;
       }
       setValidationResult(res);
+      setValidatedFiles(filesSnapshot);
     } catch (err: unknown) {
       if (
         controller.signal.aborted ||
@@ -402,28 +428,67 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
     }
   };
 
-  // Execute destructive workspace replacement (never automatically retried, duplicate-submit locked)
+  // Execute destructive workspace replacement (never automatically retried, duplicate-submit locked,
+  // and strictly bound to the exact File references that passed validation).
   const handleImport = async () => {
     if (!validationResult?.can_import || !acknowledged) return;
-    if (importingRef.current || validatingRef.current) return;
+    if (
+      !validatedFiles ||
+      validatedFiles.trafficFile !== trafficFile ||
+      validatedFiles.alertsFile !== alertsFile
+    ) {
+      return;
+    }
+    if (importingRef.current || validatingRef.current || Boolean(activeImportOperation)) return;
     if (activeUncertainImport !== null) return;
+
+    const boundPayload: ImportFilesPayload = {
+      trafficFile: validatedFiles.trafficFile,
+      alertsFile: validatedFiles.alertsFile,
+    };
 
     importingRef.current = true;
     setImporting(true);
     setImportError(null);
 
+    if (onExecuteImport) {
+      try {
+        const outcome = await onExecuteImport(boundPayload);
+        if (!isMountedRef.current) {
+          return;
+        }
+        if (outcome.status === 'succeeded') {
+          setImportResult(outcome.result);
+          setImportError(null);
+          setWorkspaceSnapshot(null);
+        } else if (outcome.status === 'known_rejected' || outcome.status === 'not_dispatched') {
+          setImportError(outcome.message);
+        } else if (outcome.status === 'uncertain') {
+          setAcknowledged(false);
+          setImportResult(null);
+          setImportError(null);
+          setWorkspaceSnapshot(null);
+        }
+      } finally {
+        importingRef.current = false;
+        if (isMountedRef.current) {
+          setImporting(false);
+        }
+      }
+      return;
+    }
+
+    // Standalone fallback path (when mounted without App-level operation ownership)
+    const opId = ++localImportOpIdRef.current;
     const selectionContext = {
-      trafficSelected: Boolean(trafficFile),
-      alertsSelected: Boolean(alertsFile),
+      trafficSelected: Boolean(boundPayload.trafficFile),
+      alertsSelected: Boolean(boundPayload.alertsFile),
     };
 
     try {
-      const res = await importWorkspaceData({
-        trafficFile,
-        alertsFile,
-      });
+      const res = await importWorkspaceData(boundPayload);
 
-      if (!isMountedRef.current) {
+      if (!isMountedRef.current || opId !== localImportOpIdRef.current) {
         return;
       }
 
@@ -432,7 +497,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
           200,
           'Incomplete or malformed import success payload',
           'The server returned an incomplete import response.',
-          { kind: 'INVALID_RESPONSE' }
+          { kind: 'INVALID_RESPONSE', dispatched: true }
         );
         const classified = classifyDestructiveImportFailure(malformedErr, selectionContext);
         if (classified.kind === 'uncertain_outcome') {
@@ -440,7 +505,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
           setImportResult(null);
           setImportError(null);
           setWorkspaceSnapshot(null);
-          updateUncertainImport(classified.record);
+          updateUncertainImport({ ...classified.record, operationId: opId });
         }
         return;
       }
@@ -452,15 +517,18 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
       // Reset cross-view investigation context in App.tsx
       onImportSuccess?.();
     } catch (err: unknown) {
+      if (opId !== localImportOpIdRef.current) {
+        return;
+      }
       const classified = classifyDestructiveImportFailure(err, selectionContext);
       if (!isMountedRef.current) {
         if (classified.kind === 'uncertain_outcome' && onUncertainImportChangeRef.current) {
-          onUncertainImportChangeRef.current(classified.record);
+          onUncertainImportChangeRef.current({ ...classified.record, operationId: opId });
         }
         return;
       }
 
-      if (classified.kind === 'known_rejected') {
+      if (classified.kind === 'known_rejected' || classified.kind === 'not_dispatched') {
         setImportError(classified.message);
       } else {
         // Ambiguous post-dispatch outcome: clear confirmation checkbox and require verification.
@@ -468,12 +536,14 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
         setImportResult(null);
         setImportError(null);
         setWorkspaceSnapshot(null);
-        updateUncertainImport(classified.record);
+        updateUncertainImport({ ...classified.record, operationId: opId });
       }
     } finally {
-      importingRef.current = false;
-      if (isMountedRef.current) {
-        setImporting(false);
+      if (opId === localImportOpIdRef.current) {
+        importingRef.current = false;
+        if (isMountedRef.current) {
+          setImporting(false);
+        }
       }
     }
   };
@@ -507,37 +577,78 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
 
       const readErrors: string[] = [];
 
-      const trafficMetricsMode =
-        summaryRes.status === 'fulfilled' ? summaryRes.value.traffic_metrics_mode : null;
-      const communicationAggregates =
-        summaryRes.status === 'fulfilled'
-          ? summaryRes.value.total_communication_aggregates
-          : null;
-      if (summaryRes.status === 'rejected' && !isAbortError(summaryRes.reason)) {
+      let trafficMetricsMode: TrafficMetricsMode | null = null;
+      let communicationAggregates: number | null = null;
+      if (summaryRes.status === 'fulfilled') {
+        if (
+          summaryRes.value &&
+          typeof summaryRes.value === 'object' &&
+          typeof summaryRes.value.total_communication_aggregates === 'number' &&
+          Number.isFinite(summaryRes.value.total_communication_aggregates) &&
+          typeof summaryRes.value.traffic_metrics_mode === 'string'
+        ) {
+          trafficMetricsMode = summaryRes.value.traffic_metrics_mode;
+          communicationAggregates = summaryRes.value.total_communication_aggregates;
+        } else {
+          readErrors.push('Traffic analytics summary: Received an unexpected or malformed response.');
+        }
+      } else if (!isAbortError(summaryRes.reason)) {
         readErrors.push(
           `Traffic analytics summary: ${formatCompactReadError(summaryRes.reason, 'Unavailable')}`
         );
       }
 
-      const alertFactsTotal =
-        alertsRes.status === 'fulfilled' ? alertsRes.value.total : null;
-      if (alertsRes.status === 'rejected' && !isAbortError(alertsRes.reason)) {
+      let alertFactsTotal: number | null = null;
+      if (alertsRes.status === 'fulfilled') {
+        if (
+          alertsRes.value &&
+          typeof alertsRes.value === 'object' &&
+          typeof alertsRes.value.total === 'number' &&
+          Number.isFinite(alertsRes.value.total)
+        ) {
+          alertFactsTotal = alertsRes.value.total;
+        } else {
+          readErrors.push('Legacy AlertFacts: Received an unexpected or malformed response.');
+        }
+      } else if (!isAbortError(alertsRes.reason)) {
         readErrors.push(
           `Legacy AlertFacts: ${formatCompactReadError(alertsRes.reason, 'Unavailable')}`
         );
       }
 
-      const v2AlertEventsTotal =
-        v2AlertsRes.status === 'fulfilled' ? v2AlertsRes.value.total : null;
-      if (v2AlertsRes.status === 'rejected' && !isAbortError(v2AlertsRes.reason)) {
+      let v2AlertEventsTotal: SafeCount | null = null;
+      if (v2AlertsRes.status === 'fulfilled') {
+        if (
+          v2AlertsRes.value &&
+          typeof v2AlertsRes.value === 'object' &&
+          (typeof v2AlertsRes.value.total === 'number' ||
+            typeof v2AlertsRes.value.total === 'string')
+        ) {
+          v2AlertEventsTotal = v2AlertsRes.value.total;
+        } else {
+          readErrors.push('V2 Suricata AlertEvents: Received an unexpected or malformed response.');
+        }
+      } else if (!isAbortError(v2AlertsRes.reason)) {
         readErrors.push(
           `V2 Suricata AlertEvents: ${formatCompactReadError(v2AlertsRes.reason, 'Unavailable')}`
         );
       }
 
-      const v2FlowObservationsTotal =
-        v2FlowsRes.status === 'fulfilled' ? v2FlowsRes.value.total : null;
-      if (v2FlowsRes.status === 'rejected' && !isAbortError(v2FlowsRes.reason)) {
+      let v2FlowObservationsTotal: SafeCount | null = null;
+      if (v2FlowsRes.status === 'fulfilled') {
+        if (
+          v2FlowsRes.value &&
+          typeof v2FlowsRes.value === 'object' &&
+          (typeof v2FlowsRes.value.total === 'number' ||
+            typeof v2FlowsRes.value.total === 'string')
+        ) {
+          v2FlowObservationsTotal = v2FlowsRes.value.total;
+        } else {
+          readErrors.push(
+            'V2 Zeek FlowObservations: Received an unexpected or malformed response.'
+          );
+        }
+      } else if (!isAbortError(v2FlowsRes.reason)) {
         readErrors.push(
           `V2 Zeek FlowObservations: ${formatCompactReadError(v2FlowsRes.reason, 'Unavailable')}`
         );
@@ -558,14 +669,22 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
 
   // Explicit operator decision after inspecting workspace state:
   // Unlocks a fresh import attempt while keeping the destructive confirmation checkbox UNCHECKED.
+  // Blocked while an import request from this browser tab is still observably in flight.
   const handleAcknowledgeUncertainty = () => {
+    if (importingRef.current || Boolean(activeImportOperation)) {
+      return;
+    }
     inspectionControllerRef.current?.abort();
     inspectionControllerRef.current = null;
     setInspectingWorkspace(false);
     setWorkspaceSnapshot(null);
     setAcknowledged(false);
     setImportError(null);
-    updateUncertainImport(null);
+    if (onAcknowledgeUncertainImport) {
+      onAcknowledgeUncertainImport();
+    } else {
+      updateUncertainImport(null);
+    }
   };
 
   // 1. Loading State
@@ -674,7 +793,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
   // 4. Enabled State — Full Workflow
   const hasSelectedFiles = Boolean(trafficFile || alertsFile);
   const hasClientErrors = Boolean(trafficSizeError || alertsSizeError);
-  const canValidate = hasSelectedFiles && !hasClientErrors && !validating && !importing;
+  const canValidate = hasSelectedFiles && !hasClientErrors && !validating && !isImportInFlight;
 
   const renderFileResultSummary = (title: string, result: FileValidationResult) => {
     if (!result.provided) return null;
@@ -837,6 +956,23 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               >
                 <strong>Import Failed:</strong> {activeUncertainImport.technicalDetail}
               </div>
+              {activeImportOperation && (
+                <div
+                  data-testid="import-still-in-flight-notice"
+                  style={{
+                    padding: '0.5rem 0.75rem',
+                    borderRadius: 'var(--radius-sm)',
+                    backgroundColor: 'var(--accent-amber-dim)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    color: 'var(--accent-amber)',
+                    fontSize: '0.82rem',
+                  }}
+                >
+                  <strong>Client Request Still Pending:</strong> An import request dispatched from
+                  this browser tab is still in flight. Wait for it to finish or time out before
+                  unlocking a new destructive import.
+                </div>
+              )}
             </div>
           </div>
 
@@ -893,6 +1029,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               className="btn-primary"
               data-testid="acknowledge-uncertainty-btn"
               onClick={handleAcknowledgeUncertainty}
+              disabled={isImportInFlight}
               style={{ marginLeft: 'auto', fontSize: '0.82rem' }}
             >
               I Have Verified Workspace State — Unlock New Import
@@ -1011,7 +1148,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               ref={trafficInputRef}
               onChange={handleTrafficChange}
               accept=".tsv,.txt,.csv"
-              disabled={importing}
+              disabled={isImportInFlight}
               style={{ display: 'none' }}
               data-testid="traffic-file-input"
             />
@@ -1042,7 +1179,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
                 <button
                   type="button"
                   onClick={handleClearTraffic}
-                  disabled={importing}
+                  disabled={isImportInFlight}
                   className="btn-secondary"
                   title="Remove traffic file"
                   style={{ padding: '0.3rem 0.5rem', color: 'var(--accent-rose)' }}
@@ -1054,7 +1191,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={importing}
+                disabled={isImportInFlight}
                 onClick={() => trafficInputRef.current?.click()}
                 style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}
               >
@@ -1088,7 +1225,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               ref={alertsInputRef}
               onChange={handleAlertsChange}
               accept=".json"
-              disabled={importing}
+              disabled={isImportInFlight}
               style={{ display: 'none' }}
               data-testid="alerts-file-input"
             />
@@ -1119,7 +1256,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
                 <button
                   type="button"
                   onClick={handleClearAlerts}
-                  disabled={importing}
+                  disabled={isImportInFlight}
                   className="btn-secondary"
                   title="Remove alerts file"
                   style={{ padding: '0.3rem 0.5rem', color: 'var(--accent-rose)' }}
@@ -1131,7 +1268,7 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               <button
                 type="button"
                 className="btn-secondary"
-                disabled={importing}
+                disabled={isImportInFlight}
                 onClick={() => alertsInputRef.current?.click()}
                 style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}
               >
@@ -1277,18 +1414,18 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               display: 'flex',
               alignItems: 'center',
               gap: '0.6rem',
-              cursor: activeUncertainImport || importing ? 'not-allowed' : 'pointer',
+              cursor: activeUncertainImport || isImportInFlight ? 'not-allowed' : 'pointer',
               fontSize: '0.875rem',
               color: 'var(--text-primary)',
-              opacity: activeUncertainImport ? 0.65 : 1,
+              opacity: activeUncertainImport || isImportInFlight ? 0.65 : 1,
             }}
           >
             <input
               type="checkbox"
               checked={acknowledged}
-              disabled={importing || activeUncertainImport !== null}
+              disabled={isImportInFlight || activeUncertainImport !== null}
               onChange={(e) => setAcknowledged(e.target.checked)}
-              style={{ cursor: activeUncertainImport || importing ? 'not-allowed' : 'pointer', width: '16px', height: '16px' }}
+              style={{ cursor: activeUncertainImport || isImportInFlight ? 'not-allowed' : 'pointer', width: '16px', height: '16px' }}
               data-testid="replace-acknowledge-checkbox"
             />
             <span>
@@ -1326,10 +1463,10 @@ export const ImportDataPage: React.FC<ImportDataPageProps> = ({
               type="button"
               className="btn-primary"
               onClick={handleImport}
-              disabled={!acknowledged || importing || activeUncertainImport !== null}
+              disabled={!acknowledged || isImportInFlight || activeUncertainImport !== null}
               style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.65rem 1.4rem' }}
             >
-              {importing ? (
+              {isImportInFlight ? (
                 <>
                   <RefreshCw size={15} className="spin-icon" /> Importing & Replacing Workspace...
                 </>
