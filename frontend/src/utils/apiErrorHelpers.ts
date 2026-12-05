@@ -1,5 +1,6 @@
 import { ApiError, formatTimeoutDuration, type ApiErrorKind } from '../api/client';
 import type {
+  FileValidationResult,
   ImportResultResponse,
   ImportStatusResponse,
   ImportValidationResponse,
@@ -16,9 +17,10 @@ export interface StructuredApiErrorSummary {
 /**
  * Non-sensitive metadata tracked when a destructive POST /api/v1/import
  * fails ambiguously or is interrupted after dispatch.
- * Intentionally excludes raw uploaded files, credentials, and telemetry payloads.
+ * Intentionally excludes raw uploaded files, filenames, credentials, and telemetry payloads.
  */
 export interface UncertainImportRecord {
+  operationId?: number;
   occurredAtIso: string;
   statusCode: number | null;
   errorKind: ApiErrorKind | 'UNKNOWN';
@@ -26,9 +28,14 @@ export interface UncertainImportRecord {
   explanation: string;
   trafficSelected: boolean;
   alertsSelected: boolean;
+  restoredFromReload?: boolean;
 }
 
 export type DestructiveImportFailureClassification =
+  | {
+      kind: 'not_dispatched';
+      message: string;
+    }
   | {
       kind: 'known_rejected';
       statusCode: number;
@@ -40,18 +47,222 @@ export type DestructiveImportFailureClassification =
       record: UncertainImportRecord;
     };
 
+export const UNCERTAIN_IMPORT_STORAGE_KEY = 'nsga.uncertainImport.v1';
+const MAX_PERSISTED_MARKER_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+export interface PersistedUncertainImportMarker {
+  readonly version: 1;
+  readonly state: 'in_flight' | 'uncertain';
+  readonly occurredAtIso: string;
+  readonly statusCode: number | null;
+  readonly errorKind: ApiErrorKind | 'UNKNOWN';
+  readonly trafficSelected: boolean;
+  readonly alertsSelected: boolean;
+}
+
+const ALLOWED_MARKER_ERROR_KINDS = new Set<string>([
+  'TIMEOUT',
+  'ABORTED',
+  'NETWORK',
+  'HTTP',
+  'INVALID_RESPONSE',
+  'UNKNOWN',
+]);
+
+// Narrow allowlist of documented pre-mutation rejection details returned by POST /api/v1/import
+// (src/api/routes/import_data.py and src/services/import_service.py).
+// Note: matching a backend JSON contract does not cryptographically prove response provenance;
+// unexpected or ambiguous upstream JSON responses conservatively fall through to uncertain_outcome.
+const KNOWN_IMPORT_403_DETAILS = new Set<string>([
+  'data import is disabled by server configuration.',
+  'import request rejected by server origin policy.',
+  'import request rejected by browser fetch metadata policy.',
+  'import request rejected due to invalid or disallowed origin header.',
+  'import request rejected due to contradictory origin metadata.',
+  'cross-origin import request rejected by server origin policy.',
+  'cross-origin import request rejected by browser fetch metadata policy.',
+]);
+
+const KNOWN_IMPORT_409_DETAIL = 'another data import is already in progress.';
+
+const KNOWN_IMPORT_413_PATTERNS: readonly RegExp[] = [
+  /^Uploaded file '[^']+' exceeds the maximum allowed size of \d+ MiB\.$/,
+  /^File size exceeds allowable limit\.$/,
+];
+
+const KNOWN_IMPORT_422_PATTERNS: readonly RegExp[] = [
+  /^At least one file \('traffic_file' or 'alerts_file'\) must be provided\.$/,
+  /^Uploaded data (?:failed validation and cannot be imported|could not be imported because validation failed)\b/,
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 export function isBackendAuthFailure503(err: ApiError): boolean {
-  return err.status === 503 && err.detail.toLowerCase() === 'database authentication failure';
+  return (
+    err.status === 503 &&
+    err.isJsonDetail &&
+    err.detail.toLowerCase() === 'database authentication failure'
+  );
 }
 
 export function isBackendQueryTimeout504(err: ApiError): boolean {
-  return err.status === 504 && err.detail.toLowerCase() === 'database query timed out';
+  return (
+    err.status === 504 &&
+    err.isJsonDetail &&
+    err.detail.toLowerCase() === 'database query timed out'
+  );
+}
+
+/**
+ * Persist a minimal, non-sensitive same-tab reload marker to sessionStorage.
+ * Stores ONLY schema version, enum state/errorKind, integer statusCode, ISO timestamp,
+ * and boolean dataset selection flags — NEVER file contents, filenames, telemetry,
+ * credentials, graph data, or raw error strings.
+ * Degrades cleanly if sessionStorage is unavailable or blocked.
+ */
+export function writeUncertainImportMarker(marker: PersistedUncertainImportMarker): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    const payload: PersistedUncertainImportMarker = {
+      version: 1,
+      state: marker.state,
+      occurredAtIso: marker.occurredAtIso,
+      statusCode: marker.statusCode,
+      errorKind: marker.errorKind,
+      trafficSelected: Boolean(marker.trafficSelected),
+      alertsSelected: Boolean(marker.alertsSelected),
+    };
+    window.sessionStorage.setItem(UNCERTAIN_IMPORT_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Storage unavailable, restricted, or full: continue safely in memory only.
+  }
+}
+
+export function clearUncertainImportMarker(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return;
+    }
+    window.sessionStorage.removeItem(UNCERTAIN_IMPORT_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors cleanly.
+  }
+}
+
+/**
+ * Reconstruct a conservative UncertainImportRecord from a validated same-tab
+ * sessionStorage marker. Rejects and cleans up malformed or stale markers.
+ * Absence of a marker NEVER proves server-side import completion or rollback.
+ */
+export function readUncertainImportMarker(nowMs: number = Date.now()): UncertainImportRecord | null {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) {
+      return null;
+    }
+    const raw = window.sessionStorage.getItem(UNCERTAIN_IMPORT_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) {
+      clearUncertainImportMarker();
+      return null;
+    }
+
+    const version = parsed.version;
+    const state = parsed.state;
+    const occurredAtIso = parsed.occurredAtIso;
+    const statusCode = parsed.statusCode;
+    const errorKind = parsed.errorKind;
+    const trafficSelected = parsed.trafficSelected;
+    const alertsSelected = parsed.alertsSelected;
+
+    if (
+      version !== 1 ||
+      (state !== 'in_flight' && state !== 'uncertain') ||
+      typeof occurredAtIso !== 'string' ||
+      typeof trafficSelected !== 'boolean' ||
+      typeof alertsSelected !== 'boolean' ||
+      typeof errorKind !== 'string' ||
+      !ALLOWED_MARKER_ERROR_KINDS.has(errorKind)
+    ) {
+      clearUncertainImportMarker();
+      return null;
+    }
+
+    if (
+      statusCode !== null &&
+      (typeof statusCode !== 'number' ||
+        !Number.isInteger(statusCode) ||
+        statusCode < 100 ||
+        statusCode > 599)
+    ) {
+      clearUncertainImportMarker();
+      return null;
+    }
+
+    const parsedTs = Date.parse(occurredAtIso);
+    if (
+      Number.isNaN(parsedTs) ||
+      nowMs - parsedTs > MAX_PERSISTED_MARKER_AGE_MS ||
+      parsedTs - nowMs > MAX_CLOCK_SKEW_MS
+    ) {
+      clearUncertainImportMarker();
+      return null;
+    }
+
+    const typedErrorKind = errorKind as ApiErrorKind | 'UNKNOWN';
+    if (state === 'in_flight') {
+      return {
+        occurredAtIso,
+        statusCode: null,
+        errorKind: 'ABORTED',
+        technicalDetail: 'Page was reloaded while a destructive workspace import was still in flight.',
+        explanation:
+          'Reloading this browser tab stopped client observation only and does not cancel or roll back an in-flight backend Neo4j transaction. Inspect current workspace state before attempting another import.',
+        trafficSelected,
+        alertsSelected,
+        restoredFromReload: true,
+      };
+    }
+
+    const statusDetail =
+      statusCode !== null
+        ? `Previous destructive import ended with an unresolved HTTP ${statusCode} response before page reload.`
+        : typedErrorKind === 'TIMEOUT'
+          ? 'Previous destructive import timed out before page reload.'
+          : typedErrorKind === 'NETWORK'
+            ? 'Previous destructive import lost network connectivity before page reload.'
+            : typedErrorKind === 'INVALID_RESPONSE'
+              ? 'Previous destructive import received an unexpected or incomplete response before page reload.'
+              : 'Previous destructive import outcome remained unresolved before page reload.';
+
+    return {
+      occurredAtIso,
+      statusCode,
+      errorKind: typedErrorKind,
+      technicalDetail: statusDetail,
+      explanation:
+        'A prior destructive workspace replacement in this browser tab did not complete with a confirmed response before reload. Verify current workspace state before attempting another import.',
+      trafficSelected,
+      alertsSelected,
+      restoredFromReload: true,
+    };
+  } catch {
+    clearUncertainImportMarker();
+    return null;
+  }
 }
 
 /**
  * Describe a read-only API error into a sanitized, non-leaky title, message, and retry flag.
- * Handles client TIMEOUT, HTTP 504, HTTP 503 (distinguishing auth vs unavailability),
- * HTTP 403/409/413/422/500, NETWORK, and INVALID_RESPONSE consistently.
+ * Handles client TIMEOUT, HTTP 504, HTTP 503 (distinguishing auth vs DB/service unavailability
+ * vs generic upstream proxy 503), HTTP 403/409/413/422/500, NETWORK, and INVALID_RESPONSE.
  */
 export function describeReadApiError(
   err: unknown,
@@ -107,15 +318,24 @@ export function describeReadApiError(
           kind: 'HTTP',
           title: 'Database Authentication Failure (HTTP 503)',
           message:
-            'The backend could not authenticate with Neo4j (HTTP 503). This is a server configuration or credential error, not a transient outage; verify backend database credentials before retrying.',
+            'The response reported a Neo4j authentication failure (HTTP 503). This typically indicates a server credential or configuration issue rather than a transient outage; verify backend database credentials before retrying.',
           canRetry: false,
+        };
+      }
+      if (err.isJsonDetail) {
+        return {
+          status: 503,
+          kind: 'HTTP',
+          title: 'Database Service Temporarily Unavailable (HTTP 503)',
+          message: `The Neo4j database or backend service could not complete the request while ${actionVerb}. This can indicate a connectivity, pool, lock, availability, or configuration issue and does not mean ${resourceLabel} are absent.`,
+          canRetry: true,
         };
       }
       return {
         status: 503,
         kind: 'HTTP',
-        title: 'Database Service Temporarily Unavailable (HTTP 503)',
-        message: `The Neo4j database or backend service could not complete the request while ${actionVerb}. This indicates a service availability, pool, lock, or connectivity issue and does not mean ${resourceLabel} are absent.`,
+        title: 'Service Unavailable (HTTP 503)',
+        message: `The backend service or an upstream proxy returned HTTP 503 while ${actionVerb}. This does not establish whether the condition is transient or mean ${resourceLabel} are absent.`,
         canRetry: true,
       };
     }
@@ -126,7 +346,7 @@ export function describeReadApiError(
           status: 504,
           kind: 'HTTP',
           title: 'Database Query Timed Out (HTTP 504)',
-          message: `The backend database query exceeded its server-side timeout while ${actionVerb}. Narrow your filters or retry when the database is less busy.`,
+          message: `The response reported a server-side database query timeout while ${actionVerb}. Narrow your filters or retry when the database is less busy.`,
           canRetry: true,
         };
       }
@@ -230,6 +450,9 @@ export function formatCompactReadError(err: unknown, fallbackMessage: string): s
         : 'Gateway timeout (HTTP 504): the server or upstream proxy did not respond in time.';
     }
     if (err.status === 503) {
+      if (isBackendAuthFailure503(err)) {
+        return 'Database authentication failure (HTTP 503). Verify backend Neo4j credentials before retrying.';
+      }
       return err.detail || 'Database or backend service is unavailable (HTTP 503).';
     }
     if (err.status === 500) {
@@ -286,46 +509,84 @@ export function describeImportValidationError(err: unknown): string {
  * Runtime structural validators for Import API responses (fail-closed on malformed payloads).
  */
 export function isValidImportStatusResponse(value: unknown): value is ImportStatusResponse {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
+  if (!isPlainObject(value)) return false;
   return (
-    typeof v.enabled === 'boolean' &&
-    typeof v.max_file_size_bytes === 'number' &&
-    Number.isFinite(v.max_file_size_bytes) &&
-    typeof v.max_file_size_mb === 'number' &&
-    Number.isFinite(v.max_file_size_mb)
+    typeof value.enabled === 'boolean' &&
+    typeof value.max_file_size_bytes === 'number' &&
+    Number.isSafeInteger(value.max_file_size_bytes) &&
+    value.max_file_size_bytes > 0 &&
+    typeof value.max_file_size_mb === 'number' &&
+    Number.isFinite(value.max_file_size_mb) &&
+    value.max_file_size_mb > 0
   );
 }
 
-export function isValidImportValidationResponse(value: unknown): value is ImportValidationResponse {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
+function isValidOptionalNonNegInt(value: unknown): boolean {
   return (
-    typeof v.valid === 'boolean' &&
-    typeof v.can_import === 'boolean' &&
-    typeof v.message === 'string' &&
-    Boolean(v.traffic && typeof v.traffic === 'object') &&
-    Boolean(v.alerts && typeof v.alerts === 'object')
+    value === null ||
+    value === undefined ||
+    (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+  );
+}
+
+function isValidFileValidationResult(value: unknown): value is FileValidationResult {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.provided !== 'boolean') return false;
+  if (value.filename !== null && value.filename !== undefined && typeof value.filename !== 'string') {
+    return false;
+  }
+  if (
+    !isValidOptionalNonNegInt(value.total_raw_records) ||
+    !isValidOptionalNonNegInt(value.valid_records) ||
+    !isValidOptionalNonNegInt(value.skipped_records) ||
+    !isValidOptionalNonNegInt(value.duplicate_records)
+  ) {
+    return false;
+  }
+  if (!isPlainObject(value.warning_counts)) return false;
+  for (const count of Object.values(value.warning_counts)) {
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+      return false;
+    }
+  }
+  if (
+    !Array.isArray(value.sample_errors) ||
+    !value.sample_errors.every((entry) => typeof entry === 'string')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isValidImportValidationResponse(value: unknown): value is ImportValidationResponse {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value.valid === 'boolean' &&
+    typeof value.can_import === 'boolean' &&
+    typeof value.message === 'string' &&
+    isValidFileValidationResult(value.traffic) &&
+    isValidFileValidationResult(value.alerts)
   );
 }
 
 export function isValidImportResultResponse(value: unknown): value is ImportResultResponse {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
+  if (!isPlainObject(value)) return false;
   if (
-    v.success !== true ||
-    typeof v.workspace_replaced !== 'boolean' ||
-    typeof v.traffic_records_persisted !== 'number' ||
-    !Number.isFinite(v.traffic_records_persisted) ||
-    typeof v.alert_facts_persisted !== 'number' ||
-    !Number.isFinite(v.alert_facts_persisted) ||
-    typeof v.message !== 'string' ||
-    !v.capabilities ||
-    typeof v.capabilities !== 'object'
+    value.success !== true ||
+    value.workspace_replaced !== true ||
+    typeof value.traffic_records_persisted !== 'number' ||
+    !Number.isSafeInteger(value.traffic_records_persisted) ||
+    value.traffic_records_persisted < 0 ||
+    typeof value.alert_facts_persisted !== 'number' ||
+    !Number.isSafeInteger(value.alert_facts_persisted) ||
+    value.alert_facts_persisted < 0 ||
+    typeof value.message !== 'string' ||
+    value.message.trim().length === 0 ||
+    !isPlainObject(value.capabilities)
   ) {
     return false;
   }
-  const caps = v.capabilities as Record<string, unknown>;
+  const caps = value.capabilities;
   return (
     typeof caps.network_topology === 'boolean' &&
     typeof caps.ip_investigation === 'boolean' &&
@@ -335,12 +596,40 @@ export function isValidImportResultResponse(value: unknown): value is ImportResu
   );
 }
 
+function matchesKnownPreMutationImportRejection(err: ApiError): boolean {
+  if (err.kind !== 'HTTP' || !err.isJsonDetail) {
+    return false;
+  }
+  const trimmed = err.detail.trim();
+  const lower = trimmed.toLowerCase();
+
+  if (err.status === 403) {
+    return KNOWN_IMPORT_403_DETAILS.has(lower);
+  }
+  if (err.status === 409) {
+    return lower === KNOWN_IMPORT_409_DETAIL;
+  }
+  if (err.status === 413) {
+    return KNOWN_IMPORT_413_PATTERNS.some((pattern) => pattern.test(trimmed));
+  }
+  if (err.status === 422) {
+    return (
+      err.isValidationErrorArray ||
+      KNOWN_IMPORT_422_PATTERNS.some((pattern) => pattern.test(trimmed))
+    );
+  }
+  return false;
+}
+
 /**
- * Conservatively classify a POST /api/v1/import failure into either:
- * - `known_rejected`: Only when the verified backend contract establishes pre-mutation
- *   rejection (structured JSON HTTP 403, 409, 413, or 422).
- * - `uncertain_outcome`: All ambiguous post-dispatch failures (TIMEOUT, NETWORK, ABORTED,
- *   INVALID_RESPONSE, HTTP 503, HTTP 504, any other 5xx, non-JSON/ambiguous status codes).
+ * Conservatively classify a POST /api/v1/import failure into:
+ * - `not_dispatched`: Caller signal was already aborted before fetch() was ever invoked.
+ * - `known_rejected`: Only when the response matches a verified pre-mutation backend JSON
+ *   rejection contract for POST /api/v1/import (403 policy/disabled, 409 active lock,
+ *   413 file size limit, or 422 validation error). Unknown/ambiguous proxy JSON responses
+ *   with those status codes conservatively fall through to `uncertain_outcome`.
+ * - `uncertain_outcome`: All ambiguous post-dispatch failures (TIMEOUT, NETWORK, post-dispatch
+ *   ABORTED, INVALID_RESPONSE, HTTP 503, HTTP 504, any other 5xx, non-JSON/ambiguous status codes).
  */
 export function classifyDestructiveImportFailure(
   err: unknown,
@@ -349,13 +638,14 @@ export function classifyDestructiveImportFailure(
   const nowIso = new Date().toISOString();
 
   if (err instanceof ApiError) {
-    // Only structured JSON pre-mutation rejections from the backend contract establish
-    // that Neo4j workspace replacement was not started.
-    if (
-      err.kind === 'HTTP' &&
-      err.isJsonDetail &&
-      (err.status === 403 || err.status === 409 || err.status === 413 || err.status === 422)
-    ) {
+    if (err.kind === 'ABORTED' && err.dispatched === false) {
+      return {
+        kind: 'not_dispatched',
+        message: 'Import request was cancelled before network dispatch.',
+      };
+    }
+
+    if (matchesKnownPreMutationImportRejection(err)) {
       return {
         kind: 'known_rejected',
         statusCode: err.status,
@@ -431,8 +721,8 @@ export function classifyDestructiveImportFailure(
 
     if (err.status === 503) {
       const authNote = isBackendAuthFailure503(err)
-        ? 'The server reported a database authentication failure (HTTP 503).'
-        : 'HTTP 503 can indicate database unavailability, lock/pool pressure, or an incomplete commit after submission and cannot prove whether the workspace replacement committed or rolled back.';
+        ? 'The response reported a database authentication failure (HTTP 503). Verify backend Neo4j credentials and inspect current workspace state before attempting another import.'
+        : 'HTTP 503 can indicate database unavailability, lock/pool pressure, an upstream proxy outage, or an incomplete commit after submission and cannot prove whether the workspace replacement committed or rolled back.';
       return {
         kind: 'uncertain_outcome',
         record: {
@@ -449,7 +739,7 @@ export function classifyDestructiveImportFailure(
 
     if (err.status === 504) {
       const detailNote = isBackendQueryTimeout504(err)
-        ? 'The backend reported a database timeout (HTTP 504), or an upstream gateway timed out before returning a final commit confirmation. Do not assume rollback without verifying workspace state.'
+        ? 'The response reported a database timeout (HTTP 504), or an upstream gateway timed out before returning a final commit confirmation. Do not assume rollback without verifying workspace state.'
         : 'An upstream gateway or server timeout (HTTP 504) occurred before confirmation was received. A 504 response does not prove backend rollback.';
       return {
         kind: 'uncertain_outcome',

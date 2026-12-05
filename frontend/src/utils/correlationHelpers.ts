@@ -159,12 +159,12 @@ export function describeCorrelationApiError(
       };
     }
 
-    if (err.status === 503 && !isBackendAuthFailure503(err)) {
+    if (err.status === 503 && err.isJsonDetail && !isBackendAuthFailure503(err)) {
       return {
         status: 503,
         title: 'Database Service Temporarily Unavailable (HTTP 503)',
         message:
-          'The Neo4j database or backend service could not complete the request. This indicates a service availability, pool, lock, or connectivity issue and does not mean the requested AlertEvent or correlations are missing.',
+          'The Neo4j database or backend service could not complete the request. This can indicate a connectivity, pool, lock, availability, or configuration issue and does not mean the requested AlertEvent or correlations are missing.',
         canRetry: true,
       };
     }

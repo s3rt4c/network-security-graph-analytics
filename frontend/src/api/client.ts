@@ -31,6 +31,8 @@ export interface ApiErrorOptions {
   kind?: ApiErrorKind;
   timeoutMs?: number;
   isJsonDetail?: boolean;
+  isValidationErrorArray?: boolean;
+  dispatched?: boolean;
   cause?: unknown;
 }
 
@@ -52,6 +54,8 @@ export class ApiError extends Error {
   public readonly kind: ApiErrorKind;
   public readonly timeoutMs?: number;
   public readonly isJsonDetail: boolean;
+  public readonly isValidationErrorArray: boolean;
+  public readonly dispatched: boolean;
 
   constructor(
     status: number,
@@ -66,6 +70,8 @@ export class ApiError extends Error {
     this.kind = options?.kind ?? (status > 0 ? 'HTTP' : 'NETWORK');
     this.timeoutMs = options?.timeoutMs;
     this.isJsonDetail = options?.isJsonDetail ?? false;
+    this.isValidationErrorArray = options?.isValidationErrorArray ?? false;
+    this.dispatched = options?.dispatched ?? true;
   }
 
   public get isTimeout(): boolean {
@@ -204,7 +210,49 @@ export function getFrontendTimeoutConfig(): FrontendTimeoutConfig {
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
-// Safe documented backend messages allowed verbatim for HTTP 503 and 504.
+// Safe documented backend messages allowlisted for HTTP 403, 409, 503, and 504.
+const SAFE_403_DETAILS = new Set<string>([
+  'data import is disabled by server configuration.',
+  'import request rejected by server origin policy.',
+  'import request rejected by browser fetch metadata policy.',
+  'import request rejected due to invalid or disallowed origin header.',
+  'import request rejected due to contradictory origin metadata.',
+  'cross-origin import request rejected by server origin policy.',
+  'cross-origin import request rejected by browser fetch metadata policy.',
+]);
+
+const SAFE_404_PATTERNS: readonly RegExp[] = [
+  /^IP address '[^']+' not found in graph$/,
+  /^Source IP '[^']+' not found in graph$/,
+  /^Target IP '[^']+' not found in graph$/,
+  /^No communication path found between '[^']+' and '[^']+' within \d+ hops$/,
+  /^Alert fact with key '[^']+' not found$/,
+  /^Suricata AlertEvent '[^']+' not found(?: in RoutingDomain '[^']+')?$/,
+  /^Zeek FlowObservation '[^']+' not found$/,
+  /^(?:Not found|Flow not found)$/i,
+];
+
+const SAFE_409_STRING_DETAILS = new Set<string>([
+  'another data import is already in progress.',
+]);
+
+const SAFE_409_AMBIGUITY_MESSAGE_RE = /^Multiple IP endpoints match\b/i;
+
+const SAFE_413_PATTERNS: readonly RegExp[] = [
+  /^Uploaded file '[^']+' exceeds the maximum allowed size of \d+ MiB\.$/,
+  /^File size exceeds allowable limit\.$/,
+];
+
+const SAFE_422_STRING_PATTERNS: readonly RegExp[] = [
+  /^IP address cannot be empty$/,
+  /^Invalid (?:IP address|source_ip|target_ip|src_ip|dst_ip) format: '[^']+'$/,
+  /^Invalid (?:routing domain|routing_domain_id|sensor_id|community_id|protocol|time range)\b/,
+  /^Conflicting (?:query parameters|verification_status parameter)\b/,
+  /^At least one file \('traffic_file' or 'alerts_file'\) must be provided\.$/,
+  /^Uploaded data (?:failed validation and cannot be imported|could not be imported because validation failed)\b/,
+  /^Validation failed$/,
+];
+
 const SAFE_503_DETAILS = new Set<string>([
   'database service unavailable',
   'database unavailable',
@@ -216,26 +264,48 @@ const SAFE_504_DETAILS = new Set<string>([
   'database query timed out',
 ]);
 
-// Patterns indicating sensitive internals, stack traces, Cypher, credentials, or proxy HTML.
+const SAFE_TRANSPORT_ERROR_MESSAGES = new Set<string>([
+  'failed to fetch',
+  'load failed',
+  'networkerror when attempting to fetch resource.',
+  'network error',
+  'network failure',
+  'network down',
+  'the internet connection appears to be offline.',
+]);
+
+const MAX_VALIDATION_ARRAY_DISPLAY_ITEMS = 5;
+
+// Defense-in-depth patterns rejecting sensitive internals, stack traces, URIs,
+// Cypher syntax, credentials, authorization headers, filesystem paths, and markup.
 const UNSAFE_PUBLIC_DETAIL_PATTERNS: readonly RegExp[] = [
   /<!doctype/i,
   /<\s*\/?\s*[a-z!][^>]*>/i,
+  /&(?:#\d+|#x[0-9a-f]+|lt|gt);/i,
+  /%3c(?:%2f)?[a-z]/i,
   /traceback\s*\(most recent call last\)/i,
   /\bfile\s+"[^"]+",\s+line\s+\d+/i,
-  /\n\s*at\s+\S+\s*\(/,
-  /\b(?:RuntimeError|ValueError|TypeError|KeyError|AttributeError|Neo4jError|ClientError|TransientError|ServiceUnavailable|AuthError|IncompleteCommit)\b\s*:/,
-  /(?:bolt|neo4j)(?:\+s|\+ssc)?:\/\//i,
-  /(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]/i,
-  /\bauthorization\s*:/i,
-  /\bbearer\s+\S+/i,
-  /\b(?:OPTIONAL\s+)?(?:MATCH|MERGE)\s*\(/i,
-  /\b(?:DETACH\s+DELETE|CREATE\s+(?:CONSTRAINT|INDEX)|UNWIND\s+\$)/i,
+  /\bat\s+[\w.$<>]+\s*\([^)]*:\d+(?::\d+)?\)/i,
+  /\bcaused\s+by\s*:/i,
+  /\b(?:RuntimeError|ValueError|TypeError|KeyError|AttributeError|OperationalError|OSError|IOError|FileNotFoundError|PermissionError|ConnectionRefusedError|TimeoutError|ImportError|SyntaxError|ValidationError|Neo4jError|ClientError|TransientError|ServiceUnavailable|AuthError|IncompleteCommit|DatabaseError|HTTPException)\b\s*:/i,
+  /\b[a-z][a-z0-9+.-]*:\/\//i,
+  /(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|session[_-]?id|cookie|set-cookie|token)\s*[:=]/i,
+  /\b(?:proxy-)?authorization\s*:/i,
+  /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/i,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+  /-----BEGIN\s+[A-Z0-9 ]+KEY-----/i,
+  /\b(?:OPTIONAL\s+)?(?:MATCH|MERGE)\s*(?:\(|[A-Za-z_]\w*\s*=)/i,
+  /\b(?:DETACH\s+DELETE|CREATE\s+(?:CONSTRAINT|INDEX|\()|DROP\s+(?:CONSTRAINT|INDEX)|SHOW\s+(?:CONSTRAINTS|INDEXES)|UNWIND\s+\$|LOAD\s+CSV\b)/i,
+  /\bCALL\s+(?:db|dbms|apoc)\./i,
+  /\bYIELD\s+[A-Za-z_]\w*\s+RETURN\b/i,
+  /(?:^|[\s'"])(?:\/(?:etc|var|usr|home|opt|app|proc|sys|tmp|root)\/|[A-Za-z]:\\)/,
+  /\{"[^"]+"\s*:/,
 ];
 
 function hasDisallowedControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
       return true;
     }
   }
@@ -247,7 +317,7 @@ function isSafePublicDetail(candidate: string): boolean {
   if (!trimmed || trimmed.length > MAX_SAFE_DETAIL_LENGTH) {
     return false;
   }
-  // Reject multi-line server dumps or tracebacks.
+  // Reject multi-line server dumps, tracebacks, or C0/C1 control characters.
   if (trimmed.includes('\n') || trimmed.includes('\r') || hasDisallowedControlChars(trimmed)) {
     return false;
   }
@@ -280,66 +350,170 @@ function defaultDetailForStatus(status: number): string {
   }
 }
 
+interface ExtractedErrorDetail {
+  detail: string | null;
+  kind: 'string' | 'validation_array' | 'ambiguous_endpoint' | 'none';
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function sanitizeHttpErrorDetail(
   status: number,
-  extractedDetail: string | null,
+  extracted: ExtractedErrorDetail,
   fromValidJson: boolean
-): string {
+): { detail: string; matchedJsonContract: boolean; isValidationErrorArray: boolean } {
   const fallback = defaultDetailForStatus(status);
-  if (!fromValidJson || !extractedDetail) {
-    return fallback;
+  if (!fromValidJson || !extracted.detail || extracted.kind === 'none') {
+    return { detail: fallback, matchedJsonContract: false, isValidationErrorArray: false };
   }
 
-  const trimmed = extractedDetail.trim();
+  const trimmed = extracted.detail.trim();
   if (!trimmed || !isSafePublicDetail(trimmed)) {
-    return fallback;
+    return { detail: fallback, matchedJsonContract: false, isValidationErrorArray: false };
   }
 
   if (status === 500) {
-    return 'Internal server error';
+    return {
+      detail: 'Internal server error',
+      matchedJsonContract: trimmed.toLowerCase() === 'internal server error',
+      isValidationErrorArray: false,
+    };
   }
 
   if (status === 503) {
-    return SAFE_503_DETAILS.has(trimmed.toLowerCase()) ? trimmed : fallback;
+    const allowed = extracted.kind === 'string' && SAFE_503_DETAILS.has(trimmed.toLowerCase());
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
   }
 
   if (status === 504) {
-    return SAFE_504_DETAILS.has(trimmed.toLowerCase()) ? trimmed : fallback;
+    const allowed = extracted.kind === 'string' && SAFE_504_DETAILS.has(trimmed.toLowerCase());
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
   }
 
   if (status >= 500) {
-    return fallback;
+    return { detail: fallback, matchedJsonContract: false, isValidationErrorArray: false };
   }
 
-  return trimmed;
+  if (status === 403) {
+    const allowed = extracted.kind === 'string' && SAFE_403_DETAILS.has(trimmed.toLowerCase());
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
+  }
+
+  if (status === 404) {
+    const allowed =
+      extracted.kind === 'string' && SAFE_404_PATTERNS.some((pattern) => pattern.test(trimmed));
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
+  }
+
+  if (status === 409) {
+    if (extracted.kind === 'ambiguous_endpoint' && SAFE_409_AMBIGUITY_MESSAGE_RE.test(trimmed)) {
+      return { detail: trimmed, matchedJsonContract: true, isValidationErrorArray: false };
+    }
+    if (extracted.kind === 'string' && SAFE_409_STRING_DETAILS.has(trimmed.toLowerCase())) {
+      return { detail: trimmed, matchedJsonContract: true, isValidationErrorArray: false };
+    }
+    return { detail: fallback, matchedJsonContract: false, isValidationErrorArray: false };
+  }
+
+  if (status === 413) {
+    const allowed =
+      extracted.kind === 'string' && SAFE_413_PATTERNS.some((pattern) => pattern.test(trimmed));
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
+  }
+
+  if (status === 422) {
+    if (extracted.kind === 'validation_array') {
+      return { detail: trimmed, matchedJsonContract: true, isValidationErrorArray: true };
+    }
+    const allowed =
+      extracted.kind === 'string' && SAFE_422_STRING_PATTERNS.some((pattern) => pattern.test(trimmed));
+    return {
+      detail: allowed ? trimmed : fallback,
+      matchedJsonContract: allowed,
+      isValidationErrorArray: false,
+    };
+  }
+
+  // Undocumented 4xx statuses (e.g. 400, 401, 405, 429 from proxies/gateways):
+  // never display arbitrary upstream text verbatim.
+  return { detail: fallback, matchedJsonContract: false, isValidationErrorArray: false };
 }
 
-function extractDetailFromErrorJson(errorJson: unknown): string | null {
-  if (!errorJson || typeof errorJson !== 'object') {
-    return null;
+function isSafeFastApiValidationMsg(msg: string): boolean {
+  if (!isSafePublicDetail(msg)) {
+    return false;
   }
-  const detail = (errorJson as { detail?: unknown }).detail;
+  // Reject raw Pydantic custom-validator exception wrappers that echo arbitrary reprs/inputs.
+  if (/^value\s+error,\s*/i.test(msg) && /\bgot\s+['"{[]/i.test(msg)) {
+    return false;
+  }
+  return true;
+}
+
+function extractDetailFromErrorJson(errorJson: unknown): ExtractedErrorDetail {
+  if (!isPlainRecord(errorJson)) {
+    return { detail: null, kind: 'none' };
+  }
+  const detail = errorJson.detail;
   if (typeof detail === 'string') {
-    return detail;
+    return { detail, kind: 'string' };
   }
   if (Array.isArray(detail)) {
-    const messages = detail
-      .map((item) => {
-        if (item && typeof item === 'object' && typeof (item as { msg?: unknown }).msg === 'string') {
-          return (item as { msg: string }).msg.trim();
-        }
-        return 'Validation error';
-      })
-      .filter((m) => m.length > 0);
-    return messages.length > 0 ? messages.join(', ') : null;
+    if (detail.length === 0) {
+      return { detail: null, kind: 'none' };
+    }
+    const safeMessages: string[] = [];
+    for (const item of detail) {
+      if (!isPlainRecord(item) || typeof item.msg !== 'string') {
+        return { detail: null, kind: 'none' };
+      }
+      if (
+        item.loc !== undefined &&
+        (!Array.isArray(item.loc) ||
+          !item.loc.every((part) => typeof part === 'string' || typeof part === 'number'))
+      ) {
+        return { detail: null, kind: 'none' };
+      }
+      const trimmedMsg = item.msg.trim();
+      if (!trimmedMsg || !isSafeFastApiValidationMsg(trimmedMsg)) {
+        return { detail: null, kind: 'none' };
+      }
+      if (safeMessages.length < MAX_VALIDATION_ARRAY_DISPLAY_ITEMS) {
+        safeMessages.push(trimmedMsg);
+      }
+    }
+    return safeMessages.length > 0
+      ? { detail: safeMessages.join(', '), kind: 'validation_array' }
+      : { detail: null, kind: 'none' };
   }
-  if (detail && typeof detail === 'object') {
-    const structuredMsg = (detail as { message?: unknown }).message;
-    if (typeof structuredMsg === 'string') {
-      return structuredMsg;
+  if (isPlainRecord(detail)) {
+    if (detail.code === 'AMBIGUOUS_ENDPOINT' && typeof detail.message === 'string') {
+      return { detail: detail.message, kind: 'ambiguous_endpoint' };
     }
   }
-  return null;
+  return { detail: null, kind: 'none' };
 }
 
 function isLikelyProgrammingError(err: unknown): boolean {
@@ -366,8 +540,11 @@ function isLikelyProgrammingError(err: unknown): boolean {
 }
 
 function sanitizeTransportErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message && isSafePublicDetail(err.message)) {
-    return err.message.trim();
+  if (err instanceof Error && err.message) {
+    const trimmed = err.message.trim();
+    if (SAFE_TRANSPORT_ERROR_MESSAGES.has(trimmed.toLowerCase())) {
+      return trimmed;
+    }
   }
   return 'Network failure';
 }
@@ -381,32 +558,62 @@ function createTimeoutError(timeoutMs: number, cause?: unknown): ApiError {
     {
       kind: 'TIMEOUT',
       timeoutMs,
+      dispatched: true,
       cause,
     }
   );
 }
 
-function createAbortedError(cause?: unknown): ApiError {
+function createAbortedError(cause?: unknown, dispatched: boolean = true): ApiError {
   return new ApiError(0, 'Request cancelled', 'Request was cancelled.', {
     kind: 'ABORTED',
+    dispatched,
     cause,
   });
+}
+
+function cancelUnlockedResponseBody(response: Response | undefined): void {
+  try {
+    const body = response?.body;
+    if (body && !body.locked && typeof body.cancel === 'function') {
+      body.cancel().catch(() => undefined);
+    }
+  } catch {
+    // Ignore stream cancellation errors when already closed/locked.
+  }
 }
 
 /**
  * Race an async operation against an AbortSignal so stalled promises (including
  * stalled response body consumption) settle immediately when cancelled or timed out,
  * without leaking listeners or causing unhandled rejections.
+ * If the underlying promise resolves after abort already settled the race,
+ * optional onLateResolve cleans up resources (e.g., cancels an unread Response body).
  */
-function awaitWithAbort<R>(promise: Promise<R>, signal: AbortSignal): Promise<R> {
+function awaitWithAbort<R>(
+  promise: Promise<R>,
+  signal: AbortSignal,
+  onLateResolve?: (value: R) => void
+): Promise<R> {
   if (signal.aborted) {
-    // Prevent unhandled rejection if the underlying promise later rejects.
-    promise.catch(() => undefined);
+    // Prevent unhandled rejection and release any late-resolved Response stream.
+    promise.then(
+      (value) => {
+        onLateResolve?.(value);
+      },
+      () => undefined
+    );
     return Promise.reject(new DOMException('Aborted', 'AbortError'));
   }
 
   return new Promise<R>((resolve, reject) => {
+    let settled = false;
+
     const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       reject(new DOMException('Aborted', 'AbortError'));
     };
 
@@ -415,10 +622,19 @@ function awaitWithAbort<R>(promise: Promise<R>, signal: AbortSignal): Promise<R>
     promise.then(
       (value) => {
         signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          onLateResolve?.(value);
+          return;
+        }
+        settled = true;
         resolve(value);
       },
       (err) => {
         signal.removeEventListener('abort', onAbort);
+        if (settled) {
+          return;
+        }
+        settled = true;
         reject(err);
       }
     );
@@ -428,21 +644,22 @@ function awaitWithAbort<R>(promise: Promise<R>, signal: AbortSignal): Promise<R>
 async function readErrorJsonSafe(
   response: Response,
   signal: AbortSignal
-): Promise<{ detail: string | null; fromValidJson: boolean }> {
+): Promise<{ extracted: ExtractedErrorDetail; fromValidJson: boolean }> {
+  const emptyExtracted: ExtractedErrorDetail = { detail: null, kind: 'none' };
   if (typeof response.text === 'function') {
     const rawText = await awaitWithAbort(response.text(), signal);
     const trimmed = rawText.trim();
     if (!trimmed) {
-      return { detail: null, fromValidJson: false };
+      return { extracted: emptyExtracted, fromValidJson: false };
     }
     try {
       const parsed: unknown = JSON.parse(trimmed);
       return {
-        detail: extractDetailFromErrorJson(parsed),
+        extracted: extractDetailFromErrorJson(parsed),
         fromValidJson: true,
       };
     } catch {
-      return { detail: null, fromValidJson: false };
+      return { extracted: emptyExtracted, fromValidJson: false };
     }
   }
 
@@ -450,18 +667,18 @@ async function readErrorJsonSafe(
     try {
       const parsed: unknown = await awaitWithAbort(response.json(), signal);
       return {
-        detail: extractDetailFromErrorJson(parsed),
+        extracted: extractDetailFromErrorJson(parsed),
         fromValidJson: true,
       };
     } catch (err: unknown) {
       if (signal.aborted) {
         throw err;
       }
-      return { detail: null, fromValidJson: false };
+      return { extracted: emptyExtracted, fromValidJson: false };
     }
   }
 
-  return { detail: null, fromValidJson: false };
+  return { extracted: emptyExtracted, fromValidJson: false };
 }
 
 /**
@@ -507,7 +724,7 @@ export async function request<T>(
 
   // Caller already aborted before dispatch: avoid starting an unnecessary fetch.
   if (callerSignal?.aborted) {
-    throw createAbortedError(callerSignal.reason);
+    throw createAbortedError(callerSignal.reason, false);
   }
 
   const internalController = new AbortController();
@@ -547,11 +764,12 @@ export async function request<T>(
             ...fetchOptions.headers,
           },
         }),
-        internalController.signal
+        internalController.signal,
+        cancelUnlockedResponseBody
       );
     } catch (err: unknown) {
       if (terminalCause === 'aborted') {
-        throw createAbortedError(err);
+        throw createAbortedError(err, true);
       }
       if (terminalCause === 'timeout') {
         throw createTimeoutError(effectiveTimeoutMs, err);
@@ -562,8 +780,20 @@ export async function request<T>(
       const errorMsg = sanitizeTransportErrorMessage(err);
       throw new ApiError(0, errorMsg, `Could not connect to server: ${errorMsg}`, {
         kind: 'NETWORK',
+        dispatched: true,
         cause: err,
       });
+    }
+
+    // Re-check terminal cancellation immediately after headers arrive (covers 204/205
+    // and avoids starting body reads on an already-aborted/timed-out request).
+    if (terminalCause === 'aborted') {
+      cancelUnlockedResponseBody(response);
+      throw createAbortedError(callerSignal?.reason, true);
+    }
+    if (terminalCause === 'timeout') {
+      cancelUnlockedResponseBody(response);
+      throw createTimeoutError(effectiveTimeoutMs);
     }
 
     if (!response || typeof response !== 'object') {
@@ -571,20 +801,20 @@ export async function request<T>(
         0,
         'Unexpected empty fetch response',
         'The server returned an unexpected response.',
-        { kind: 'INVALID_RESPONSE' }
+        { kind: 'INVALID_RESPONSE', dispatched: true }
       );
     }
 
     if (!response.ok) {
-      let extractedDetail: string | null = null;
+      let extracted: ExtractedErrorDetail = { detail: null, kind: 'none' };
       let fromValidJson = false;
       try {
         const parsedError = await readErrorJsonSafe(response, internalController.signal);
-        extractedDetail = parsedError.detail;
+        extracted = parsedError.extracted;
         fromValidJson = parsedError.fromValidJson;
       } catch (err: unknown) {
         if (terminalCause === 'aborted') {
-          throw createAbortedError(err);
+          throw createAbortedError(err, true);
         }
         if (terminalCause === 'timeout') {
           throw createTimeoutError(effectiveTimeoutMs, err);
@@ -596,16 +826,18 @@ export async function request<T>(
       }
 
       if (terminalCause === 'aborted') {
-        throw createAbortedError();
+        throw createAbortedError(callerSignal?.reason, true);
       }
       if (terminalCause === 'timeout') {
         throw createTimeoutError(effectiveTimeoutMs);
       }
 
-      const safeDetail = sanitizeHttpErrorDetail(response.status, extractedDetail, fromValidJson);
-      throw new ApiError(response.status, safeDetail, safeDetail, {
+      const sanitized = sanitizeHttpErrorDetail(response.status, extracted, fromValidJson);
+      throw new ApiError(response.status, sanitized.detail, sanitized.detail, {
         kind: 'HTTP',
-        isJsonDetail: fromValidJson,
+        isJsonDetail: sanitized.matchedJsonContract,
+        isValidationErrorArray: sanitized.isValidationErrorArray,
+        dispatched: true,
       });
     }
 
@@ -620,7 +852,7 @@ export async function request<T>(
         rawText = await awaitWithAbort(response.text(), internalController.signal);
       } catch (err: unknown) {
         if (terminalCause === 'aborted') {
-          throw createAbortedError(err);
+          throw createAbortedError(err, true);
         }
         if (terminalCause === 'timeout') {
           throw createTimeoutError(effectiveTimeoutMs, err);
@@ -632,15 +864,24 @@ export async function request<T>(
           0,
           'Response body transfer failed',
           'Connection interrupted while reading the server response.',
-          { kind: 'NETWORK', cause: err }
+          { kind: 'NETWORK', dispatched: true, cause: err }
         );
       }
 
       if (terminalCause === 'aborted') {
-        throw createAbortedError();
+        throw createAbortedError(callerSignal?.reason, true);
       }
       if (terminalCause === 'timeout') {
         throw createTimeoutError(effectiveTimeoutMs);
+      }
+
+      if (typeof rawText !== 'string') {
+        throw new ApiError(
+          response.status || 0,
+          'Unexpected non-text response body',
+          'The server returned an unexpected response.',
+          { kind: 'INVALID_RESPONSE', dispatched: true }
+        );
       }
 
       const trimmed = rawText.trim();
@@ -649,7 +890,7 @@ export async function request<T>(
           response.status || 0,
           'Empty response body',
           'The server returned an empty response where JSON was expected.',
-          { kind: 'INVALID_RESPONSE' }
+          { kind: 'INVALID_RESPONSE', dispatched: true }
         );
       }
 
@@ -660,7 +901,7 @@ export async function request<T>(
           response.status || 0,
           'Malformed JSON response',
           'The server returned a malformed or unexpected non-JSON response.',
-          { kind: 'INVALID_RESPONSE', cause: err }
+          { kind: 'INVALID_RESPONSE', dispatched: true, cause: err }
         );
       }
     }
@@ -669,7 +910,7 @@ export async function request<T>(
       try {
         const parsed = (await awaitWithAbort(response.json(), internalController.signal)) as T;
         if (terminalCause === 'aborted') {
-          throw createAbortedError();
+          throw createAbortedError(callerSignal?.reason, true);
         }
         if (terminalCause === 'timeout') {
           throw createTimeoutError(effectiveTimeoutMs);
@@ -680,7 +921,7 @@ export async function request<T>(
           throw err;
         }
         if (terminalCause === 'aborted') {
-          throw createAbortedError(err);
+          throw createAbortedError(err, true);
         }
         if (terminalCause === 'timeout') {
           throw createTimeoutError(effectiveTimeoutMs, err);
@@ -693,14 +934,14 @@ export async function request<T>(
             response.status || 0,
             'Malformed JSON response',
             'The server returned a malformed or unexpected non-JSON response.',
-            { kind: 'INVALID_RESPONSE', cause: err }
+            { kind: 'INVALID_RESPONSE', dispatched: true, cause: err }
           );
         }
         throw new ApiError(
           0,
           'Response body transfer failed',
           'Connection interrupted while reading the server response.',
-          { kind: 'NETWORK', cause: err }
+          { kind: 'NETWORK', dispatched: true, cause: err }
         );
       }
     }
@@ -709,7 +950,7 @@ export async function request<T>(
       response.status || 0,
       'Unsupported response body interface',
       'The server returned an unexpected response.',
-      { kind: 'INVALID_RESPONSE' }
+      { kind: 'INVALID_RESPONSE', dispatched: true }
     );
   } finally {
     clearTimeout(timeoutId);
