@@ -428,7 +428,9 @@ def test_sensor_pairs_file_rejects_deeply_nested_json_without_unhandled_recursio
     nested_file = tmp_path / "deep.json"
     nested_file.write_text(deep_json, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="malformed or excessively nested JSON"):
+    # Python 3.10-3.11 hits RecursionError inside json.loads(); Python 3.14's deeper C parser
+    # may finish parsing and reject at schema validation. Both must fail closed with ValueError.
+    with pytest.raises(ValueError, match="Invalid --sensor-pairs-file"):
         load_sensor_pairs_file(str(nested_file))
 
     exception_logged = False
@@ -452,6 +454,36 @@ def test_sensor_pairs_file_rejects_deeply_nested_json_without_unhandled_recursio
     captured_io = capsys.readouterr()
     assert captured_io.out == ""
     assert "ERROR:" in captured_io.err
+
+
+def test_sensor_pairs_file_converts_json_recursion_error_to_value_error(
+    tmp_path: Path, monkeypatch, capsys
+):
+    dummy_file = tmp_path / "nested.json"
+    dummy_file.write_text('{"s1": ["z1"]}', encoding="utf-8")
+
+    def _raise_recursion(*args, **kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("src.services.correlation_service.json.loads", _raise_recursion)
+
+    with pytest.raises(ValueError, match="malformed or excessively nested JSON"):
+        load_sensor_pairs_file(str(dummy_file))
+
+    exception_logged = False
+
+    def _track_exception(*args, **kwargs):
+        nonlocal exception_logged
+        exception_logged = True
+
+    monkeypatch.setattr("src.services.correlation_service.logger.exception", _track_exception)
+    rc = cli_main([
+        "--sensor-policy-mode", "EXPLICIT_PAIRS",
+        "--sensor-pairs-file", str(dummy_file),
+    ])
+    assert rc == 1
+    assert exception_logged is False
+    assert "ERROR:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
