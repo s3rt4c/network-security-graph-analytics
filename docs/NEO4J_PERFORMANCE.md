@@ -164,6 +164,8 @@ The 6 new indexes are exported as `PHASE_5D2_PERFORMANCE_INDEXES` and applied id
    - Triage endpoints (`list_alert_events_for_triage`, `list_flow_observations`) use `ORDER BY CASE WHEN ... IS NULL THEN 1 ELSE 0 END ASC, ... SKIP $offset LIMIT $limit`. Indexes substantially shrink the candidate set entering the sort/top-N stage, but deep `SKIP` offsets still scale linearly with `offset` within the filtered set.
 3. **Normalization Predicates (`toLower(trim(...))`) Preserved**:
    - Normalization predicates in `correlation_repository.py` and `get_alert_event_investigation_graph` (e.g., `toLower(trim(ae.sensor_id))`, `toLower(trim(ae.routing_domain_id))`) were intentionally kept unchanged to preserve case/whitespace safety semantics against legacy or externally written nodes.
+4. **Uniform Cardinality Tie-Breaking (`routing_domain_id` + `severity`)**:
+   - Neo4j 5.x RANGE index statistics track distinct-value cardinality (`1 / N`) rather than per-value histograms. When `routing_domain_id` (3 domains) and `severity` (3 distinct levels) are combined, both indexes report `1/3` estimated selectivity, so the cost planner may pick either `alert_event_severity_index` (Pass 1: 526 `dbHits`) or `alert_event_routing_domain_index` (Pass 2: 3,256 `dbHits`). Standalone `severity` queries (`ae_triage_sev_*`) and higher-cardinality `sid` queries (`ae_triage_domain_sid_rare_page`, 176 `dbHits`) deterministically select their dedicated indexes.
 
 ---
 

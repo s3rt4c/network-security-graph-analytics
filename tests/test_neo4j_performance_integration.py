@@ -195,7 +195,8 @@ def test_02_phase5d2_explain_profile_index_usage_and_db_hit_reduction(perf_live_
     for q_name, min_reduction in (
         ("ae_triage_sev_rare_count", 0.90),
         ("ae_triage_sev_rare_page", 0.80),
-        ("ae_triage_domain_sev_rare_page", 0.70),
+        ("ae_triage_sev_common_count", 0.40),
+        ("ae_triage_sev_common_page", 0.25),
     ):
         b = _query_by_name(report, "baseline", q_name)
         a = _query_by_name(report, "accepted_phase5d2", q_name)
@@ -206,6 +207,11 @@ def test_02_phase5d2_explain_profile_index_usage_and_db_hit_reduction(perf_live_
             f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
             f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
         )
+
+    # When routing_domain_id (3 values) and severity (3 values) tie at 1/3 uniform selectivity,
+    # Neo4j may pick either index; assert it always uses an index seek (never a label scan).
+    dom_sev = _query_by_name(report, "accepted_phase5d2", "ae_triage_domain_sev_rare_page")
+    assert _has_index_seek(dom_sev), f"ae_triage_domain_sev_rare_page did not use index seek: {dom_sev}"
 
     # 3. AlertEvent composite (routing_domain_id, timestamp_epoch_ns)
     for q_name, min_reduction in (
