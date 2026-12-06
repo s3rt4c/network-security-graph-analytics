@@ -10,6 +10,7 @@ mocked isolated Docker lifecycle management.
 
 from __future__ import annotations
 
+import json
 import signal
 import subprocess
 from unittest.mock import MagicMock
@@ -42,6 +43,8 @@ from scripts.benchmark_neo4j_v2 import (
     docker_resource_names,
     generate_execution_id,
     require_disposable_benchmark_env,
+    run_benchmark_suite,
+    sanitize_credential_text,
     summarize_latencies,
     validate_tier_plan,
 )
@@ -384,41 +387,136 @@ def test_assert_benchmark_database_is_empty_fail_closed():
 
 
 def test_cleanup_never_uses_detach_delete_on_shared_nodes():
+    exec_id = "bench5d4-112233445566"
     bundle = build_benchmark_dataset(
         scenario_name="cleanup_check",
         total_flows=50,
         total_alerts=50,
         seed=DEFAULT_SEED,
         candidate_cap=20,
+        execution_id=exec_id,
     )
-    executed_cypher = []
+    executed_calls = []
+
+    class _FakeReadTx:
+        def run(self, query, **_params):
+            if "CALL db.info()" in query:
+                return [{"id": "bench-db-uuid-1", "name": "neo4j"}]
+            return []
+
+    class _FakeSess:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute_read(self, fn, *a, **kw):
+            return fn(_FakeReadTx(), *a, **kw)
+
+        def run(self, cypher, **kwargs):
+            executed_calls.append((cypher, kwargs))
+            res = MagicMock()
+            res.single.return_value = {"remaining": 0}
+            return res
+
     driver = MagicMock()
-    session = MagicMock()
-
-    def _fake_run(cypher, **_kwargs):
-        executed_cypher.append(cypher)
-        res = MagicMock()
-        res.single.return_value = {"remaining": 0}
-        return res
-
-    session.run.side_effect = _fake_run
-    driver.session.return_value.__enter__.return_value = session
+    driver.session.side_effect = lambda **_kw: _FakeSess()
 
     remaining = cleanup_benchmark_dataset(driver, bundle)
     assert remaining == 0
 
-    shared_queries = [
-        q for q in executed_cypher if ("IPAddress" in q or "AlertDefinition" in q or "RoutingDomain" in q)
-        and "RETURN count(n)" not in q
-    ]
-    assert len(shared_queries) == 3
-    for q in shared_queries:
-        assert "DETACH DELETE" not in q
-        assert "bench5d4-" in q
+    delete_calls = [(q, p) for q, p in executed_calls if "DELETE" in q.upper()]
+    assert len(delete_calls) >= 7
+    for q, p in delete_calls:
+        assert "DETACH DELETE" not in q.upper(), f"Forbidden DETACH DELETE in benchmark cleanup: {q}"
+        assert "size(labels(" in q, f"Missing single-label guard in benchmark cleanup: {q}"
+        if "domain_prefix" in p:
+            assert p["domain_prefix"] == f"{exec_id}-"
+        if "ruleset_namespace" in p:
+            assert p["ruleset_namespace"] == f"{exec_id}-rules"
+
+    assert any("DELETE ae" in q and "NOT (ae)--()" in q for q, _ in delete_calls)
+    assert any("DELETE fo" in q and "NOT (fo)--()" in q for q, _ in delete_calls)
+    assert any("DELETE rd_rel, ip" in q and "NOT EXISTS" in q and "IN_DOMAIN" in q for q, _ in delete_calls)
+    assert any("DELETE ad" in q and "NOT (ad)--()" in q for q, _ in delete_calls)
+    assert any("DELETE rd" in q and "NOT (rd)--()" in q for q, _ in delete_calls)
+
+
+def test_benchmark_suite_enforces_provenance_and_empty_db_before_ensure_schema(monkeypatch):
+    """run_benchmark_suite() checks validate_demo_target_database + inspect_database_identity + empty DB before DDL."""
+    import scripts.benchmark_neo4j_v2 as bench_mod
+
+    ensure_called = {"count": 0}
+    monkeypatch.setattr(
+        bench_mod,
+        "ensure_schema",
+        lambda _drv: ensure_called.__setitem__("count", ensure_called["count"] + 1),
+    )
+
+    def _make_drv(total_nodes: int, db_name: str = "neo4j", db_id: str = "bench-uuid-1"):
+        class _Tx:
+            def run(self, query, **_params):
+                if "CALL db.info()" in query:
+                    return [{"id": db_id, "name": db_name}]
+                return []
+
+        class _Sess:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute_read(self, fn, *a, **kw):
+                return fn(_Tx(), *a, **kw)
+
+            def run(self, query, **_params):
+                res = MagicMock()
+                if "total_nodes" in query:
+                    res.single.return_value = {"total_nodes": total_nodes}
+                else:
+                    res.single.return_value = None
+                return res
+
+        drv = MagicMock()
+        drv.session.side_effect = lambda **_kw: _Sess()
+        return drv
+
+    # 1. Non-default target DB rejected before DDL
+    with pytest.raises(RuntimeError, match="unexpected Neo4j database"):
+        run_benchmark_suite(
+            _make_drv(0),
+            execution_id="bench5d4-abcdef012345",
+            mode="disposable-uri",
+            tiers=[10_000],
+            database="production",
+        )
+    assert ensure_called["count"] == 0
+
+    # 2. Server reporting non-default DB name rejected before DDL
+    with pytest.raises(RuntimeError, match="unexpected Neo4j database"):
+        run_benchmark_suite(
+            _make_drv(0, db_name="custom_prod"),
+            execution_id="bench5d4-abcdef012345",
+            mode="disposable-uri",
+            tiers=[10_000],
+        )
+    assert ensure_called["count"] == 0
+
+    # 3. Non-empty DB rejected before DDL
+    with pytest.raises(RuntimeError, match="non-empty Neo4j database"):
+        run_benchmark_suite(
+            _make_drv(4),
+            execution_id="bench5d4-abcdef012345",
+            mode="disposable-uri",
+            tiers=[10_000],
+        )
+    assert ensure_called["count"] == 0
 
 
 # ---------------------------------------------------------------------------
-# 5. Mocked Isolated Docker Lifecycle Tests
+# 5. Mocked Isolated Docker Lifecycle & Credential Hardening Tests
 # ---------------------------------------------------------------------------
 
 
@@ -430,15 +528,22 @@ def test_docker_resource_names_and_execution_id():
     assert container == f"nsga-bench5d4-{suffix}"
     assert volume == f"nsga-bench5d4-vol-{suffix}"
 
+    # Profiler execution IDs are also supported for --mode docker reuse
+    p_container, p_volume = docker_resource_names("perf5d2-abcdef012345")
+    assert p_container == "nsga-perf5d2-abcdef012345"
+    assert p_volume == "nsga-perf5d2-vol-abcdef012345"
+
     with pytest.raises(ValueError):
         docker_resource_names("invalid-prefix")
 
 
-def test_managed_docker_neo4j_lifecycle_loopback_limits_and_owned_cleanup(monkeypatch):
+def test_managed_docker_neo4j_lifecycle_loopback_limits_env_auth_and_owned_cleanup(monkeypatch):
     calls = []
+    call_kwargs = []
 
-    def _fake_runner(cmd, **_kwargs):
+    def _fake_runner(cmd, **kwargs):
         calls.append(list(cmd))
+        call_kwargs.append(dict(kwargs))
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
     exec_id = "bench5d4-deadbeef1234"
@@ -479,6 +584,26 @@ def test_managed_docker_neo4j_lifecycle_loopback_limits_and_owned_cleanup(monkey
     assert "nsga-bench5d4-deadbeef1234" in docker_run
     assert "nsga-bench5d4-vol-deadbeef1234:/data" in docker_run
 
+    # Ephemeral credential MUST NOT appear in argv; passed strictly via env=NEO4J_AUTH
+    assert "NEO4J_AUTH" in docker_run
+    assert docker_run[docker_run.index("NEO4J_AUTH") - 1] == "-e"
+    assert all(mgr.password not in arg for arg in docker_run)
+    assert all(not arg.startswith("NEO4J_AUTH=") for arg in docker_run)
+    docker_run_env = call_kwargs[1].get("env")
+    assert isinstance(docker_run_env, dict)
+    assert docker_run_env["NEO4J_AUTH"] == f"{mgr.username}/{mgr.password}"
+
+    # Password must never appear in serialized docker_meta / JSON report
+    docker_meta = {
+        "image": mgr.image,
+        "container_name": mgr.container_name,
+        "volume_name": mgr.volume_name,
+        "memory": mgr.memory,
+        "cpus": mgr.cpus,
+        "uri": mgr.uri,
+    }
+    assert mgr.password not in json.dumps(docker_meta)
+
     # Teardown removes ONLY its own container and volume by exact name
     assert rm_container == ["docker", "rm", "-f", "nsga-bench5d4-deadbeef1234"]
     assert rm_volume == ["docker", "volume", "rm", "-f", "nsga-bench5d4-vol-deadbeef1234"]
@@ -488,6 +613,72 @@ def test_managed_docker_neo4j_lifecycle_loopback_limits_and_owned_cleanup(monkey
     # Cleanup is idempotent (second call issues no extra docker commands)
     mgr.cleanup()
     assert len(calls) == 4
+
+
+def test_managed_docker_neo4j_sanitizes_called_process_error_and_handles_keyboard_interrupt(monkeypatch):
+    # 1. sanitize_credential_text redacts all occurrences
+    assert sanitize_credential_text("auth=neo4j/topsecret and topsecret", "topsecret") == (
+        "auth=neo4j/[REDACTED] and [REDACTED]"
+    )
+
+    # 2. Startup CalledProcessError containing secret in cmd/stdout/stderr is sanitized & triggers cleanup
+    calls = []
+    mgr_ref: dict = {}
+
+    def _failing_runner(cmd, **_kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["docker", "run"]:
+            secret = mgr_ref["mgr"].password
+            raise subprocess.CalledProcessError(
+                returncode=125,
+                cmd=["docker", "run", f"NEO4J_AUTH=neo4j/{secret}"],
+                output=f"stdout leaked {secret}",
+                stderr=f"docker daemon error with secret {secret}",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    mgr = ManagedDockerNeo4j(
+        execution_id="bench5d4-redact000001",
+        port=17689,
+        runner=_failing_runner,
+    )
+    mgr_ref["mgr"] = mgr
+
+    with pytest.raises(RuntimeError) as exc_info:
+        with mgr:
+            pass
+
+    err_text = str(exc_info.value)
+    assert mgr.password not in err_text
+    assert "[REDACTED]" in err_text
+    assert exc_info.value.__cause__ is None  # raw CalledProcessError is not chained
+    assert ["docker", "rm", "-f", "nsga-bench5d4-redact000001"] in calls
+    assert ["docker", "volume", "rm", "-f", "nsga-bench5d4-vol-redact000001"] in calls
+
+    # 3. KeyboardInterrupt during startup still cleans up container & volume and propagates
+    ki_calls = []
+
+    def _ok_runner(cmd, **_kwargs):
+        ki_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    ki_mgr = ManagedDockerNeo4j(
+        execution_id="bench5d4-sigint000001",
+        port=17690,
+        runner=_ok_runner,
+    )
+
+    def _interrupt():
+        raise KeyboardInterrupt("user pressed Ctrl-C during readiness wait")
+
+    monkeypatch.setattr(ki_mgr, "_wait_for_bolt_ready", _interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        with ki_mgr:
+            pass
+
+    assert ["docker", "rm", "-f", "nsga-bench5d4-sigint000001"] in ki_calls
+    assert ["docker", "volume", "rm", "-f", "nsga-bench5d4-vol-sigint000001"] in ki_calls
 
 
 def test_managed_docker_neo4j_cleans_up_on_startup_failure(monkeypatch):
@@ -504,14 +695,15 @@ def test_managed_docker_neo4j_cleans_up_on_startup_failure(monkeypatch):
     )
 
     def _boom():
-        raise RuntimeError("Bolt never came up")
+        raise RuntimeError(f"Bolt never came up (auth={mgr.password})")
 
     monkeypatch.setattr(mgr, "_wait_for_bolt_ready", _boom)
 
-    with pytest.raises(RuntimeError, match="Bolt never came up"):
+    with pytest.raises(RuntimeError, match="Bolt never came up") as exc_info:
         with mgr:
             pass
 
+    assert mgr.password not in str(exc_info.value)
     # Even when readiness fails, cleanup removed container and volume
     assert ["docker", "rm", "-f", "nsga-bench5d4-failtest0001"] in calls
     assert ["docker", "volume", "rm", "-f", "nsga-bench5d4-vol-failtest0001"] in calls

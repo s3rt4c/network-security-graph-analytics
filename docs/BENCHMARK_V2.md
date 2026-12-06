@@ -211,17 +211,19 @@ All warm percentiles are computed across `warm_samples = 15` consecutive runs af
 
 `scripts/benchmark_neo4j_v2.py` enforces fail-closed isolation (no unstable wall-clock pass/fail thresholds):
 
-1. **Unique Execution ID**: Every run generates `bench5d4-<12-hex>`.
-2. **Isolated Docker Mode (`--mode docker`)**:
+1. **Unique Execution ID & Scoped Namespace**: Every run generates `bench5d4-<12-hex>`, scoping synthetic domains (`bench5d4-<id>-corp`, `-branch`, `-dmz`) and ruleset namespaces (`bench5d4-<id>-rules`) to that exact execution.
+2. **Database Provenance Verification**: Before every DDL, ingestion, or cleanup mutation, the harness validates the target database (`neo4j`) via `validate_demo_target_database()` and inspects `(db_id, db_name)` via `inspect_database_identity()` (recording `database_identity` in the JSON report and failing closed if database identity drifts mid-run).
+3. **Isolated Docker Mode (`--mode docker`)**:
    - Launches dedicated `neo4j:5.26.29-community` container `nsga-bench5d4-<id>` with dedicated volume `nsga-bench5d4-vol-<id>` and ownership label `nsga.benchmark.execution_id=<id>`.
    - Binds strictly to loopback `127.0.0.1:<ephemeral-port>:7687` with explicit `--memory` (default `2g`) and `--cpus` (default `2`).
-   - `SIGINT`/`SIGTERM` handlers and `try/finally` teardown remove **only** its own container and volume by exact name (`docker rm -f` / `docker volume rm -f`); never prunes or touches unrelated containers/volumes.
-3. **Disposable URI Mode (`--mode disposable-uri`)**:
+   - **Ephemeral Credential Handling (Phase 6.0-H)**: Passes `-e NEO4J_AUTH` (no secret in subprocess `argv`) with `NEO4J_AUTH=neo4j/<ephemeral-secret>` supplied exclusively via subprocess `env=`, and sanitizes all startup `CalledProcessError` / `OSError` / readiness failure text via `sanitize_credential_text()` so the ephemeral password never appears in error messages, logged argv, tracebacks, CI artifacts, or benchmark JSON. Note that while env-based credential passing removes OS process-table `argv`/`ps` and `CalledProcessError.cmd` exposure, residual visibility in `docker inspect` (`Config.Env`) and privileged host `/proc/<pid>/environ` remains inherent to container env vars for the ephemeral container's lifetime.
+   - `SIGINT`/`SIGTERM` handlers, `BaseException` startup handling, and `try/finally` teardown remove **only** its own container and volume by exact name (`docker rm -f` / `docker volume rm -f`); never prunes or touches unrelated containers/volumes.
+4. **Disposable URI Mode (`--mode disposable-uri`)**:
    - Requires explicit `RUN_NEO4J_BENCHMARK=1` and `NEO4J_BENCHMARK_URI` / `NEO4J_BENCHMARK_USERNAME` / `NEO4J_BENCHMARK_PASSWORD`.
    - Enforces strict loopback-only URI validation via `validate_disposable_neo4j_uri()`.
-   - Fails closed unless `MATCH (n) RETURN count(n)` equals **`0`** before any DDL or write.
-   - Removes only owned `bench5d4-*` records using zero-relationship checks on shared `:IPAddress`, `:AlertDefinition`, and `:RoutingDomain` nodes (never `DETACH DELETE` on shared nodes).
-4. **Resource-Gated Large Tier (`100,000` observations)**:
+   - Fails closed unless `MATCH (n) RETURN count(n)` equals **`0`** before any DDL or scenario write.
+   - **Zero-`DETACH DELETE` Execution-Scoped Cleanup (Phase 6.0-H)**: `cleanup_benchmark_dataset()` never uses `DETACH DELETE` on any label. Every deletion requires `size(labels(n)) = 1`, exact current-run IDs, and current-run prefix/ruleset; explicitly deletes only verified owned V2 relationships targeting current-run entities; removes nodes via ordinary `DELETE` only when unattached (`NOT (n)--()`, or verified `IN_DOMAIN`-only allowlist on `:IPAddress`); and verifies post-cleanup residual synthetic nodes.
+5. **Resource-Gated Large Tier (`100,000` observations)**:
    - Requesting `100000` without `--allow-large-tier` fails closed immediately; tiers above `100,000` are rejected.
 
 ---

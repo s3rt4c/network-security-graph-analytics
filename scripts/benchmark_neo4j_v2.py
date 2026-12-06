@@ -7,19 +7,24 @@ latency percentiles (p50/p95/p99), EXPLAIN/PROFILE index access operators and
 dbHits, client memory usage, and Neo4j graph/storage telemetry across realistic
 synthetic dataset tiers (10,000, 50,000, and resource-gated 100,000 observations).
 
-Safety Guards (Section 8 — Fail-Closed):
-  - Unique benchmark execution ID (`bench5d4-<hex>`).
+Safety Guards (Section 8 & Phase 6.0-H — Fail-Closed):
+  - Unique benchmark execution ID (`bench5d4-<hex>`) scoping domains and ruleset.
   - `--mode docker`: launches a dedicated `neo4j:5.26.29-community` container
     (`nsga-bench5d4-<id>`) backed by a dedicated temporary volume
     (`nsga-bench5d4-vol-<id>`), tagged with `nsga.benchmark.execution_id=<id>`,
-    bound strictly to `127.0.0.1:<port>:7687`, with explicit memory/CPU limits
-    and signal/finally teardown removing ONLY its own container and volume.
+    bound strictly to `127.0.0.1:<port>:7687`, with explicit memory/CPU limits,
+    env-only `NEO4J_AUTH` passing (never in subprocess argv), sanitized startup
+    errors, and signal/BaseException/finally teardown removing ONLY its own
+    container and volume.
   - `--mode disposable-uri`: requires `RUN_NEO4J_BENCHMARK=1`, enforces
-    loopback-only URI validation via `validate_disposable_neo4j_uri`, verifies
-    the database is completely empty (`MATCH (n) RETURN count(n) == 0`) before
-    writing, enforces bounded tier/workload caps (`100000` gated behind
-    `--allow-large-tier`), and removes only owned synthetic entities with
-    zero-relationship checks on shared nodes.
+    loopback-only URI validation via `validate_disposable_neo4j_uri`, validates
+    target DB (`neo4j`) and `(db_id, db_name)` provenance via
+    `inspect_database_identity(driver)`, verifies the database is completely
+    empty (`MATCH (n) RETURN count(n) == 0`) before every DDL/write, enforces
+    bounded tier/workload caps (`100000` gated behind `--allow-large-tier`),
+    and removes ONLY current-run owned synthetic entities with ZERO
+    `DETACH DELETE`, `size(labels(n)) = 1`, explicit owned-edge deletion, and
+    ordinary `DELETE` with unattached/allowlist guards.
   - Zero unstable wall-clock pass/fail thresholds.
 """
 
@@ -35,6 +40,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import secrets
 import signal
 import socket
@@ -63,6 +69,7 @@ from scripts.profile_neo4j_queries import (
     resample_online_range_indexes,
     summarize_plan_tree,
     validate_disposable_neo4j_uri,
+    verify_database_provenance,
 )
 from src.config import get_neo4j_driver_kwargs
 from src.correlation import CorrelationPolicy, SensorPairingPolicy
@@ -85,6 +92,7 @@ from src.ingestion.v2_models import (
     scoped_ip_id,
 )
 from src.services.correlation_service import run_alert_flow_correlation
+from src.services.v2_demo_helpers import validate_demo_target_database
 
 # ---------------------------------------------------------------------------
 # Benchmark Constants & Workload Topology
@@ -162,19 +170,63 @@ DOCKER_LABEL_KEY = "nsga.benchmark.execution_id"
 # ---------------------------------------------------------------------------
 
 
+BENCH_EXECUTION_PREFIX = "bench5d4-"
+_BENCH_EXECUTION_ID_RE = re.compile(r"^bench5d4-[0-9a-zA-Z_-]+$")
+_DOCKER_EXECUTION_PREFIXES: Tuple[str, ...] = ("bench5d4-", "perf5d2-")
+
+
 def generate_execution_id() -> str:
     """Return a unique execution ID prefixed with `bench5d4-`."""
-    return f"bench5d4-{uuid.uuid4().hex[:12]}"
+    return f"{BENCH_EXECUTION_PREFIX}{uuid.uuid4().hex[:12]}"
+
+
+def validate_benchmark_execution_id(execution_id: str) -> str:
+    """Validate that `execution_id` is a safe `bench5d4-<id>` identifier."""
+    if not isinstance(execution_id, str) or not _BENCH_EXECUTION_ID_RE.match(execution_id):
+        raise ValueError(
+            f"execution_id must match {BENCH_EXECUTION_PREFIX}<alnum/hyphen/underscore>, "
+            f"got {execution_id!r}"
+        )
+    return execution_id
+
+
+def benchmark_domains_for_execution(execution_id: str) -> Tuple[str, str, str]:
+    """Return execution-scoped synthetic benchmark domains (`bench5d4-<id>-corp`/`-branch`/`-dmz`)."""
+    exec_id = validate_benchmark_execution_id(execution_id)
+    return (f"{exec_id}-corp", f"{exec_id}-branch", f"{exec_id}-dmz")
+
+
+def benchmark_ruleset_for_execution(execution_id: str) -> str:
+    """Return execution-scoped synthetic benchmark AlertDefinition ruleset (`bench5d4-<id>-rules`)."""
+    exec_id = validate_benchmark_execution_id(execution_id)
+    return f"{exec_id}-rules"
+
+
+def sanitize_credential_text(text: Any, secret: Optional[str]) -> str:
+    """Redact every occurrence of `secret` from text before surfacing in errors or logs."""
+    raw = "" if text is None else str(text)
+    if not secret or not isinstance(secret, str):
+        return raw
+    return raw.replace(secret, "[REDACTED]")
 
 
 def docker_resource_names(execution_id: str) -> Tuple[str, str]:
     """Derive deterministic isolated Docker container and volume names from execution_id."""
-    if not isinstance(execution_id, str) or not execution_id.startswith("bench5d4-"):
-        raise ValueError(f"execution_id must start with 'bench5d4-', got {execution_id!r}")
-    short_id = execution_id[len("bench5d4-") :]
+    if not isinstance(execution_id, str):
+        raise ValueError(f"execution_id must be a string, got {execution_id!r}")
+    matched_prefix = next(
+        (p for p in _DOCKER_EXECUTION_PREFIXES if execution_id.startswith(p)),
+        None,
+    )
+    if matched_prefix is None:
+        raise ValueError(
+            f"execution_id must start with one of {_DOCKER_EXECUTION_PREFIXES}, got {execution_id!r}"
+        )
+    short_id = execution_id[len(matched_prefix) :]
     if not short_id or any(not (ch.isalnum() or ch in "-_") for ch in short_id):
         raise ValueError(f"Invalid execution_id suffix: {execution_id!r}")
-    return f"nsga-bench5d4-{short_id}", f"nsga-bench5d4-vol-{short_id}"
+    prefix_stem = matched_prefix.rstrip("-")
+    return f"nsga-{prefix_stem}-{short_id}", f"nsga-{prefix_stem}-vol-{short_id}"
 
 
 def compute_percentile(values: Sequence[float], pct: float) -> float:
@@ -339,11 +391,21 @@ def require_disposable_benchmark_env() -> Dict[str, str]:
     return {"uri": validated_uri, "username": username, "password": password}
 
 
-def assert_benchmark_database_is_empty(driver) -> None:
-    """Fail closed unless `MATCH (n) RETURN count(n)` equals 0."""
-    with driver.session() as session:
+def assert_benchmark_database_is_empty(driver, *, database: str = "neo4j") -> None:
+    """Fail closed unless `MATCH (n) RETURN count(n)` equals 0 on the validated target DB."""
+    target_db = validate_demo_target_database(database)
+    with driver.session(database=target_db) as session:
         rec = session.run("MATCH (n) RETURN count(n) AS total_nodes").single()
-        total_nodes = int(rec["total_nodes"]) if rec and rec.get("total_nodes") is not None else 0
+    if rec is None:
+        raise RuntimeError(
+            "Fail-closed empty-DB check failed: Neo4j returned no result row for node count."
+        )
+    raw_total = rec["total_nodes"] if isinstance(rec, dict) else rec.get("total_nodes")
+    if raw_total is None:
+        raise RuntimeError(
+            "Fail-closed empty-DB check failed: Neo4j returned NULL total_nodes."
+        )
+    total_nodes = int(raw_total)
     if total_nodes != 0:
         raise RuntimeError(
             f"Refusing to run benchmark against non-empty Neo4j database "
@@ -426,7 +488,7 @@ class ManagedDockerNeo4j:
             "-v",
             f"{self.volume_name}:/data",
             "-e",
-            f"NEO4J_AUTH={self.username}/{self.password}",
+            "NEO4J_AUTH",
             "-e",
             "NEO4J_PLUGINS=[]",
             "-e",
@@ -476,29 +538,61 @@ class ManagedDockerNeo4j:
                 pass
             self._prev_sigterm = None
 
+    def _run_docker_checked(
+        self,
+        cmd: List[str],
+        *,
+        env: Optional[Dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        """Run a docker subprocess command and sanitize any credential leakage on failure."""
+        kwargs: Dict[str, Any] = {
+            "check": True,
+            "capture_output": True,
+            "text": True,
+        }
+        if env is not None:
+            kwargs["env"] = env
+        try:
+            return self._runner(cmd, **kwargs)
+        except subprocess.CalledProcessError as exc:
+            safe_cmd = sanitize_credential_text(exc.cmd, self.password)
+            safe_stderr = sanitize_credential_text(exc.stderr, self.password)
+            safe_stdout = sanitize_credential_text(exc.stdout, self.password)
+            details = safe_stderr.strip() or safe_stdout.strip() or "no output"
+            raise RuntimeError(
+                f"Docker command failed (exit={exc.returncode}, cmd={safe_cmd}): {details}"
+            ) from None
+        except OSError as exc:
+            safe_err = sanitize_credential_text(str(exc), self.password)
+            raise RuntimeError(
+                f"Failed to invoke Docker CLI for container {self.container_name!r}: {safe_err}"
+            ) from None
+
     def start(self) -> str:
         """Create temporary volume, launch container, and wait for Bolt readiness."""
         validate_disposable_neo4j_uri(self.uri)
         self._install_signal_handlers()
         try:
-            vol_proc = self._runner(
-                self.build_volume_create_cmd(),
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            _ = vol_proc
-            run_proc = self._runner(
-                self.build_docker_run_cmd(),
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            _ = run_proc
+            self._run_docker_checked(self.build_volume_create_cmd())
+            docker_env = {
+                **os.environ,
+                "NEO4J_AUTH": f"{self.username}/{self.password}",
+            }
+            self._run_docker_checked(self.build_docker_run_cmd(), env=docker_env)
             self._started = True
             self._wait_for_bolt_ready()
             return self.uri
-        except Exception:
+        except RuntimeError as exc:
+            self.cleanup()
+            safe_msg = sanitize_credential_text(str(exc), self.password)
+            raise RuntimeError(safe_msg) from None
+        except Exception as exc:
+            self.cleanup()
+            safe_msg = sanitize_credential_text(f"{type(exc).__name__}: {exc}", self.password)
+            raise RuntimeError(
+                f"Isolated Docker Neo4j startup failed for {self.container_name!r}: {safe_msg}"
+            ) from None
+        except BaseException:
             self.cleanup()
             raise
 
@@ -524,10 +618,11 @@ class ManagedDockerNeo4j:
                         driver.close()
                     except Exception:
                         pass
+        safe_err = sanitize_credential_text(str(last_err), self.password)
         raise RuntimeError(
             f"Isolated Docker Neo4j container {self.container_name!r} did not become ready on "
-            f"{self.uri} within {self.startup_timeout_sec}s: {last_err}"
-        )
+            f"{self.uri} within {self.startup_timeout_sec}s: {safe_err}"
+        ) from None
 
     def cleanup(self) -> None:
         """Remove ONLY this execution's container and volume by exact name."""
@@ -565,6 +660,9 @@ class BenchmarkDatasetBundle:
     scenario_name: str
     seed: int
     domains: Tuple[str, ...]
+    execution_id: str
+    domain_prefix: str
+    ruleset_namespace: str
     flows: Tuple[ZeekConnectionObservation, ...]
     alerts: Tuple[SuricataAlertObservation, ...]
     flow_ids: Tuple[str, ...]
@@ -631,17 +729,19 @@ def build_benchmark_dataset(
     total_flows: int,
     total_alerts: int,
     seed: int = DEFAULT_SEED,
-    domains: Sequence[str] = BENCH_DOMAINS,
+    domains: Optional[Sequence[str]] = None,
     candidate_cap: int = DEFAULT_CANDIDATE_CAP,
     correlation_sample_target: int = DEFAULT_CORRELATION_SAMPLE_10K,
+    execution_id: Optional[str] = None,
+    ruleset_namespace: Optional[str] = None,
 ) -> BenchmarkDatasetBundle:
     """Construct a deterministic, realistic multi-domain V2 benchmark dataset.
 
     Guarantees:
     - Exact total_flows and total_alerts counts.
     - Reproducible under `random.Random(seed)`.
-    - Multiple routing domains (`bench5d4-corp`, `bench5d4-branch`, `bench5d4-dmz`)
-      with overlapping RFC 1918 address pools.
+    - Multiple routing domains (`bench5d4-corp`, `bench5d4-branch`, `bench5d4-dmz` or
+      execution-scoped `bench5d4-<id>-*`) with overlapping RFC 1918 address pools.
     - Multiple Suricata and Zeek sensors aligned with `BENCH_EXPLICIT_SENSOR_PAIRS`.
     - Both correlated and uncorrelated observations, NULL `community_id` flows,
       and ~2% NULL-timestamp records.
@@ -652,11 +752,40 @@ def build_benchmark_dataset(
     """
     if total_flows < 0 or total_alerts < 0 or (total_flows == 0 and total_alerts == 0):
         raise ValueError("total_flows and total_alerts must be non-negative with sum > 0.")
-    if not domains:
+
+    if execution_id is not None:
+        resolved_exec_id = validate_benchmark_execution_id(execution_id)
+        domain_prefix = f"{resolved_exec_id}-"
+        domain_tuple = (
+            tuple(domains)
+            if domains is not None
+            else benchmark_domains_for_execution(resolved_exec_id)
+        )
+        resolved_ruleset = (
+            ruleset_namespace
+            if ruleset_namespace is not None
+            else benchmark_ruleset_for_execution(resolved_exec_id)
+        )
+        if resolved_ruleset != benchmark_ruleset_for_execution(resolved_exec_id):
+            raise ValueError(
+                f"ruleset_namespace must equal {benchmark_ruleset_for_execution(resolved_exec_id)!r} "
+                f"for execution_id={resolved_exec_id!r}, got {resolved_ruleset!r}"
+            )
+    else:
+        resolved_exec_id = "bench5d4"
+        domain_prefix = BENCH_EXECUTION_PREFIX
+        domain_tuple = tuple(domains) if domains is not None else BENCH_DOMAINS
+        resolved_ruleset = ruleset_namespace if ruleset_namespace is not None else BENCH_RULESET_NS
+
+    if not domain_tuple:
         raise ValueError("domains must be non-empty.")
+    for dom in domain_tuple:
+        if not isinstance(dom, str) or not dom.startswith(domain_prefix):
+            raise ValueError(
+                f"Every synthetic benchmark domain must start with {domain_prefix!r}, got {dom!r}"
+            )
 
     rng = random.Random(seed)
-    domain_tuple = tuple(domains)
     n_domains = len(domain_tuple)
 
     flow_domain_targets = _split_counts(total_flows, n_domains)
@@ -819,7 +948,7 @@ def build_benchmark_dataset(
         severity = severities[idx]
         def_id = alert_definition_id(
             engine="suricata",
-            ruleset_namespace=BENCH_RULESET_NS,
+            ruleset_namespace=resolved_ruleset,
             gid=1,
             sid=sid,
         )
@@ -868,7 +997,7 @@ def build_benchmark_dataset(
             source_record_id=source_record_id,
             log_source_id=log_source_id,
             sensor_id=sensor,
-            ruleset_namespace=BENCH_RULESET_NS,
+            ruleset_namespace=resolved_ruleset,
             routing_domain_id=domain,
             flow_key=flow_key,
             src_ip=src_ip,
@@ -1330,6 +1459,9 @@ def build_benchmark_dataset(
         scenario_name=scenario_name,
         seed=seed,
         domains=domain_tuple,
+        execution_id=resolved_exec_id,
+        domain_prefix=domain_prefix,
+        ruleset_namespace=resolved_ruleset,
         flows=tuple(flows),
         alerts=tuple(alerts),
         flow_ids=tuple(f.observation_id for f in flows),
@@ -1367,8 +1499,15 @@ def ingest_benchmark_dataset(
     bundle: BenchmarkDatasetBundle,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Ingest synthetic flows & alerts via production Neo4jRepository write paths."""
+    verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
     repo = Neo4jRepository(driver, batch_size=batch_size)
 
     flow_stats: Dict[str, Any] = {
@@ -1488,6 +1627,7 @@ def benchmark_correlation(
             BENCH_EXPLICIT_SENSOR_PAIRS["suricata-edge-01"],
         )
     )
+    primary_domain = bundle.domains[0]
     fetch_limit = candidate_cap + 1
     probes: List[Dict[str, Any]] = []
     if bundle.sample_strong_cid:
@@ -1498,7 +1638,7 @@ def benchmark_correlation(
                 cypher=CYPHER_RETRIEVE_CANDIDATES_BY_CID,
                 params={
                     "community_id": bundle.sample_strong_cid,
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                     "allowed_sensors": allowed_strong_sensors,
                     "fetch_limit": fetch_limit,
                 },
@@ -1514,7 +1654,7 @@ def benchmark_correlation(
                 params={
                     "src_scoped_id": bundle.sample_strong_src_scoped_id,
                     "dst_scoped_id": bundle.sample_strong_dst_scoped_id,
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                     "allowed_sensors": allowed_strong_sensors,
                     "fetch_limit": fetch_limit,
                 },
@@ -1530,7 +1670,7 @@ def benchmark_correlation(
                 params={
                     "src_scoped_id": bundle.hotspot_path_b_src_scoped_id,
                     "dst_scoped_id": bundle.hotspot_path_b_dst_scoped_id,
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                     "allowed_sensors": allowed_edge_sensors,
                     "fetch_limit": fetch_limit,
                 },
@@ -1545,7 +1685,7 @@ def benchmark_correlation(
                 cypher=CYPHER_RETRIEVE_CANDIDATES_BY_CID,
                 params={
                     "community_id": bundle.hotspot_path_ab_cid,
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                     "allowed_sensors": allowed_edge_sensors,
                     "fetch_limit": fetch_limit,
                 },
@@ -1589,6 +1729,7 @@ def build_benchmark_query_suite(
 ) -> List[Dict[str, Any]]:
     """Build exact production-shaped Cypher queries tailored to the active workload."""
     queries: List[Dict[str, Any]] = []
+    primary_domain = bundle.domains[0]
 
     def _add(name: str, category: str, cypher: str, params: Dict[str, Any]) -> None:
         queries.append(
@@ -1650,7 +1791,7 @@ def build_benchmark_query_suite(
             c_dt,
             {
                 "source_type": "suricata",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "start_epoch_ns": bundle.window_10pct_start_ns,
                 "end_epoch_ns": bundle.window_10pct_end_ns,
             },
@@ -1661,7 +1802,7 @@ def build_benchmark_query_suite(
             p_dt,
             {
                 "source_type": "suricata",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "start_epoch_ns": bundle.window_10pct_start_ns,
                 "end_epoch_ns": bundle.window_10pct_end_ns,
                 "offset": 0,
@@ -1702,7 +1843,7 @@ def build_benchmark_query_suite(
                 """,
                 {
                     "event_id": bundle.sample_strong_event_id,
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                 },
             )
 
@@ -1720,7 +1861,7 @@ def build_benchmark_query_suite(
             fc_dt,
             {
                 "source_type": "zeek",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "start_epoch_ns_min": bundle.window_10pct_start_ns,
                 "start_epoch_ns_max": bundle.window_10pct_end_ns,
             },
@@ -1731,7 +1872,7 @@ def build_benchmark_query_suite(
             fp_dt,
             {
                 "source_type": "zeek",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "start_epoch_ns_min": bundle.window_10pct_start_ns,
                 "start_epoch_ns_max": bundle.window_10pct_end_ns,
                 "offset": 0,
@@ -1752,7 +1893,7 @@ def build_benchmark_query_suite(
             fp_piv_rare,
             {
                 "source_type": "zeek",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "src_ip": RARE_PIVOT_SRC_IP,
                 "dst_ip": RARE_PIVOT_DST_IP,
                 "offset": 0,
@@ -1769,7 +1910,7 @@ def build_benchmark_query_suite(
             fp_piv_src,
             {
                 "source_type": "zeek",
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "src_ip": COMMON_SRC_IP,
                 "offset": 0,
                 "limit": 50,
@@ -1786,7 +1927,7 @@ def build_benchmark_query_suite(
                 fp_cid,
                 {
                     "source_type": "zeek",
-                    "routing_domain_id": BENCH_DOMAIN_CORP,
+                    "routing_domain_id": primary_domain,
                     "community_id": bundle.sample_strong_cid,
                     "offset": 0,
                     "limit": 50,
@@ -1816,7 +1957,7 @@ def build_benchmark_query_suite(
             {
                 "event_id": None,
                 "observation_id": None,
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "verification_status": None,
                 "include_unverified": False,
             },
@@ -1828,7 +1969,7 @@ def build_benchmark_query_suite(
             {
                 "event_id": None,
                 "observation_id": None,
-                "routing_domain_id": BENCH_DOMAIN_CORP,
+                "routing_domain_id": primary_domain,
                 "verification_status": None,
                 "include_unverified": False,
                 "offset": 0,
@@ -1856,7 +1997,7 @@ def build_benchmark_query_suite(
                 """,
                 {
                     "event_id": bundle.sample_strong_event_id,
-                    "ae_domain": BENCH_DOMAIN_CORP,
+                    "ae_domain": primary_domain,
                     "allowed_statuses": ["verified"],
                     "fetch_limit": 26,
                 },
@@ -2028,63 +2169,277 @@ def cleanup_benchmark_dataset(
     bundle: BenchmarkDatasetBundle,
     *,
     chunk_size: int = 2000,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
 ) -> int:
-    """Delete ONLY synthetic bench5d4-* entities owned by this bundle with zero-relationship guards on shared nodes."""
-    with driver.session() as session:
-        for i in range(0, len(bundle.alert_ids), chunk_size):
+    """Delete ONLY synthetic entities strictly owned by this benchmark bundle (ZERO DETACH DELETE).
+
+    Safety invariants:
+    - Verifies database provenance before deleting.
+    - ZERO `DETACH DELETE` across all node labels.
+    - Every deletion requires `size(labels(n)) = 1`, exact current-run IDs, and
+      strict current-run `domain_prefix` / `ruleset_namespace`.
+    - Explicitly deletes ONLY owned V2 relationships targeting current-run
+      entities, then deletes nodes via ordinary `DELETE` ONLY when unattached
+      (`NOT (n)--()`), or for `:IPAddress` ONLY when its sole relationship(s)
+      are verified outgoing `IN_DOMAIN` edges to current-run `:RoutingDomain`.
+    - Returns honest post-cleanup count of remaining current-run synthetic nodes.
+    """
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    target_db = provenance["target_database"] or "neo4j"
+
+    domain_prefix = bundle.domain_prefix
+    ruleset_namespace = bundle.ruleset_namespace
+    all_alert_ids = list(bundle.alert_ids)
+    all_flow_ids = list(bundle.flow_ids)
+    all_scoped_ids = list(bundle.scoped_ids)
+    all_def_ids = list(bundle.definition_ids)
+    all_domains = list(bundle.domains)
+
+    with driver.session(database=target_db) as session:
+        # 1a. Explicitly delete ONLY owned CORRELATED_WITH edges between current-run alerts & flows
+        if all_alert_ids and all_flow_ids:
             session.run(
-                "MATCH (ae:AlertEvent) "
-                "WHERE ae.event_id IN $ids AND ae.routing_domain_id STARTS WITH 'bench5d4-' "
-                "DETACH DELETE ae",
-                ids=list(bundle.alert_ids[i : i + chunk_size]),
-            ).consume()
-        for i in range(0, len(bundle.flow_ids), chunk_size):
-            session.run(
-                "MATCH (fo:FlowObservation) "
-                "WHERE fo.observation_id IN $ids AND fo.routing_domain_id STARTS WITH 'bench5d4-' "
-                "DETACH DELETE fo",
-                ids=list(bundle.flow_ids[i : i + chunk_size]),
-            ).consume()
-        for i in range(0, len(bundle.scoped_ids), chunk_size):
-            session.run(
-                "MATCH (ip:IPAddress) "
-                "WHERE ip.scoped_id IN $ids AND ip.routing_domain_id STARTS WITH 'bench5d4-' "
-                "AND NOT EXISTS { "
-                "  MATCH (ip)-[r]-(other) "
-                "  WHERE NOT (type(r) = 'IN_DOMAIN' AND other:RoutingDomain AND other.domain_id STARTS WITH 'bench5d4-') "
-                "} "
-                "OPTIONAL MATCH (ip)-[rd_rel:IN_DOMAIN]->(rd:RoutingDomain) "
-                "WHERE rd.domain_id STARTS WITH 'bench5d4-' "
-                "DELETE rd_rel, ip",
-                ids=list(bundle.scoped_ids[i : i + chunk_size]),
-            ).consume()
-        if bundle.definition_ids:
-            session.run(
-                "MATCH (ad:AlertDefinition) "
-                "WHERE ad.definition_id IN $ids AND ad.ruleset_namespace = 'bench5d4-rules' "
-                "AND NOT (ad)--() DELETE ad",
-                ids=list(bundle.definition_ids),
-            ).consume()
-        if bundle.domains:
-            session.run(
-                "MATCH (rd:RoutingDomain) "
-                "WHERE rd.domain_id IN $ids AND rd.domain_id STARTS WITH 'bench5d4-' "
-                "AND NOT (rd)--() DELETE rd",
-                ids=list(bundle.domains),
+                """
+                MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo:FlowObservation)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $alert_ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(fo)) = 1
+                  AND fo.observation_id IN $flow_ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                DELETE r
+                """,
+                alert_ids=all_alert_ids,
+                flow_ids=all_flow_ids,
+                domain_prefix=domain_prefix,
             ).consume()
 
+        # 1b. Explicitly delete owned outgoing AlertEvent V2 edges, then DELETE unattached AlertEvents
+        for i in range(0, len(all_alert_ids), chunk_size):
+            chunk = all_alert_ids[i : i + chunk_size]
+            session.run(
+                """
+                MATCH (ae:AlertEvent)-[r]->(other)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(other)) = 1
+                  AND (
+                      (type(r) IN ['HAS_SOURCE', 'HAS_DESTINATION']
+                       AND other:IPAddress
+                       AND other.scoped_id IN $scoped_ids
+                       AND other.routing_domain_id IS NOT NULL
+                       AND other.routing_domain_id IS :: STRING NOT NULL
+                       AND other.routing_domain_id STARTS WITH $domain_prefix)
+                      OR (type(r) = 'TRIGGERED_RULE'
+                          AND other:AlertDefinition
+                          AND other.definition_id IN $definition_ids
+                          AND other.ruleset_namespace IS NOT NULL
+                          AND other.ruleset_namespace IS :: STRING NOT NULL
+                          AND other.ruleset_namespace = $ruleset_namespace)
+                  )
+                DELETE r
+                """,
+                ids=chunk,
+                scoped_ids=all_scoped_ids,
+                definition_ids=all_def_ids,
+                domain_prefix=domain_prefix,
+                ruleset_namespace=ruleset_namespace,
+            ).consume()
+            session.run(
+                """
+                MATCH (ae:AlertEvent)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT (ae)--()
+                DELETE ae
+                """,
+                ids=chunk,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 2. Explicitly delete owned outgoing FlowObservation V2 edges, then DELETE unattached FlowObservations
+        for i in range(0, len(all_flow_ids), chunk_size):
+            chunk = all_flow_ids[i : i + chunk_size]
+            session.run(
+                """
+                MATCH (fo:FlowObservation)-[r]->(other)
+                WHERE size(labels(fo)) = 1
+                  AND fo.observation_id IN $ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(other)) = 1
+                  AND type(r) IN ['HAS_ORIGINATOR', 'HAS_RESPONDER']
+                  AND other:IPAddress
+                  AND other.scoped_id IN $scoped_ids
+                  AND other.routing_domain_id IS NOT NULL
+                  AND other.routing_domain_id IS :: STRING NOT NULL
+                  AND other.routing_domain_id STARTS WITH $domain_prefix
+                DELETE r
+                """,
+                ids=chunk,
+                scoped_ids=all_scoped_ids,
+                domain_prefix=domain_prefix,
+            ).consume()
+            session.run(
+                """
+                MATCH (fo:FlowObservation)
+                WHERE size(labels(fo)) = 1
+                  AND fo.observation_id IN $ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT (fo)--()
+                DELETE fo
+                """,
+                ids=chunk,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 3. Generalized allowlist guard on IPAddress: delete ONLY verified IN_DOMAIN edge + ordinary DELETE ip
+        for i in range(0, len(all_scoped_ids), chunk_size):
+            chunk = all_scoped_ids[i : i + chunk_size]
+            session.run(
+                """
+                MATCH (ip:IPAddress)
+                WHERE size(labels(ip)) = 1
+                  AND ip.scoped_id IN $ids
+                  AND ip.routing_domain_id IS NOT NULL
+                  AND ip.routing_domain_id IS :: STRING NOT NULL
+                  AND ip.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT EXISTS {
+                      MATCH (ip)-[r]-(other)
+                      WHERE NOT coalesce(
+                          startNode(r) = ip
+                          AND type(r) = 'IN_DOMAIN'
+                          AND size(labels(other)) = 1
+                          AND other:RoutingDomain
+                          AND other.domain_id IS NOT NULL
+                          AND other.domain_id IS :: STRING NOT NULL
+                          AND other.domain_id IN $domains
+                          AND other.domain_id STARTS WITH $domain_prefix,
+                          false
+                      )
+                  }
+                OPTIONAL MATCH (ip)-[rd_rel:IN_DOMAIN]->(rd:RoutingDomain)
+                WHERE size(labels(rd)) = 1
+                  AND rd.domain_id IS NOT NULL
+                  AND rd.domain_id IS :: STRING NOT NULL
+                  AND rd.domain_id IN $domains
+                  AND rd.domain_id STARTS WITH $domain_prefix
+                DELETE rd_rel, ip
+                """,
+                ids=chunk,
+                domains=all_domains,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 4. Delete AlertDefinitions ONLY when strictly unattached (zero relationships of any kind)
+        if all_def_ids:
+            session.run(
+                """
+                MATCH (ad:AlertDefinition)
+                WHERE size(labels(ad)) = 1
+                  AND ad.definition_id IN $ids
+                  AND ad.ruleset_namespace IS NOT NULL
+                  AND ad.ruleset_namespace IS :: STRING NOT NULL
+                  AND ad.ruleset_namespace = $ruleset_namespace
+                  AND NOT (ad)--()
+                DELETE ad
+                """,
+                ids=all_def_ids,
+                ruleset_namespace=ruleset_namespace,
+            ).consume()
+
+        # 5. Delete RoutingDomains ONLY when strictly unattached (zero relationships of any kind)
+        if all_domains:
+            session.run(
+                """
+                MATCH (rd:RoutingDomain)
+                WHERE size(labels(rd)) = 1
+                  AND rd.domain_id IN $ids
+                  AND rd.domain_id IS NOT NULL
+                  AND rd.domain_id IS :: STRING NOT NULL
+                  AND rd.domain_id STARTS WITH $domain_prefix
+                  AND NOT (rd)--()
+                DELETE rd
+                """,
+                ids=all_domains,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 6. Post-cleanup residual verification scoped to current-run synthetic entities
         rec = session.run(
             """
-            MATCH (n)
-            WHERE (n:RoutingDomain AND n.domain_id STARTS WITH 'bench5d4-')
-               OR (n:IPAddress AND n.routing_domain_id STARTS WITH 'bench5d4-')
-               OR (n:AlertDefinition AND n.ruleset_namespace = 'bench5d4-rules')
-               OR (n:AlertEvent AND n.routing_domain_id STARTS WITH 'bench5d4-')
-               OR (n:FlowObservation AND n.routing_domain_id STARTS WITH 'bench5d4-')
-            RETURN count(n) AS remaining
-            """
+            RETURN
+                COUNT {
+                    MATCH (ae:AlertEvent)
+                    WHERE size(labels(ae)) = 1
+                      AND ae.event_id IN $alert_ids
+                      AND ae.routing_domain_id IS NOT NULL
+                      AND ae.routing_domain_id IS :: STRING NOT NULL
+                      AND ae.routing_domain_id STARTS WITH $domain_prefix
+                }
+                + COUNT {
+                    MATCH (fo:FlowObservation)
+                    WHERE size(labels(fo)) = 1
+                      AND fo.observation_id IN $flow_ids
+                      AND fo.routing_domain_id IS NOT NULL
+                      AND fo.routing_domain_id IS :: STRING NOT NULL
+                      AND fo.routing_domain_id STARTS WITH $domain_prefix
+                }
+                + COUNT {
+                    MATCH (ip:IPAddress)
+                    WHERE size(labels(ip)) = 1
+                      AND ip.scoped_id IN $scoped_ids
+                      AND ip.routing_domain_id IS NOT NULL
+                      AND ip.routing_domain_id IS :: STRING NOT NULL
+                      AND ip.routing_domain_id STARTS WITH $domain_prefix
+                }
+                + COUNT {
+                    MATCH (ad:AlertDefinition)
+                    WHERE size(labels(ad)) = 1
+                      AND ad.definition_id IN $definition_ids
+                      AND ad.ruleset_namespace IS NOT NULL
+                      AND ad.ruleset_namespace IS :: STRING NOT NULL
+                      AND ad.ruleset_namespace = $ruleset_namespace
+                }
+                + COUNT {
+                    MATCH (rd:RoutingDomain)
+                    WHERE size(labels(rd)) = 1
+                      AND rd.domain_id IN $domains
+                      AND rd.domain_id IS NOT NULL
+                      AND rd.domain_id IS :: STRING NOT NULL
+                      AND rd.domain_id STARTS WITH $domain_prefix
+                } AS remaining
+            """,
+            alert_ids=all_alert_ids,
+            flow_ids=all_flow_ids,
+            scoped_ids=all_scoped_ids,
+            definition_ids=all_def_ids,
+            domains=all_domains,
+            domain_prefix=domain_prefix,
+            ruleset_namespace=ruleset_namespace,
         ).single()
-        return int(rec["remaining"]) if rec else 0
+        if rec is None:
+            return 0
+        raw_rem = rec["remaining"] if isinstance(rec, dict) else rec.get("remaining")
+        return int(raw_rem) if raw_rem is not None else 0
 
 
 # ---------------------------------------------------------------------------
@@ -2100,8 +2455,20 @@ def run_benchmark_scenario(
     batch_size: int = DEFAULT_BATCH_SIZE,
     warm_samples: int = DEFAULT_WARM_SAMPLES,
     candidate_cap: int = DEFAULT_CANDIDATE_CAP,
+    execution_id: Optional[str] = None,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute one complete isolated benchmark scenario with guaranteed teardown."""
+    # Fail-closed provenance & empty-DB verification BEFORE every scenario write!
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    target_db = provenance["target_database"] or "neo4j"
+    assert_benchmark_database_is_empty(driver, database=target_db)
+
     tracemalloc_was_running = tracemalloc.is_tracing()
     if not tracemalloc_was_running:
         tracemalloc.start()
@@ -2116,15 +2483,22 @@ def run_benchmark_scenario(
         seed=seed,
         candidate_cap=candidate_cap,
         correlation_sample_target=spec.correlation_sample_target,
+        execution_id=execution_id,
     )
     dataset_gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 2)
 
     remaining_after_cleanup = -1
     try:
-        ingest_report = ingest_benchmark_dataset(driver, bundle, batch_size=batch_size)
+        ingest_report = ingest_benchmark_dataset(
+            driver,
+            bundle,
+            batch_size=batch_size,
+            database=target_db,
+            expected_db_id=provenance["db_id"],
+        )
 
         # Ensure indexes are ONLINE and resample statistics synchronously before correlation/queries
-        with driver.session() as session:
+        with driver.session(database=target_db) as session:
             session.run("CALL db.awaitIndexes(60)").consume()
         resampled_indexes = resample_online_range_indexes(driver)
 
@@ -2155,7 +2529,12 @@ def run_benchmark_scenario(
         _, peak_bytes = tracemalloc.get_traced_memory()
         client_mem = collect_client_memory(peak_bytes)
     finally:
-        remaining_after_cleanup = cleanup_benchmark_dataset(driver, bundle)
+        remaining_after_cleanup = cleanup_benchmark_dataset(
+            driver,
+            bundle,
+            database=target_db,
+            expected_db_id=provenance["db_id"],
+        )
         if not tracemalloc_was_running and tracemalloc.is_tracing():
             tracemalloc.stop()
 
@@ -2190,6 +2569,7 @@ def run_benchmark_suite(
     warm_samples: int = DEFAULT_WARM_SAMPLES,
     candidate_cap: int = DEFAULT_CANDIDATE_CAP,
     docker_meta: Optional[Dict[str, Any]] = None,
+    database: str = "neo4j",
 ) -> Dict[str, Any]:
     """Run all scenarios in the requested tier plan against an empty disposable Neo4j DB."""
     if not (1 <= warm_samples <= MAX_WARM_SAMPLES):
@@ -2197,13 +2577,16 @@ def run_benchmark_suite(
     if not (MIN_BATCH_SIZE <= batch_size <= MAX_BATCH_SIZE):
         raise ValueError(f"batch_size must be in {MIN_BATCH_SIZE}..{MAX_BATCH_SIZE}, got {batch_size}")
 
+    exec_id = validate_benchmark_execution_id(execution_id)
     scenarios = build_scenario_plan(tiers, allow_large_tier=allow_large_tier)
     started_at = datetime.now(timezone.utc).isoformat()
 
-    # Fail-closed empty DB guard BEFORE any DDL or write!
-    assert_benchmark_database_is_empty(driver)
+    # Fail-closed provenance & empty DB guard BEFORE any DDL or write!
+    provenance = verify_database_provenance(driver, database=database)
+    target_db = provenance["target_database"] or "neo4j"
+    assert_benchmark_database_is_empty(driver, database=target_db)
     ensure_schema(driver)
-    with driver.session() as session:
+    with driver.session(database=target_db) as session:
         session.run("CALL db.awaitIndexes(60)").consume()
         comp = session.run(
             "CALL dbms.components() YIELD name, versions, edition RETURN name, versions, edition"
@@ -2227,14 +2610,18 @@ def run_benchmark_suite(
             batch_size=batch_size,
             warm_samples=warm_samples,
             candidate_cap=candidate_cap,
+            execution_id=exec_id,
+            database=target_db,
+            expected_db_id=provenance["db_id"],
         )
         scenario_reports.append(res)
 
     completed_at = datetime.now(timezone.utc).isoformat()
     return {
         "benchmark_version": "phase5d4-v1",
-        "execution_id": execution_id,
+        "execution_id": exec_id,
         "mode": mode,
+        "database_identity": provenance,
         "started_at_utc": started_at,
         "completed_at_utc": completed_at,
         "config": {

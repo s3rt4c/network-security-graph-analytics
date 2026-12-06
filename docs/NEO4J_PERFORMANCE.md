@@ -169,9 +169,17 @@ The 6 new indexes are exported as `PHASE_5D2_PERFORMANCE_INDEXES` and applied id
 
 ---
 
-## 8. Reproducing the Benchmark Locally
+## 8. Reproducing the Benchmark Locally & Safety Hardening (Phase 6.0-H)
 
-Run against an explicitly configured, **local loopback disposable** Neo4j 5.x instance (the script refuses any non-loopback host or missing `RUN_NEO4J_INTEGRATION=1` guard and cleans up only its own `perf5d2-*` entities):
+`scripts/profile_neo4j_queries.py` enforces fail-closed isolation before every DDL, write, index-churn, or cleanup mutation:
+
+- **Per-Run Execution Scoping**: Every run generates a unique `execution_id` (`perf5d2-<12-hex>`) scoping synthetic domains (`perf5d2-<id>-corp`, `-branch`, `-dmz`) and ruleset namespaces (`perf5d2-<id>-rules`).
+- **Fail-Closed Database Ownership & Provenance**: Validates target database name (`neo4j`) via `validate_demo_target_database()` and records `(db_id, db_name)` via `inspect_database_identity()` (`database_identity` in the JSON report). Before ingestion begins, `assert_database_has_no_non_synthetic_nodes(driver, allowed_execution_id=None)` requires a completely empty database (`0` nodes); mid-run checks enforce strict single-label (`size(labels(n)) = 1`), explicit non-null `STRING` ownership matching only the active `execution_id` (eliminating Cypher three-valued logic `NULL` bypasses).
+- **Compatibility Change (`--allow-non-empty-db` Removed)**: The former `--allow-non-empty-db` CLI override flag has been **removed** and is rejected by the CLI parser. Profiling and index churn (`CREATE INDEX` / `DROP INDEX`) may only execute against an empty disposable Neo4j database (`--mode disposable-uri`) or an ephemeral isolated Docker container (`--mode docker`).
+- **Zero-`DETACH DELETE` Cleanup**: `cleanup_synthetic_dataset()` never uses `DETACH DELETE`. It deletes only verified owned V2 relationships targeting current-run entities, removes nodes via ordinary `DELETE` only when unattached (`NOT (n)--()`, or verified `IN_DOMAIN`-only allowlist on `:IPAddress`), preserves any foreign or unknown sentinel relationships, and reports structured `cleanup_residuals`.
+- **Optional Ephemeral Docker Mode (`--mode docker`)**: Reuses `ManagedDockerNeo4j` with dedicated loopback container/volume and env-only `NEO4J_AUTH` passing (removing OS argv/`ps` and `CalledProcessError.cmd` credential exposure, while residual `docker inspect` `Config.Env` and privileged host `/proc/<pid>/environ` visibility remain).
+
+### Option A — Explicit Empty Local Loopback Neo4j Instance (Default / CI)
 
 ```bash
 export RUN_NEO4J_INTEGRATION=1
@@ -179,7 +187,13 @@ export NEO4J_TEST_URI="bolt://localhost:7687"
 export NEO4J_TEST_USERNAME="neo4j"
 export NEO4J_TEST_PASSWORD="your-disposable-test-password"
 
-python scripts/profile_neo4j_queries.py
+python scripts/profile_neo4j_queries.py --mode disposable-uri
+```
+
+### Option B — Isolated Ephemeral Docker Container (Recommended Locally)
+
+```bash
+python scripts/profile_neo4j_queries.py --mode docker
 ```
 
 Or run the live integration verification suite directly:

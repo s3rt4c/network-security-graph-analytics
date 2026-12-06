@@ -9,12 +9,25 @@ schema configurations (baseline vs candidate index sets) plus deterministic
 batch write-overhead measurements.
 
 Safety Guards (Fail-Closed):
-  - Requires RUN_NEO4J_INTEGRATION=1 and explicit NEO4J_TEST_URI /
-    NEO4J_TEST_USERNAME / NEO4J_TEST_PASSWORD.
-  - Rejects any non-loopback NEO4J_TEST_URI host (allows only localhost,
-    127.0.0.1, ::1), embedded credentials, invalid schemes, or URI path/query.
-  - Uses strictly namespaced synthetic domains (`perf5d2-*`) and cleans up ONLY
-    owned entities on completion (never executes global `MATCH (n) DETACH DELETE n`).
+  - Unique per-run execution ID (`perf5d2-<12-hex>`) scoping all synthetic
+    domains (`perf5d2-<id>-corp`, `-branch`, `-dmz`) and ruleset namespaces
+    (`perf5d2-<id>-rules`).
+  - `--mode disposable-uri` (default for CI): requires RUN_NEO4J_INTEGRATION=1
+    and explicit loopback NEO4J_TEST_URI / NEO4J_TEST_USERNAME /
+    NEO4J_TEST_PASSWORD; rejects non-loopback hosts, embedded credentials,
+    invalid schemes, or URI path/query.
+  - `--mode docker` (optional local isolation): launches a dedicated ephemeral
+    loopback Neo4j container + volume via `ManagedDockerNeo4j`.
+  - Validates target database name (`neo4j`) via `validate_demo_target_database`
+    and records database provenance (`db_id`, `db_name`) via
+    `inspect_database_identity(driver)` before EVERY DDL/write/cleanup mutation.
+  - Enforces fail-closed ownership checks (`allowed_execution_id=None` requires
+    0 nodes before ingestion; mid-run checks accept ONLY single-labeled nodes
+    strictly owned by the active `execution_id`; NO override flag).
+  - Execution-scoped cleanup uses ZERO `DETACH DELETE`, explicitly deletes ONLY
+    verified owned V2 relationships targeting current-run entities, deletes
+    nodes via ordinary `DELETE` only when unattached (or verified `IN_DOMAIN`
+    only on `:IPAddress`), and returns structured `cleanup_residuals`.
 """
 
 from __future__ import annotations
@@ -25,9 +38,11 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import uuid
 
 from neo4j import GraphDatabase
 
@@ -58,9 +73,14 @@ from src.ingestion.v2_models import (
     scoped_ip_id,
 )
 from src.services.v2_demo_helpers import (
+    inspect_database_identity,
     require_disposable_neo4j_env as _shared_require_disposable_neo4j_env,
+    validate_demo_target_database,
     validate_disposable_neo4j_uri as _shared_validate_disposable_neo4j_uri,
 )
+
+PERF_EXECUTION_PREFIX = "perf5d2-"
+_PROFILER_EXECUTION_ID_RE = re.compile(r"^perf5d2-[0-9a-zA-Z_-]+$")
 
 PERF_DOMAIN_CORP = "perf5d2-corp"
 PERF_DOMAIN_BRANCH = "perf5d2-branch"
@@ -141,6 +161,33 @@ SCHEMA_VARIANTS: Dict[str, Tuple[str, ...]] = {
 }
 
 
+def generate_profiler_execution_id() -> str:
+    """Return a unique per-run execution ID prefixed with `perf5d2-`."""
+    return f"{PERF_EXECUTION_PREFIX}{uuid.uuid4().hex[:12]}"
+
+
+def validate_profiler_execution_id(execution_id: str) -> str:
+    """Validate that `execution_id` is a safe `perf5d2-<id>` identifier."""
+    if not isinstance(execution_id, str) or not _PROFILER_EXECUTION_ID_RE.match(execution_id):
+        raise ValueError(
+            f"execution_id must match {PERF_EXECUTION_PREFIX}<alnum/hyphen/underscore>, "
+            f"got {execution_id!r}"
+        )
+    return execution_id
+
+
+def profiler_domains_for_execution(execution_id: str) -> Tuple[str, str, str]:
+    """Return execution-scoped synthetic routing domains (`perf5d2-<id>-corp`/`-branch`/`-dmz`)."""
+    exec_id = validate_profiler_execution_id(execution_id)
+    return (f"{exec_id}-corp", f"{exec_id}-branch", f"{exec_id}-dmz")
+
+
+def profiler_ruleset_for_execution(execution_id: str) -> str:
+    """Return execution-scoped synthetic AlertDefinition ruleset namespace (`perf5d2-<id>-rules`)."""
+    exec_id = validate_profiler_execution_id(execution_id)
+    return f"{exec_id}-rules"
+
+
 def validate_disposable_neo4j_uri(uri: str) -> str:
     """Validate that a Neo4j URI targets only a local loopback disposable endpoint."""
     return _shared_validate_disposable_neo4j_uri(uri)
@@ -149,6 +196,33 @@ def validate_disposable_neo4j_uri(uri: str) -> str:
 def require_disposable_neo4j_env() -> Dict[str, str]:
     """Require explicit RUN_NEO4J_INTEGRATION=1 and loopback NEO4J_TEST_* env vars."""
     return _shared_require_disposable_neo4j_env()
+
+
+def verify_database_provenance(
+    driver,
+    *,
+    database: Optional[str] = "neo4j",
+    expected_db_id: Optional[str] = None,
+) -> Dict[str, Optional[str]]:
+    """Validate target database name and inspect `(db_id, db_name)` via `CALL db.info()`.
+
+    Enforces fail-closed database targeting (only default `'neo4j'` permitted) and
+    verifies that the active database identity does not drift across mutations.
+    """
+    target_db = validate_demo_target_database(database)
+    db_id, db_name = inspect_database_identity(driver, database=target_db)
+    if db_name is not None:
+        validate_demo_target_database(db_name)
+    if expected_db_id is not None and db_id is not None and db_id != expected_db_id:
+        raise RuntimeError(
+            "Refusing mutation: target Neo4j database identity changed unexpectedly "
+            f"(expected db_id={expected_db_id!r}, observed db_id={db_id!r})."
+        )
+    return {
+        "target_database": target_db,
+        "db_id": db_id,
+        "db_name": db_name,
+    }
 
 
 @dataclass(frozen=True)
@@ -163,6 +237,9 @@ class SyntheticDatasetBundle:
     definition_ids: Tuple[str, ...]
     scoped_ids: Tuple[str, ...]
     domains: Tuple[str, ...]
+    execution_id: str
+    domain_prefix: str
+    ruleset_namespace: str
     per_domain_alert_count: int
     per_domain_flow_count: int
     per_domain_null_alert_count: int
@@ -204,12 +281,46 @@ def build_synthetic_dataset(
     *,
     alerts_per_domain: int = 1000,
     flows_per_domain: int = 1000,
-    domains: Sequence[str] = PERF_DOMAINS,
+    domains: Optional[Sequence[str]] = None,
     tag: str = "main",
+    execution_id: Optional[str] = None,
+    ruleset_namespace: Optional[str] = None,
 ) -> SyntheticDatasetBundle:
     """Construct a deterministic multi-domain synthetic AlertEvent + FlowObservation dataset."""
-    if alerts_per_domain < 100 or flows_per_domain < 100:
-        raise ValueError("alerts_per_domain and flows_per_domain must each be >= 100")
+    if alerts_per_domain < 1 or flows_per_domain < 1:
+        raise ValueError("alerts_per_domain and flows_per_domain must each be >= 1")
+
+    if execution_id is not None:
+        resolved_exec_id = validate_profiler_execution_id(execution_id)
+        domain_prefix = f"{resolved_exec_id}-"
+        resolved_domains = (
+            tuple(domains)
+            if domains is not None
+            else profiler_domains_for_execution(resolved_exec_id)
+        )
+        resolved_ruleset = (
+            ruleset_namespace
+            if ruleset_namespace is not None
+            else profiler_ruleset_for_execution(resolved_exec_id)
+        )
+        if resolved_ruleset != profiler_ruleset_for_execution(resolved_exec_id):
+            raise ValueError(
+                f"ruleset_namespace must equal {profiler_ruleset_for_execution(resolved_exec_id)!r} "
+                f"for execution_id={resolved_exec_id!r}, got {resolved_ruleset!r}"
+            )
+    else:
+        resolved_exec_id = "perf5d2"
+        domain_prefix = PERF_EXECUTION_PREFIX
+        resolved_domains = tuple(domains) if domains is not None else PERF_DOMAINS
+        resolved_ruleset = ruleset_namespace if ruleset_namespace is not None else PERF_RULESET_NS
+
+    if not resolved_domains:
+        raise ValueError("domains must be non-empty")
+    for dom in resolved_domains:
+        if not isinstance(dom, str) or not dom.startswith(domain_prefix):
+            raise ValueError(
+                f"Every synthetic profiling domain must start with {domain_prefix!r}, got {dom!r}"
+            )
 
     alerts: List[SuricataAlertObservation] = []
     flows: List[ZeekConnectionObservation] = []
@@ -223,7 +334,7 @@ def build_synthetic_dataset(
     sample_correlated_dst_scoped_id = ""
     sample_rare_def_id = alert_definition_id(
         engine="suricata",
-        ruleset_namespace=PERF_RULESET_NS,
+        ruleset_namespace=resolved_ruleset,
         gid=1,
         sid=RARE_SID,
     )
@@ -232,8 +343,10 @@ def build_synthetic_dataset(
 
     null_alert_per_domain = 0
     null_flow_per_domain = 0
+    sample_corr_idx = min(5, alerts_per_domain - 1)
+    cursor_mid_idx = min(500, alerts_per_domain - 1)
 
-    for d_idx, domain in enumerate(domains):
+    for d_idx, domain in enumerate(resolved_domains):
         suri_sensors = (f"suricata-{domain}-01", f"suricata-{domain}-02")
         zeek_sensors = (f"zeek-{domain}-01", f"zeek-{domain}-02")
         d_null_alerts = 0
@@ -354,7 +467,7 @@ def build_synthetic_dataset(
             severity = _pick_severity(i)
             def_id = alert_definition_id(
                 engine="suricata",
-                ruleset_namespace=PERF_RULESET_NS,
+                ruleset_namespace=resolved_ruleset,
                 gid=1,
                 sid=sid,
             )
@@ -410,13 +523,13 @@ def build_synthetic_dataset(
             )
             domain_alert_ids.append(ev_id)
 
-            if d_idx == 0 and i == 5:
+            if d_idx == 0 and i == sample_corr_idx:
                 sample_correlated_event_id = ev_id
                 sample_correlated_cid = cid or ""
                 sample_correlated_src_scoped_id = src_scoped
                 sample_correlated_dst_scoped_id = dst_scoped
 
-            if d_idx == 0 and i == 500:
+            if d_idx == 0 and i == cursor_mid_idx:
                 cursor_mid_event_id = ev_id
                 cursor_mid_ts_ns = (BASE_EPOCH_SEC + i) * 1_000_000_000 + 500_000_000
 
@@ -427,7 +540,7 @@ def build_synthetic_dataset(
                     source_record_id=source_record_id,
                     log_source_id=log_source_id,
                     sensor_id=sensor,
-                    ruleset_namespace=PERF_RULESET_NS,
+                    ruleset_namespace=resolved_ruleset,
                     routing_domain_id=domain,
                     flow_key=flow_key,
                     src_ip=src_ip,
@@ -474,7 +587,10 @@ def build_synthetic_dataset(
         flow_ids=tuple(f.observation_id for f in flows),
         definition_ids=tuple(sorted(definition_ids_set)),
         scoped_ids=tuple(sorted(scoped_ids_set)),
-        domains=tuple(domains),
+        domains=resolved_domains,
+        execution_id=resolved_exec_id,
+        domain_prefix=domain_prefix,
+        ruleset_namespace=resolved_ruleset,
         per_domain_alert_count=alerts_per_domain,
         per_domain_flow_count=flows_per_domain,
         per_domain_null_alert_count=null_alert_per_domain,
@@ -498,8 +614,31 @@ def ingest_synthetic_dataset(
     bundle: SyntheticDatasetBundle,
     *,
     batch_size: int = 500,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
+    require_empty_db: bool = False,
 ) -> Dict[str, Any]:
     """Persist the synthetic dataset using real Neo4jRepository write methods + correlations."""
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    allowed_exec = (
+        None
+        if require_empty_db
+        else (
+            bundle.execution_id
+            if _PROFILER_EXECUTION_ID_RE.match(bundle.execution_id)
+            else None
+        )
+    )
+    assert_database_has_no_non_synthetic_nodes(
+        driver,
+        allowed_execution_id=allowed_exec,
+        database=provenance["target_database"] or "neo4j",
+    )
+
     repo = Neo4jRepository(driver, batch_size=batch_size)
 
     t0 = time.perf_counter()
@@ -520,7 +659,7 @@ def ingest_synthetic_dataset(
         for idx, (ev_id, obs_id, dom) in enumerate(bundle.correlation_pairs)
     ]
     if corr_rows:
-        with driver.session() as session:
+        with driver.session(database=provenance["target_database"]) as session:
             session.run(
                 """
                 UNWIND $rows AS row
@@ -555,40 +694,293 @@ def ingest_synthetic_dataset(
     }
 
 
-def cleanup_synthetic_dataset(driver, bundle: SyntheticDatasetBundle) -> None:
-    """Remove ONLY entities owned by the profiling dataset bundle (in bounded chunks)."""
-    with driver.session() as session:
-        for i in range(0, len(bundle.alert_ids), 1000):
+def cleanup_synthetic_dataset(
+    driver,
+    bundle: SyntheticDatasetBundle,
+    *,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
+) -> Dict[str, int]:
+    """Remove ONLY entities strictly owned by this profiling bundle using zero DETACH DELETE.
+
+    Safety invariants:
+    - Verifies database provenance before deleting.
+    - ZERO `DETACH DELETE` across all node labels.
+    - Every deletion requires `size(labels(n)) = 1`, exact current-run IDs, and
+      strict current-run `domain_prefix` / `ruleset_namespace`.
+    - Explicitly deletes ONLY owned V2 relationships targeting current-run
+      entities, then deletes nodes via ordinary `DELETE` ONLY when unattached
+      (`NOT (n)--()`), or for `:IPAddress` ONLY when its sole relationship(s)
+      are verified outgoing `IN_DOMAIN` edges to current-run `:RoutingDomain`.
+    - Returns structured honest residual counts for current-run synthetic nodes.
+    """
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    target_db = provenance["target_database"] or "neo4j"
+
+    domain_prefix = bundle.domain_prefix
+    ruleset_namespace = bundle.ruleset_namespace
+    all_alert_ids = list(bundle.alert_ids)
+    all_flow_ids = list(bundle.flow_ids)
+    all_scoped_ids = list(bundle.scoped_ids)
+    all_def_ids = list(bundle.definition_ids)
+    all_domains = list(bundle.domains)
+
+    with driver.session(database=target_db) as session:
+        # 1a. Explicitly delete ONLY owned CORRELATED_WITH edges between current-run alerts & flows
+        if all_alert_ids and all_flow_ids:
             session.run(
-                "MATCH (ae:AlertEvent) WHERE ae.event_id IN $ids DETACH DELETE ae",
-                ids=list(bundle.alert_ids[i : i + 1000]),
+                """
+                MATCH (ae:AlertEvent)-[r:CORRELATED_WITH]->(fo:FlowObservation)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $alert_ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(fo)) = 1
+                  AND fo.observation_id IN $flow_ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                DELETE r
+                """,
+                alert_ids=all_alert_ids,
+                flow_ids=all_flow_ids,
+                domain_prefix=domain_prefix,
             ).consume()
-        for i in range(0, len(bundle.flow_ids), 1000):
+
+        # 1b. Explicitly delete owned outgoing AlertEvent V2 edges, then DELETE unattached AlertEvents
+        for i in range(0, len(all_alert_ids), 1000):
+            chunk = all_alert_ids[i : i + 1000]
             session.run(
-                "MATCH (fo:FlowObservation) WHERE fo.observation_id IN $ids DETACH DELETE fo",
-                ids=list(bundle.flow_ids[i : i + 1000]),
+                """
+                MATCH (ae:AlertEvent)-[r]->(other)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(other)) = 1
+                  AND (
+                      (type(r) IN ['HAS_SOURCE', 'HAS_DESTINATION']
+                       AND other:IPAddress
+                       AND other.scoped_id IN $scoped_ids
+                       AND other.routing_domain_id IS NOT NULL
+                       AND other.routing_domain_id IS :: STRING NOT NULL
+                       AND other.routing_domain_id STARTS WITH $domain_prefix)
+                      OR (type(r) = 'TRIGGERED_RULE'
+                          AND other:AlertDefinition
+                          AND other.definition_id IN $definition_ids
+                          AND other.ruleset_namespace IS NOT NULL
+                          AND other.ruleset_namespace IS :: STRING NOT NULL
+                          AND other.ruleset_namespace = $ruleset_namespace)
+                  )
+                DELETE r
+                """,
+                ids=chunk,
+                scoped_ids=all_scoped_ids,
+                definition_ids=all_def_ids,
+                domain_prefix=domain_prefix,
+                ruleset_namespace=ruleset_namespace,
             ).consume()
-        for i in range(0, len(bundle.scoped_ids), 1000):
             session.run(
-                "MATCH (ip:IPAddress) WHERE ip.scoped_id IN $ids "
-                "AND NOT ((ip)--(:AlertFact)) "
-                "AND NOT ((:FlowObservation)-->(ip)) "
-                "AND NOT ((:AlertEvent)-->(ip)) "
-                "DETACH DELETE ip",
-                ids=list(bundle.scoped_ids[i : i + 1000]),
+                """
+                MATCH (ae:AlertEvent)
+                WHERE size(labels(ae)) = 1
+                  AND ae.event_id IN $ids
+                  AND ae.routing_domain_id IS NOT NULL
+                  AND ae.routing_domain_id IS :: STRING NOT NULL
+                  AND ae.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT (ae)--()
+                DELETE ae
+                """,
+                ids=chunk,
+                domain_prefix=domain_prefix,
             ).consume()
-        if bundle.definition_ids:
+
+        # 2. Explicitly delete owned outgoing FlowObservation V2 edges, then DELETE unattached FlowObservations
+        for i in range(0, len(all_flow_ids), 1000):
+            chunk = all_flow_ids[i : i + 1000]
             session.run(
-                "MATCH (ad:AlertDefinition) WHERE ad.definition_id IN $ids "
-                "AND NOT (ad)--() DELETE ad",
-                ids=list(bundle.definition_ids),
+                """
+                MATCH (fo:FlowObservation)-[r]->(other)
+                WHERE size(labels(fo)) = 1
+                  AND fo.observation_id IN $ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                  AND size(labels(other)) = 1
+                  AND type(r) IN ['HAS_ORIGINATOR', 'HAS_RESPONDER']
+                  AND other:IPAddress
+                  AND other.scoped_id IN $scoped_ids
+                  AND other.routing_domain_id IS NOT NULL
+                  AND other.routing_domain_id IS :: STRING NOT NULL
+                  AND other.routing_domain_id STARTS WITH $domain_prefix
+                DELETE r
+                """,
+                ids=chunk,
+                scoped_ids=all_scoped_ids,
+                domain_prefix=domain_prefix,
             ).consume()
-        if bundle.domains:
             session.run(
-                "MATCH (rd:RoutingDomain) WHERE rd.domain_id IN $ids "
-                "AND NOT (rd)--() DELETE rd",
-                ids=list(bundle.domains),
+                """
+                MATCH (fo:FlowObservation)
+                WHERE size(labels(fo)) = 1
+                  AND fo.observation_id IN $ids
+                  AND fo.routing_domain_id IS NOT NULL
+                  AND fo.routing_domain_id IS :: STRING NOT NULL
+                  AND fo.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT (fo)--()
+                DELETE fo
+                """,
+                ids=chunk,
+                domain_prefix=domain_prefix,
             ).consume()
+
+        # 3. Generalized allowlist guard on IPAddress: delete ONLY verified IN_DOMAIN edge + ordinary DELETE ip
+        for i in range(0, len(all_scoped_ids), 1000):
+            chunk = all_scoped_ids[i : i + 1000]
+            session.run(
+                """
+                MATCH (ip:IPAddress)
+                WHERE size(labels(ip)) = 1
+                  AND ip.scoped_id IN $ids
+                  AND ip.routing_domain_id IS NOT NULL
+                  AND ip.routing_domain_id IS :: STRING NOT NULL
+                  AND ip.routing_domain_id STARTS WITH $domain_prefix
+                  AND NOT EXISTS {
+                      MATCH (ip)-[r]-(other)
+                      WHERE NOT coalesce(
+                          startNode(r) = ip
+                          AND type(r) = 'IN_DOMAIN'
+                          AND size(labels(other)) = 1
+                          AND other:RoutingDomain
+                          AND other.domain_id IS NOT NULL
+                          AND other.domain_id IS :: STRING NOT NULL
+                          AND other.domain_id IN $domains
+                          AND other.domain_id STARTS WITH $domain_prefix,
+                          false
+                      )
+                  }
+                OPTIONAL MATCH (ip)-[rd_rel:IN_DOMAIN]->(rd:RoutingDomain)
+                WHERE size(labels(rd)) = 1
+                  AND rd.domain_id IS NOT NULL
+                  AND rd.domain_id IS :: STRING NOT NULL
+                  AND rd.domain_id IN $domains
+                  AND rd.domain_id STARTS WITH $domain_prefix
+                DELETE rd_rel, ip
+                """,
+                ids=chunk,
+                domains=all_domains,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 4. Delete AlertDefinitions ONLY when strictly unattached (zero relationships of any kind)
+        if all_def_ids:
+            session.run(
+                """
+                MATCH (ad:AlertDefinition)
+                WHERE size(labels(ad)) = 1
+                  AND ad.definition_id IN $ids
+                  AND ad.ruleset_namespace IS NOT NULL
+                  AND ad.ruleset_namespace IS :: STRING NOT NULL
+                  AND ad.ruleset_namespace = $ruleset_namespace
+                  AND NOT (ad)--()
+                DELETE ad
+                """,
+                ids=all_def_ids,
+                ruleset_namespace=ruleset_namespace,
+            ).consume()
+
+        # 5. Delete RoutingDomains ONLY when strictly unattached (zero relationships of any kind)
+        if all_domains:
+            session.run(
+                """
+                MATCH (rd:RoutingDomain)
+                WHERE size(labels(rd)) = 1
+                  AND rd.domain_id IN $ids
+                  AND rd.domain_id IS NOT NULL
+                  AND rd.domain_id IS :: STRING NOT NULL
+                  AND rd.domain_id STARTS WITH $domain_prefix
+                  AND NOT (rd)--()
+                DELETE rd
+                """,
+                ids=all_domains,
+                domain_prefix=domain_prefix,
+            ).consume()
+
+        # 6. Structured honest residual count for current-run synthetic nodes
+        rec = session.run(
+            """
+            RETURN
+                COUNT {
+                    MATCH (ae:AlertEvent)
+                    WHERE size(labels(ae)) = 1
+                      AND ae.event_id IN $alert_ids
+                      AND ae.routing_domain_id IS NOT NULL
+                      AND ae.routing_domain_id IS :: STRING NOT NULL
+                      AND ae.routing_domain_id STARTS WITH $domain_prefix
+                } AS alert_events,
+                COUNT {
+                    MATCH (fo:FlowObservation)
+                    WHERE size(labels(fo)) = 1
+                      AND fo.observation_id IN $flow_ids
+                      AND fo.routing_domain_id IS NOT NULL
+                      AND fo.routing_domain_id IS :: STRING NOT NULL
+                      AND fo.routing_domain_id STARTS WITH $domain_prefix
+                } AS flow_observations,
+                COUNT {
+                    MATCH (ip:IPAddress)
+                    WHERE size(labels(ip)) = 1
+                      AND ip.scoped_id IN $scoped_ids
+                      AND ip.routing_domain_id IS NOT NULL
+                      AND ip.routing_domain_id IS :: STRING NOT NULL
+                      AND ip.routing_domain_id STARTS WITH $domain_prefix
+                } AS ip_addresses,
+                COUNT {
+                    MATCH (ad:AlertDefinition)
+                    WHERE size(labels(ad)) = 1
+                      AND ad.definition_id IN $definition_ids
+                      AND ad.ruleset_namespace IS NOT NULL
+                      AND ad.ruleset_namespace IS :: STRING NOT NULL
+                      AND ad.ruleset_namespace = $ruleset_namespace
+                } AS alert_definitions,
+                COUNT {
+                    MATCH (rd:RoutingDomain)
+                    WHERE size(labels(rd)) = 1
+                      AND rd.domain_id IN $domains
+                      AND rd.domain_id IS NOT NULL
+                      AND rd.domain_id IS :: STRING NOT NULL
+                      AND rd.domain_id STARTS WITH $domain_prefix
+                } AS routing_domains
+            """,
+            alert_ids=all_alert_ids,
+            flow_ids=all_flow_ids,
+            scoped_ids=all_scoped_ids,
+            definition_ids=all_def_ids,
+            domains=all_domains,
+            domain_prefix=domain_prefix,
+            ruleset_namespace=ruleset_namespace,
+        ).single()
+
+    def _rec_int(record: Any, key: str) -> int:
+        if record is None:
+            return 0
+        raw = record[key] if isinstance(record, dict) else record.get(key)
+        return int(raw) if raw is not None else 0
+
+    residuals: Dict[str, int] = {
+        "alert_events": _rec_int(rec, "alert_events"),
+        "flow_observations": _rec_int(rec, "flow_observations"),
+        "ip_addresses": _rec_int(rec, "ip_addresses"),
+        "alert_definitions": _rec_int(rec, "alert_definitions"),
+        "routing_domains": _rec_int(rec, "routing_domains"),
+    }
+    residuals["total"] = sum(residuals.values())
+    return residuals
 
 
 def resample_online_range_indexes(driver) -> List[str]:
@@ -605,28 +997,105 @@ def resample_online_range_indexes(driver) -> List[str]:
     return names
 
 
-def assert_database_has_no_non_synthetic_nodes(driver) -> None:
-    """Fail closed if the target Neo4j database contains nodes outside the perf5d2-* namespace."""
-    with driver.session() as session:
-        rec = session.run(
-            """
-            MATCH (n)
-            WHERE NOT (
-                (n:RoutingDomain AND n.domain_id STARTS WITH 'perf5d2-')
-                OR (n:IPAddress AND n.routing_domain_id STARTS WITH 'perf5d2-')
-                OR (n:AlertDefinition AND n.ruleset_namespace = 'perf5d2-rules')
-                OR (n:AlertEvent AND n.routing_domain_id STARTS WITH 'perf5d2-')
-                OR (n:FlowObservation AND n.routing_domain_id STARTS WITH 'perf5d2-')
-            )
-            RETURN count(n) AS non_synthetic_count
-            """
-        ).single()
-        non_synthetic = int(rec["non_synthetic_count"]) if rec and rec.get("non_synthetic_count") else 0
-    if non_synthetic > 0:
+def assert_database_has_no_non_synthetic_nodes(
+    driver,
+    *,
+    allowed_execution_id: Optional[str] = None,
+    database: str = "neo4j",
+) -> None:
+    """Fail closed if the target Neo4j database contains any non-owned node.
+
+    - When `allowed_execution_id is None` (pre-ingestion clean DB check):
+      requires `MATCH (n) RETURN count(n) == 0` (ZERO nodes of any kind allowed).
+    - When `allowed_execution_id` is set (`perf5d2-<id>`):
+      accepts ONLY single-labeled nodes (`size(labels(n)) = 1`) with explicit
+      non-null STRING ownership properties matching the exact active run's
+      `perf5d2-<id>-` domain prefix / `perf5d2-<id>-rules` ruleset namespace.
+      Any missing, NULL, non-string, multi-label, unlabeled, legacy V1,
+      unexpected-label, or foreign-execution node evaluates `ELSE false` and
+      fails closed with `RuntimeError`.
+    """
+    target_db = validate_demo_target_database(database)
+    with driver.session(database=target_db) as session:
+        if allowed_execution_id is None:
+            rec = session.run(
+                "MATCH (n) RETURN count(n) AS non_owned_count"
+            ).single()
+            scope_desc = "a completely empty disposable database (0 nodes allowed)"
+        else:
+            exec_id = validate_profiler_execution_id(allowed_execution_id)
+            domain_prefix = f"{exec_id}-"
+            ruleset_namespace = profiler_ruleset_for_execution(exec_id)
+            rec = session.run(
+                """
+                MATCH (n)
+                WITH n,
+                     CASE
+                         WHEN size(labels(n)) = 1
+                              AND n:RoutingDomain
+                              AND n.domain_id IS NOT NULL
+                              AND n.domain_id IS :: STRING NOT NULL
+                              AND n.domain_id STARTS WITH $domain_prefix
+                         THEN true
+                         WHEN size(labels(n)) = 1
+                              AND n:IPAddress
+                              AND n.scoped_id IS NOT NULL
+                              AND n.scoped_id IS :: STRING NOT NULL
+                              AND n.scoped_id STARTS WITH $domain_prefix
+                              AND n.routing_domain_id IS NOT NULL
+                              AND n.routing_domain_id IS :: STRING NOT NULL
+                              AND n.routing_domain_id STARTS WITH $domain_prefix
+                         THEN true
+                         WHEN size(labels(n)) = 1
+                              AND n:AlertDefinition
+                              AND n.definition_id IS NOT NULL
+                              AND n.definition_id IS :: STRING NOT NULL
+                              AND n.ruleset_namespace IS NOT NULL
+                              AND n.ruleset_namespace IS :: STRING NOT NULL
+                              AND n.ruleset_namespace = $ruleset_namespace
+                         THEN true
+                         WHEN size(labels(n)) = 1
+                              AND n:AlertEvent
+                              AND n.event_id IS NOT NULL
+                              AND n.event_id IS :: STRING NOT NULL
+                              AND n.routing_domain_id IS NOT NULL
+                              AND n.routing_domain_id IS :: STRING NOT NULL
+                              AND n.routing_domain_id STARTS WITH $domain_prefix
+                         THEN true
+                         WHEN size(labels(n)) = 1
+                              AND n:FlowObservation
+                              AND n.observation_id IS NOT NULL
+                              AND n.observation_id IS :: STRING NOT NULL
+                              AND n.routing_domain_id IS NOT NULL
+                              AND n.routing_domain_id IS :: STRING NOT NULL
+                              AND n.routing_domain_id STARTS WITH $domain_prefix
+                         THEN true
+                         ELSE false
+                     END AS is_owned
+                WHERE is_owned = false
+                RETURN count(n) AS non_owned_count
+                """,
+                domain_prefix=domain_prefix,
+                ruleset_namespace=ruleset_namespace,
+            ).single()
+            scope_desc = f"execution {exec_id!r}"
+
+    if rec is None:
         raise RuntimeError(
-            f"Refusing to run profiler against a non-empty Neo4j database containing "
-            f"{non_synthetic} non-synthetic node(s). Use a clean disposable database or "
-            f"pass --allow-non-empty-db explicitly."
+            "Fail-closed ownership check failed: Neo4j returned no result row when "
+            "verifying database ownership."
+        )
+    raw_count = rec["non_owned_count"] if isinstance(rec, dict) else rec.get("non_owned_count")
+    if raw_count is None:
+        raise RuntimeError(
+            "Fail-closed ownership check failed: Neo4j returned NULL non_owned_count."
+        )
+    non_owned = int(raw_count)
+    if non_owned > 0:
+        raise RuntimeError(
+            f"Refusing to run profiler against Neo4j database containing "
+            f"{non_owned} non-owned / non-synthetic node(s) outside {scope_desc}. "
+            f"Target an empty disposable database (or use `--mode docker`)."
         )
 
 
@@ -635,10 +1104,25 @@ def apply_candidate_indexes(
     index_names: Sequence[str],
     *,
     await_timeout_sec: int = 60,
+    allowed_execution_id: Optional[str] = None,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
 ) -> None:
-    """Drop non-selected candidates, create selected candidates, await ONLINE, resample stats, and clear caches."""
+    """Verify ownership/provenance, apply candidate indexes, await ONLINE, resample, and clear caches."""
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    target_db = provenance["target_database"] or "neo4j"
+    assert_database_has_no_non_synthetic_nodes(
+        driver,
+        allowed_execution_id=allowed_execution_id,
+        database=target_db,
+    )
+
     desired = set(index_names)
-    with driver.session() as session:
+    with driver.session(database=target_db) as session:
         for name in CANDIDATE_INDEX_STATEMENTS:
             if name not in desired:
                 session.run(f"DROP INDEX {name} IF EXISTS").consume()
@@ -647,17 +1131,36 @@ def apply_candidate_indexes(
             session.run(stmt).consume()
         session.run(f"CALL db.awaitIndexes({int(await_timeout_sec)})").consume()
     resample_online_range_indexes(driver)
-    with driver.session() as session:
+    with driver.session(database=target_db) as session:
         try:
             session.run("CALL db.clearQueryCaches()").consume()
         except Exception:
             pass
 
 
-def drop_all_candidate_indexes(driver, *, exclude: Sequence[str] = ()) -> None:
-    """Drop all candidate indexes (except any explicitly excluded) and clear query cache."""
+def drop_all_candidate_indexes(
+    driver,
+    *,
+    exclude: Sequence[str] = (),
+    allowed_execution_id: Optional[str] = None,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
+) -> None:
+    """Verify ownership/provenance, drop all candidate indexes (except excluded), and clear query cache."""
+    provenance = verify_database_provenance(
+        driver,
+        database=database,
+        expected_db_id=expected_db_id,
+    )
+    target_db = provenance["target_database"] or "neo4j"
+    assert_database_has_no_non_synthetic_nodes(
+        driver,
+        allowed_execution_id=allowed_execution_id,
+        database=target_db,
+    )
+
     excl = set(exclude)
-    with driver.session() as session:
+    with driver.session(database=target_db) as session:
         for name in CANDIDATE_INDEX_STATEMENTS:
             if name not in excl:
                 session.run(f"DROP INDEX {name} IF EXISTS").consume()
@@ -806,6 +1309,7 @@ def _build_flow_triage_queries(
 def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, Any]]:
     """Construct the deterministic suite of exact production Cypher queries to EXPLAIN & PROFILE."""
     queries: List[Dict[str, Any]] = []
+    primary_domain = bundle.domains[0]
 
     def _add(name: str, category: str, cypher: str, params: Dict[str, Any]) -> None:
         queries.append(
@@ -855,19 +1359,19 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         "ae_triage_domain_only_count",
         "alert_triage",
         c_dom,
-        {"source_type": "suricata", "routing_domain_id": PERF_DOMAIN_CORP},
+        {"source_type": "suricata", "routing_domain_id": primary_domain},
     )
     _add(
         "ae_triage_domain_only_page",
         "alert_triage",
         p_dom,
-        {"source_type": "suricata", "routing_domain_id": PERF_DOMAIN_CORP, "offset": 0, "limit": 50},
+        {"source_type": "suricata", "routing_domain_id": primary_domain, "offset": 0, "limit": 50},
     )
     _add(
         "ae_triage_domain_deep_page",
         "alert_triage",
         p_dom,
-        {"source_type": "suricata", "routing_domain_id": PERF_DOMAIN_CORP, "offset": 500, "limit": 50},
+        {"source_type": "suricata", "routing_domain_id": primary_domain, "offset": 500, "limit": 50},
     )
 
     c_dt, p_dt = _build_triage_alert_queries(
@@ -883,7 +1387,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         c_dt,
         {
             "source_type": "suricata",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns": bundle.window_10pct_start_ns,
             "end_epoch_ns": bundle.window_10pct_end_ns,
         },
@@ -894,7 +1398,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         p_dt,
         {
             "source_type": "suricata",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns": bundle.window_10pct_start_ns,
             "end_epoch_ns": bundle.window_10pct_end_ns,
             "offset": 0,
@@ -907,7 +1411,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         p_dt,
         {
             "source_type": "suricata",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns": bundle.window_50pct_start_ns,
             "end_epoch_ns": bundle.window_50pct_end_ns,
             "offset": 200,
@@ -924,7 +1428,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         p_dom_sid,
         {
             "source_type": "suricata",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "sid": RARE_SID,
             "offset": 0,
             "limit": 50,
@@ -940,7 +1444,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         p_dom_sev,
         {
             "source_type": "suricata",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "severity": 1,
             "offset": 0,
             "limit": 50,
@@ -969,13 +1473,13 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         "fo_triage_domain_only_count",
         "flow_triage",
         fc_dom,
-        {"source_type": "zeek", "routing_domain_id": PERF_DOMAIN_CORP},
+        {"source_type": "zeek", "routing_domain_id": primary_domain},
     )
     _add(
         "fo_triage_domain_only_page",
         "flow_triage",
         fp_dom,
-        {"source_type": "zeek", "routing_domain_id": PERF_DOMAIN_CORP, "offset": 0, "limit": 50},
+        {"source_type": "zeek", "routing_domain_id": primary_domain, "offset": 0, "limit": 50},
     )
 
     fc_dt, fp_dt = _build_flow_triage_queries(
@@ -991,7 +1495,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fc_dt,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns_min": bundle.window_10pct_start_ns,
             "start_epoch_ns_max": bundle.window_10pct_end_ns,
         },
@@ -1002,7 +1506,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_dt,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns_min": bundle.window_10pct_start_ns,
             "start_epoch_ns_max": bundle.window_10pct_end_ns,
             "offset": 0,
@@ -1015,7 +1519,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_dt,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "start_epoch_ns_min": bundle.window_50pct_start_ns,
             "start_epoch_ns_max": bundle.window_50pct_end_ns,
             "offset": 200,
@@ -1036,7 +1540,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fc_piv,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "src_ip": RARE_PIVOT_SRC_IP,
             "dst_ip": RARE_PIVOT_DST_IP,
         },
@@ -1047,7 +1551,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_piv,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "src_ip": RARE_PIVOT_SRC_IP,
             "dst_ip": RARE_PIVOT_DST_IP,
             "offset": 0,
@@ -1064,7 +1568,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_dsrc,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "src_ip": COMMON_SRC_IP,
             "offset": 0,
             "limit": 50,
@@ -1080,7 +1584,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_ddst,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "dst_ip": COMMON_DST_IP,
             "offset": 0,
             "limit": 50,
@@ -1112,7 +1616,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         fp_cid,
         {
             "source_type": "zeek",
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "community_id": bundle.sample_correlated_cid,
             "offset": 0,
             "limit": 50,
@@ -1135,7 +1639,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
                [(ae)-[:HAS_DESTINATION]->(dst_ip:IPAddress) | dst_ip.scoped_id] AS dst_endpoints,
                [(ae)-[:TRIGGERED_RULE]->(ad:AlertDefinition) | ad.definition_id] AS alert_definitions
         """,
-        {"event_id": bundle.sample_correlated_event_id, "routing_domain_id": PERF_DOMAIN_CORP},
+        {"event_id": bundle.sample_correlated_event_id, "routing_domain_id": primary_domain},
     )
     _add(
         "inv_graph_fetch_correlations",
@@ -1157,7 +1661,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         """,
         {
             "event_id": bundle.sample_correlated_event_id,
-            "ae_domain": PERF_DOMAIN_CORP,
+            "ae_domain": primary_domain,
             "allowed_statuses": ["verified"],
             "fetch_limit": 26,
         },
@@ -1169,7 +1673,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         "correlation",
         CYPHER_LIST_CORRELATABLE_ALERT_IDS,
         {
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "sensor_id": None,
             "only_uncorrelated": False,
             "after_event_id": None,
@@ -1183,7 +1687,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         "correlation",
         CYPHER_LIST_CORRELATABLE_ALERT_IDS,
         {
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "sensor_id": None,
             "only_uncorrelated": False,
             "after_event_id": bundle.cursor_mid_event_id,
@@ -1198,7 +1702,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         CYPHER_RETRIEVE_CANDIDATES_BY_CID,
         {
             "community_id": bundle.sample_correlated_cid,
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "allowed_sensors": None,
             "fetch_limit": 101,
         },
@@ -1210,7 +1714,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         {
             "src_scoped_id": bundle.sample_correlated_src_scoped_id,
             "dst_scoped_id": bundle.sample_correlated_dst_scoped_id,
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "allowed_sensors": None,
             "fetch_limit": 101,
         },
@@ -1222,7 +1726,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         {
             "event_id": None,
             "observation_id": None,
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "verification_status": None,
             "include_unverified": False,
         },
@@ -1234,7 +1738,7 @@ def build_profile_query_suite(bundle: SyntheticDatasetBundle) -> List[Dict[str, 
         {
             "event_id": None,
             "observation_id": None,
-            "routing_domain_id": PERF_DOMAIN_CORP,
+            "routing_domain_id": primary_domain,
             "verification_status": None,
             "include_unverified": False,
             "offset": 0,
@@ -1284,16 +1788,17 @@ def verify_null_timestamp_visibility(
 ) -> Dict[str, Any]:
     """Verify NULL-timestamp AlertEvents and FlowObservations remain 100% visible (NULLS LAST)."""
     read_repo = Neo4jReadRepository(driver)
+    primary_domain = bundle.domains[0]
 
     # AlertEvents: domain-only query must include all per_domain_alert_count (including NULLs last)
     ae_first_page, ae_total = read_repo.list_alert_events_for_triage(
-        routing_domain_id=PERF_DOMAIN_CORP,
+        routing_domain_id=primary_domain,
         limit=50,
         offset=0,
     )
     ae_tail_offset = max(0, bundle.per_domain_alert_count - bundle.per_domain_null_alert_count - 5)
     ae_tail_page, _ = read_repo.list_alert_events_for_triage(
-        routing_domain_id=PERF_DOMAIN_CORP,
+        routing_domain_id=primary_domain,
         limit=50,
         offset=ae_tail_offset,
     )
@@ -1309,14 +1814,14 @@ def verify_null_timestamp_visibility(
 
     # FlowObservations: domain-only query must include all per_domain_flow_count (including NULLs last)
     fo_first_page, fo_total = read_repo.list_flow_observations(
-        routing_domain_id=PERF_DOMAIN_CORP,
+        routing_domain_id=primary_domain,
         limit=50,
         offset=0,
         triage_compact=True,
     )
     fo_tail_offset = max(0, bundle.per_domain_flow_count - bundle.per_domain_null_flow_count - 5)
     fo_tail_page, _ = read_repo.list_flow_observations(
-        routing_domain_id=PERF_DOMAIN_CORP,
+        routing_domain_id=primary_domain,
         limit=50,
         offset=fo_tail_offset,
         triage_compact=True,
@@ -1350,19 +1855,36 @@ def benchmark_write_overhead(
     driver,
     *,
     variant_name: str,
+    execution_id: Optional[str] = None,
     records_per_domain: int = 200,
     batch_size: int = 300,
+    database: str = "neo4j",
+    expected_db_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Measure deterministic write latency for fresh AlertEvent + FlowObservation batches."""
-    bench_domains = tuple(f"perf5d2-wb-{d}" for d in ("corp", "branch", "dmz"))
+    if execution_id is not None:
+        exec_id = validate_profiler_execution_id(execution_id)
+        bench_domains = tuple(f"{exec_id}-wb-{d}" for d in ("corp", "branch", "dmz"))
+    else:
+        exec_id = None
+        bench_domains = tuple(f"perf5d2-wb-{d}" for d in ("corp", "branch", "dmz"))
+
     bench_bundle = build_synthetic_dataset(
         alerts_per_domain=records_per_domain,
         flows_per_domain=records_per_domain,
         domains=bench_domains,
         tag=f"wb-{variant_name}",
+        execution_id=exec_id,
     )
     try:
-        stats = ingest_synthetic_dataset(driver, bench_bundle, batch_size=batch_size)
+        stats = ingest_synthetic_dataset(
+            driver,
+            bench_bundle,
+            batch_size=batch_size,
+            database=database,
+            expected_db_id=expected_db_id,
+            require_empty_db=False,
+        )
         return {
             "variant": variant_name,
             "alerts_written": stats["alerts_created"],
@@ -1372,7 +1894,12 @@ def benchmark_write_overhead(
             "total_write_ms": stats["total_write_ms"],
         }
     finally:
-        cleanup_synthetic_dataset(driver, bench_bundle)
+        cleanup_synthetic_dataset(
+            driver,
+            bench_bundle,
+            database=database,
+            expected_db_id=expected_db_id,
+        )
 
 
 def format_comparison_table(report: Dict[str, Any]) -> str:
@@ -1437,8 +1964,15 @@ def run_performance_profile(
     write_bench_per_domain: int = 200,
     variants: Optional[Sequence[str]] = None,
     restore_baseline_indexes: bool = False,
+    execution_id: Optional[str] = None,
+    database: str = "neo4j",
+    mode: str = "disposable-uri",
+    docker_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute the full isolated profiling suite across requested schema variants."""
+    if alerts_per_domain < 100 or flows_per_domain < 100:
+        raise ValueError("alerts_per_domain and flows_per_domain must each be >= 100")
+
     selected_variants = list(
         variants or ("baseline", "accepted_phase5d2", "candidate_composite_ip")
     )
@@ -1446,16 +1980,32 @@ def run_performance_profile(
         if v not in SCHEMA_VARIANTS:
             raise ValueError(f"Unknown schema variant: {v!r}")
 
+    exec_id = (
+        validate_profiler_execution_id(execution_id)
+        if execution_id is not None
+        else generate_profiler_execution_id()
+    )
+
+    # Fail-closed provenance & empty-DB check BEFORE any DDL or write!
+    provenance = verify_database_provenance(driver, database=database)
+    target_db = provenance["target_database"] or "neo4j"
+    expected_db_id = provenance["db_id"]
+    assert_database_has_no_non_synthetic_nodes(
+        driver,
+        allowed_execution_id=None,
+        database=target_db,
+    )
+
     ensure_schema(driver)
     bundle = build_synthetic_dataset(
         alerts_per_domain=alerts_per_domain,
         flows_per_domain=flows_per_domain,
-        domains=PERF_DOMAINS,
+        execution_id=exec_id,
         tag="main",
     )
     query_suite = build_profile_query_suite(bundle)
 
-    with driver.session() as session:
+    with driver.session(database=target_db) as session:
         comp_rec = session.run(
             "CALL dbms.components() YIELD name, versions, edition RETURN name, versions, edition"
         ).single()
@@ -1470,9 +2020,15 @@ def run_performance_profile(
         )
 
     report: Dict[str, Any] = {
+        "execution_id": exec_id,
+        "mode": mode,
+        "database_identity": provenance,
+        "docker": docker_meta,
         "neo4j": neo4j_info,
         "dataset": {
+            "execution_id": exec_id,
             "domains": list(bundle.domains),
+            "ruleset_namespace": bundle.ruleset_namespace,
             "total_alerts": len(bundle.alerts),
             "total_flows": len(bundle.flows),
             "alerts_per_domain": bundle.per_domain_alert_count,
@@ -1482,18 +2038,37 @@ def run_performance_profile(
             "correlations_persisted": len(bundle.correlation_pairs),
         },
         "variants": {},
+        "cleanup_residuals": None,
     }
 
     try:
-        # Start cleanly at baseline indexes before initial ingestion
-        drop_all_candidate_indexes(driver)
-        ingest_stats = ingest_synthetic_dataset(driver, bundle, batch_size=500)
+        # Start cleanly at baseline indexes before initial ingestion (DB still empty)
+        drop_all_candidate_indexes(
+            driver,
+            allowed_execution_id=None,
+            database=target_db,
+            expected_db_id=expected_db_id,
+        )
+        ingest_stats = ingest_synthetic_dataset(
+            driver,
+            bundle,
+            batch_size=500,
+            database=target_db,
+            expected_db_id=expected_db_id,
+            require_empty_db=True,
+        )
         report["dataset"]["initial_ingest"] = ingest_stats
         resample_online_range_indexes(driver)
 
         for variant_name in selected_variants:
             candidate_names = SCHEMA_VARIANTS[variant_name]
-            apply_candidate_indexes(driver, candidate_names)
+            apply_candidate_indexes(
+                driver,
+                candidate_names,
+                allowed_execution_id=exec_id,
+                database=target_db,
+                expected_db_id=expected_db_id,
+            )
 
             indexes_meta = list_database_indexes(driver)
             null_check = verify_null_timestamp_visibility(driver, bundle)
@@ -1512,8 +2087,11 @@ def run_performance_profile(
             write_bench = benchmark_write_overhead(
                 driver,
                 variant_name=variant_name,
+                execution_id=exec_id,
                 records_per_domain=write_bench_per_domain,
                 batch_size=300,
+                database=target_db,
+                expected_db_id=expected_db_id,
             )
 
             report["variants"][variant_name] = {
@@ -1534,22 +2112,45 @@ def run_performance_profile(
                 "write_overhead": write_bench,
             }
     finally:
-        cleanup_synthetic_dataset(driver, bundle)
+        cleanup_residuals = cleanup_synthetic_dataset(
+            driver,
+            bundle,
+            database=target_db,
+            expected_db_id=expected_db_id,
+        )
+        report["cleanup_residuals"] = cleanup_residuals
         if restore_baseline_indexes:
-            drop_all_candidate_indexes(driver)
+            drop_all_candidate_indexes(
+                driver,
+                allowed_execution_id=exec_id,
+                database=target_db,
+                expected_db_id=expected_db_id,
+            )
         else:
             # Drop any non-schema experimental indexes and restore canonical ensure_schema()
-            drop_all_candidate_indexes(driver, exclude=PHASE_5D2_PERFORMANCE_INDEXES)
+            drop_all_candidate_indexes(
+                driver,
+                exclude=PHASE_5D2_PERFORMANCE_INDEXES,
+                allowed_execution_id=exec_id,
+                database=target_db,
+                expected_db_id=expected_db_id,
+            )
             ensure_schema(driver)
-            with driver.session() as session:
+            with driver.session(database=target_db) as session:
                 session.run("CALL db.awaitIndexes(60)").consume()
 
     return report
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Run isolated Neo4j EXPLAIN/PROFILE query performance validation."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["docker", "disposable-uri"],
+        default="disposable-uri",
+        help="Execution target mode: explicit empty disposable loopback URI (default) or isolated Docker container.",
     )
     parser.add_argument(
         "--alerts-per-domain",
@@ -1583,35 +2184,109 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional path to write full structured JSON report.",
     )
     parser.add_argument(
-        "--allow-non-empty-db",
-        action="store_true",
-        default=False,
-        help="Allow running against a disposable loopback database that already contains non-synthetic nodes.",
+        "--docker-image",
+        type=str,
+        default="neo4j:5.26.29-community",
+        help="Docker image for --mode docker (default: neo4j:5.26.29-community).",
     )
+    parser.add_argument(
+        "--docker-memory",
+        type=str,
+        default="2g",
+        help="Docker container memory limit for --mode docker (default: 2g).",
+    )
+    parser.add_argument(
+        "--docker-cpus",
+        type=str,
+        default="2",
+        help="Docker container CPU limit for --mode docker (default: 2).",
+    )
+    parser.add_argument(
+        "--docker-port",
+        type=int,
+        default=None,
+        help="Optional loopback Bolt port for --mode docker (default: auto-selected free port).",
+    )
+    parser.add_argument(
+        "--docker-startup-timeout",
+        type=int,
+        default=90,
+        help="Bolt readiness timeout in seconds for --mode docker (default: 90).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
+    execution_id = generate_profiler_execution_id()
 
-    env = require_disposable_neo4j_env()
-    uri = validate_disposable_neo4j_uri(env["uri"])
+    if args.mode == "docker":
+        from scripts.benchmark_neo4j_v2 import ManagedDockerNeo4j
 
-    driver = GraphDatabase.driver(
-        uri,
-        auth=(env["username"], env["password"]),
-        **get_neo4j_driver_kwargs(),
-    )
-    try:
-        driver.verify_connectivity()
-        if not args.allow_non_empty_db:
-            assert_database_has_no_non_synthetic_nodes(driver)
-        report = run_performance_profile(
-            driver,
-            alerts_per_domain=args.alerts_per_domain,
-            flows_per_domain=args.flows_per_domain,
-            write_bench_per_domain=args.write_bench_per_domain,
-            variants=args.variants,
-            restore_baseline_indexes=False,
+        with ManagedDockerNeo4j(
+            execution_id=execution_id,
+            image=args.docker_image,
+            memory=args.docker_memory,
+            cpus=args.docker_cpus,
+            port=args.docker_port,
+            startup_timeout_sec=args.docker_startup_timeout,
+        ) as container:
+            driver = GraphDatabase.driver(
+                container.uri,
+                auth=(container.username, container.password),
+                **get_neo4j_driver_kwargs(profile="cli"),
+            )
+            try:
+                driver.verify_connectivity()
+                verify_database_provenance(driver)
+                assert_database_has_no_non_synthetic_nodes(driver, allowed_execution_id=None)
+                report = run_performance_profile(
+                    driver,
+                    alerts_per_domain=args.alerts_per_domain,
+                    flows_per_domain=args.flows_per_domain,
+                    write_bench_per_domain=args.write_bench_per_domain,
+                    variants=args.variants,
+                    restore_baseline_indexes=False,
+                    execution_id=execution_id,
+                    mode="docker",
+                    docker_meta={
+                        "image": container.image,
+                        "container_name": container.container_name,
+                        "volume_name": container.volume_name,
+                        "memory": container.memory,
+                        "cpus": container.cpus,
+                        "uri": container.uri,
+                    },
+                )
+            finally:
+                driver.close()
+    else:
+        env = require_disposable_neo4j_env()
+        uri = validate_disposable_neo4j_uri(env["uri"])
+
+        driver = GraphDatabase.driver(
+            uri,
+            auth=(env["username"], env["password"]),
+            **get_neo4j_driver_kwargs(profile="cli"),
         )
-    finally:
-        driver.close()
+        try:
+            driver.verify_connectivity()
+            verify_database_provenance(driver)
+            assert_database_has_no_non_synthetic_nodes(driver, allowed_execution_id=None)
+            report = run_performance_profile(
+                driver,
+                alerts_per_domain=args.alerts_per_domain,
+                flows_per_domain=args.flows_per_domain,
+                write_bench_per_domain=args.write_bench_per_domain,
+                variants=args.variants,
+                restore_baseline_indexes=False,
+                execution_id=execution_id,
+                mode="disposable-uri",
+                docker_meta=None,
+            )
+        finally:
+            driver.close()
 
     print(format_comparison_table(report))
     print("\n=== JSON_REPORT_BEGIN ===")
