@@ -1,9 +1,6 @@
 name: V2 Realistic-Volume Benchmark (Neo4j 5.26.29)
 
 on:
-  pull_request:
-    paths:
-      - "scripts/benchmark_neo4j_v2.py"
   workflow_dispatch:
     inputs:
       tiers:

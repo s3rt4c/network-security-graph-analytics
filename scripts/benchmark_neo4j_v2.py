@@ -573,6 +573,7 @@ class BenchmarkDatasetBundle:
     scoped_ids: Tuple[str, ...]
     correlation_sample_event_ids: Tuple[str, ...]
     sample_strong_event_id: str
+    sample_strong_sensor_id: str
     sample_strong_cid: str
     sample_strong_src_scoped_id: str
     sample_strong_dst_scoped_id: str
@@ -682,6 +683,7 @@ def build_benchmark_dataset(
 
     # Reference IDs for queries and correlation sample
     sample_strong_event_id = ""
+    sample_strong_sensor_id = ""
     sample_strong_cid = ""
     sample_strong_src_scoped_id = ""
     sample_strong_dst_scoped_id = ""
@@ -1172,6 +1174,7 @@ def build_benchmark_dataset(
                     cat_strong_cid_alerts.append(a.event_id)
                     if d_idx == 0 and not sample_strong_event_id:
                         sample_strong_event_id = a.event_id
+                        sample_strong_sensor_id = a.sensor_id
                         sample_strong_cid = cid or ""
                         sample_strong_src_scoped_id = a.src_scoped_id
                         sample_strong_dst_scoped_id = a.dst_scoped_id
@@ -1335,6 +1338,7 @@ def build_benchmark_dataset(
         scoped_ids=tuple(sorted(scoped_ids_set)),
         correlation_sample_event_ids=tuple(sample_ids),
         sample_strong_event_id=sample_strong_event_id or sample_any_alert_event_id,
+        sample_strong_sensor_id=sample_strong_sensor_id or SURICATA_SENSORS[0],
         sample_strong_cid=sample_strong_cid or sample_any_flow_cid,
         sample_strong_src_scoped_id=sample_strong_src_scoped_id,
         sample_strong_dst_scoped_id=sample_strong_dst_scoped_id,
@@ -1478,6 +1482,12 @@ def benchmark_correlation(
     elapsed_sec = time.perf_counter() - t0
 
     allowed_edge_sensors = list(BENCH_EXPLICIT_SENSOR_PAIRS["suricata-edge-01"])
+    allowed_strong_sensors = list(
+        BENCH_EXPLICIT_SENSOR_PAIRS.get(
+            bundle.sample_strong_sensor_id,
+            BENCH_EXPLICIT_SENSOR_PAIRS["suricata-edge-01"],
+        )
+    )
     fetch_limit = candidate_cap + 1
     probes: List[Dict[str, Any]] = []
     if bundle.sample_strong_cid:
@@ -1489,7 +1499,7 @@ def benchmark_correlation(
                 params={
                     "community_id": bundle.sample_strong_cid,
                     "routing_domain_id": BENCH_DOMAIN_CORP,
-                    "allowed_sensors": allowed_edge_sensors,
+                    "allowed_sensors": allowed_strong_sensors,
                     "fetch_limit": fetch_limit,
                 },
                 candidate_cap=candidate_cap,
@@ -1505,7 +1515,7 @@ def benchmark_correlation(
                     "src_scoped_id": bundle.sample_strong_src_scoped_id,
                     "dst_scoped_id": bundle.sample_strong_dst_scoped_id,
                     "routing_domain_id": BENCH_DOMAIN_CORP,
-                    "allowed_sensors": allowed_edge_sensors,
+                    "allowed_sensors": allowed_strong_sensors,
                     "fetch_limit": fetch_limit,
                 },
                 candidate_cap=candidate_cap,

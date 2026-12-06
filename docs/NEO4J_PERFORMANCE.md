@@ -1,4 +1,4 @@
-[← Back to Architecture](ARCHITECTURE.md)
+[← Back to Architecture](ARCHITECTURE.md) | [Realistic-Volume Benchmark Report (Phase 5D.4) →](BENCHMARK_V2.md)
 
 # Neo4j Query Performance & Index Validation (Phase 5D.2)
 
@@ -187,3 +187,5 @@ Or run the live integration verification suite directly:
 ```bash
 python -m pytest tests/test_neo4j_performance_integration.py -m integration -v
 ```
+
+For realistic-volume **10,000- and 50,000-observation** ingestion throughput, correlation candidate-cap pressure, cold vs. warm `p50`/`p95`/`p99` query latencies, and deep-pagination measurements on Neo4j 5.26.29, see [`docs/BENCHMARK_V2.md`](BENCHMARK_V2.md).

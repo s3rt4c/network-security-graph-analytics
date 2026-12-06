@@ -249,8 +249,11 @@ network-security-graph-analytics/
 │   ├── IMPORT_SECURITY.md         # Browser import model & security boundaries
 │   ├── MIGRATION.md               # v1.1 -> v1.2 & V2 graph migration guidance
 │   ├── NEO4J_PERFORMANCE.md       # Phase 5D.2 Neo4j 5.26.29 EXPLAIN/PROFILE index validation
+│   ├── BENCHMARK_V2.md            # Phase 5D.4 10k & 50k Neo4j 5.26.29 benchmark measurements
 │   └── images/                    # UI visuals (legacy V1 + v2/ real-stack screenshots)
 ├── scripts/
+│   ├── benchmark_neo4j_v2.py      # Phase 5D.4 reproducible 10k/50k/100k Neo4j V2 benchmark harness
+│   ├── profile_neo4j_queries.py   # Phase 5D.2 Neo4j EXPLAIN/PROFILE index validation profiler
 │   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)
 │   └── v2_browser_smoke.py        # Real Neo4j + FastAPI + React + Chromium E2E smoke script
 ├── frontend/                      # React 19 + TypeScript + Cytoscape.js SPA
