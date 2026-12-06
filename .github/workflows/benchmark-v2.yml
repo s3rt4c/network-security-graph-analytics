@@ -1,0 +1,96 @@
+name: V2 Realistic-Volume Benchmark (Neo4j 5.26.29)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tiers:
+        description: "Comma-separated observation tiers (e.g. 10000,50000 or 10000,50000,100000)"
+        required: false
+        default: "10000,50000"
+        type: string
+      seed:
+        description: "Deterministic RNG seed"
+        required: false
+        default: "5401"
+        type: string
+      warm_samples:
+        description: "Warm query latency samples per query (1..100)"
+        required: false
+        default: "15"
+        type: string
+      allow_large_tier:
+        description: "Enable resource-gated 100,000-observation tier"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark-neo4j-v2:
+    name: Neo4j 5.26.29 Realistic-Volume Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      neo4j:
+        image: neo4j:5.26.29-community
+        env:
+          NEO4J_AUTH: neo4j/bench5d4-ci-password
+          NEO4J_PLUGINS: "[]"
+          NEO4J_server_memory_heap_max__size: 1G
+          NEO4J_server_memory_pagecache_size: 512M
+        ports:
+          - 7687:7687
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p bench5d4-ci-password 'RETURN 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 10s
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Phase 5D.4 realistic-volume benchmark
+        env:
+          RUN_NEO4J_BENCHMARK: "1"
+          NEO4J_BENCHMARK_URI: "bolt://localhost:7687"
+          NEO4J_BENCHMARK_USERNAME: "neo4j"
+          NEO4J_BENCHMARK_PASSWORD: "bench5d4-ci-password"
+          BENCH_TIERS: ${{ github.event_name == 'workflow_dispatch' && inputs.tiers || '10000,50000' }}
+          BENCH_SEED: ${{ github.event_name == 'workflow_dispatch' && inputs.seed || '5401' }}
+          BENCH_WARM_SAMPLES: ${{ github.event_name == 'workflow_dispatch' && inputs.warm_samples || '15' }}
+          BENCH_ALLOW_LARGE: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_large_tier || 'false' }}
+        run: |
+          python -m compileall -q scripts
+          LARGE_FLAG=""
+          if [ "${BENCH_ALLOW_LARGE}" = "true" ]; then
+            LARGE_FLAG="--allow-large-tier"
+          fi
+          python scripts/benchmark_neo4j_v2.py \
+            --mode disposable-uri \
+            --tiers "${BENCH_TIERS}" \
+            --seed "${BENCH_SEED}" \
+            --warm-samples "${BENCH_WARM_SAMPLES}" \
+            ${LARGE_FLAG} \
+            --output-json benchmark_v2_results.json
+
+      - name: Upload benchmark JSON artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-v2-results
+          path: benchmark_v2_results.json
+          if-no-files-found: error
+          retention-days: 14
