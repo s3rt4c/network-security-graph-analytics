@@ -554,3 +554,50 @@ def test_neo4j_reader_cypher_never_uses_communicated_to_and_paginates_read_only(
 
     with pytest.raises(ValueError, match="routing_domain_id"):
         list(reader.iter_observations(routing_domain_id=""))
+
+
+def test_ctu_specs_mapping_is_immutable():
+    with pytest.raises(TypeError):
+        CTU_IDSEVAL_6_SPECS["pcap.zip"] = None  # type: ignore[index]
+
+
+def test_safe_extract_zip_prevalidates_all_entries_and_rejects_dot_member(tmp_path: Path):
+    # Benign first file followed by a later traversal entry -> ZERO files written to disk
+    mixed_zip = tmp_path / "mixed_bad.zip"
+    with zipfile.ZipFile(mixed_zip, "w") as zf:
+        zf.writestr("legit_first.txt", "should not be written")
+        zf.writestr("../evil_second.txt", "escape")
+    out_mixed = tmp_path / "out_mixed"
+    with pytest.raises(ValueError, match="parent traversal"):
+        safe_extract_zip(mixed_zip, out_mixed)
+    assert not out_mixed.exists()
+
+    # Non-directory "." member must raise ValueError (not IsADirectoryError/PermissionError)
+    dot_zip = tmp_path / "dot_member.zip"
+    with zipfile.ZipFile(dot_zip, "w") as zf:
+        zf.writestr("legit.txt", "should not be written")
+        zf.writestr(".", "not a valid file path")
+    out_dot = tmp_path / "out_dot"
+    with pytest.raises(ValueError, match="destination root"):
+        safe_extract_zip(dot_zip, out_dot)
+    assert not out_dot.exists()
+
+
+def test_stream_zeek_labeled_conn_file_validates_sink_before_opening_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    sample = tmp_path / "conn.log"
+    sample.write_text("{}\n", encoding="utf-8")
+
+    open_called = False
+    real_open = open
+
+    def _spy_open(*args: Any, **kwargs: Any):
+        nonlocal open_called
+        open_called = True
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _spy_open)
+    with pytest.raises(TypeError, match="ground_truth_sink"):
+        stream_zeek_labeled_conn_file(sample, capture_id="cap-bad", ground_truth_sink="not-a-sink")  # type: ignore[arg-type]
+    assert open_called is False

@@ -240,7 +240,7 @@ class RareConnectionDetector:
         else:
             alpha = self.config.d2_laplace_alpha
             p_hat = (edge_prior + alpha) / (src_prior + alpha * distinct_dst_count)
-            anomaly_score = -math.log2(p_hat)
+            anomaly_score = 0.0 if p_hat >= 1.0 else -math.log2(p_hat)
             is_anomalous = anomaly_score >= self.config.d2_surprisal_threshold
             reason_code = (
                 AnomalyReasonCode.RARE_DIRECTED_EDGE
@@ -298,6 +298,7 @@ class RareConnectionDetector:
 class _D3PartitionState:
     current_window_start: Optional[Decimal] = None
     current_window_end: Optional[Decimal] = None
+    last_flushed_window_start: Optional[Decimal] = None
     last_availability_time: Optional[Decimal] = None
     # Active window accumulators keyed by (node_scoped_id, Direction)
     active_neighbors: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
@@ -361,7 +362,7 @@ class NodeDegreeAnomalyDetector:
             # Explicitly materialize 0-degree inactive windows between last_committed and w_start
             last_committed = state.last_committed_window_start.get(key)
             if last_committed is not None:
-                gap_windows = int((w_start - last_committed) // ws) - 1
+                gap_windows = (int(w_start) - int(last_committed)) // ws - 1
                 if gap_windows > 0:
                     zeros_to_add = min(gap_windows, self.config.max_history_windows)
                     hist_deque.extend(0 for _ in range(zeros_to_add))
@@ -477,10 +478,11 @@ class NodeDegreeAnomalyDetector:
             state.history[key].append(observed_degree)
             state.last_committed_window_start[key] = w_start
 
-        # Clear active window accumulators
+        # Clear active window accumulators and record flushed boundary
         state.active_neighbors.clear()
         state.active_obs_ids.clear()
         state.active_limitations.clear()
+        state.last_flushed_window_start = w_start
         state.current_window_start = None
         state.current_window_end = None
 
@@ -501,6 +503,12 @@ class NodeDegreeAnomalyDetector:
             )
 
         w_start, w_end = compute_window_bounds(event.availability_time, self.config.window_seconds)
+        if state.last_flushed_window_start is not None and w_start <= state.last_flushed_window_start:
+            raise ValueError(
+                f"{self.DETECTOR_ID} cannot process event in already-flushed window "
+                f"{w_start} <= {state.last_flushed_window_start} in partition {part}"
+            )
+
         emitted: List[AnomalyFinding] = []
 
         if state.current_window_start is not None:
@@ -545,6 +553,7 @@ class NodeDegreeAnomalyDetector:
 class _B0FlowRatePartitionState:
     current_window_start: Optional[Decimal] = None
     current_window_end: Optional[Decimal] = None
+    last_flushed_window_start: Optional[Decimal] = None
     last_availability_time: Optional[Decimal] = None
     src_counts: Dict[str, int] = field(default_factory=dict)
     src_obs_ids: Dict[str, List[str]] = field(default_factory=dict)
@@ -616,6 +625,7 @@ class StaticFlowRateBaseline:
         state.src_counts.clear()
         state.src_obs_ids.clear()
         state.src_limitations.clear()
+        state.last_flushed_window_start = w_start
         state.current_window_start = None
         state.current_window_end = None
         return findings
@@ -634,6 +644,12 @@ class StaticFlowRateBaseline:
             )
 
         w_start, w_end = compute_window_bounds(event.availability_time, self.config.window_seconds)
+        if state.last_flushed_window_start is not None and w_start <= state.last_flushed_window_start:
+            raise ValueError(
+                f"{self.DETECTOR_ID} cannot process event in already-flushed window "
+                f"{w_start} <= {state.last_flushed_window_start} in partition {part}"
+            )
+
         emitted: List[AnomalyFinding] = []
         if state.current_window_start is not None and w_start > state.current_window_start:
             emitted = self._flush_partition_window(part, state)
@@ -660,6 +676,7 @@ class StaticFlowRateBaseline:
 class _B0NodeDegreePartitionState:
     current_window_start: Optional[Decimal] = None
     current_window_end: Optional[Decimal] = None
+    last_flushed_window_start: Optional[Decimal] = None
     last_availability_time: Optional[Decimal] = None
     active_neighbors: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
     active_obs_ids: Dict[Tuple[str, Direction], List[str]] = field(default_factory=dict)
@@ -737,6 +754,7 @@ class StaticNodeDegreeBaseline:
         state.active_neighbors.clear()
         state.active_obs_ids.clear()
         state.active_limitations.clear()
+        state.last_flushed_window_start = w_start
         state.current_window_start = None
         state.current_window_end = None
         return findings
@@ -755,6 +773,12 @@ class StaticNodeDegreeBaseline:
             )
 
         w_start, w_end = compute_window_bounds(event.availability_time, self.config.window_seconds)
+        if state.last_flushed_window_start is not None and w_start <= state.last_flushed_window_start:
+            raise ValueError(
+                f"{self.DETECTOR_ID} cannot process event in already-flushed window "
+                f"{w_start} <= {state.last_flushed_window_start} in partition {part}"
+            )
+
         emitted: List[AnomalyFinding] = []
         if state.current_window_start is not None and w_start > state.current_window_start:
             emitted = self._flush_partition_window(part, state)

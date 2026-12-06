@@ -24,7 +24,8 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
 import zipfile
 
 from src.ingestion.community_id import resolve_community_id
@@ -117,44 +118,46 @@ class DatasetFileSpec:
             raise ValueError(f"DatasetFileSpec.md5 must be a 32-char lowercase hex string, got {self.md5!r}")
 
 
-CTU_IDSEVAL_6_SPECS: Mapping[str, DatasetFileSpec] = {
-    "README.md": DatasetFileSpec(
-        filename="README.md",
-        size_bytes=2868,
-        md5="3dad0e775de07f8854f7f5d01c795cfb",
-        doi=CTU_IDSEVAL_6_DOI,
-        license=CTU_IDSEVAL_6_LICENSE,
-        publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
-        download_url="https://zenodo.org/records/21027042/files/README.md?download=1",
-    ),
-    "CTU-IDSEVAL-6-summary.csv": DatasetFileSpec(
-        filename="CTU-IDSEVAL-6-summary.csv",
-        size_bytes=519,
-        md5="e408b8431e38428e8f9dfd0538986254",
-        doi=CTU_IDSEVAL_6_DOI,
-        license=CTU_IDSEVAL_6_LICENSE,
-        publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
-        download_url="https://zenodo.org/records/21027042/files/CTU-IDSEVAL-6-summary.csv?download=1",
-    ),
-    "labels.zip": DatasetFileSpec(
-        filename="labels.zip",
-        size_bytes=17486,
-        md5="a017b6f47fe0603595cec7d643f7e4a2",
-        doi=CTU_IDSEVAL_6_DOI,
-        license=CTU_IDSEVAL_6_LICENSE,
-        publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
-        download_url="https://zenodo.org/records/21027042/files/labels.zip?download=1",
-    ),
-    "zeek.zip": DatasetFileSpec(
-        filename="zeek.zip",
-        size_bytes=7291205,
-        md5="33b57c813053eed12ec3738b65f27ef0",
-        doi=CTU_IDSEVAL_6_DOI,
-        license=CTU_IDSEVAL_6_LICENSE,
-        publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
-        download_url="https://zenodo.org/records/21027042/files/zeek.zip?download=1",
-    ),
-}
+CTU_IDSEVAL_6_SPECS: Mapping[str, DatasetFileSpec] = MappingProxyType(
+    {
+        "README.md": DatasetFileSpec(
+            filename="README.md",
+            size_bytes=2868,
+            md5="3dad0e775de07f8854f7f5d01c795cfb",
+            doi=CTU_IDSEVAL_6_DOI,
+            license=CTU_IDSEVAL_6_LICENSE,
+            publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
+            download_url="https://zenodo.org/records/21027042/files/README.md?download=1",
+        ),
+        "CTU-IDSEVAL-6-summary.csv": DatasetFileSpec(
+            filename="CTU-IDSEVAL-6-summary.csv",
+            size_bytes=519,
+            md5="e408b8431e38428e8f9dfd0538986254",
+            doi=CTU_IDSEVAL_6_DOI,
+            license=CTU_IDSEVAL_6_LICENSE,
+            publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
+            download_url="https://zenodo.org/records/21027042/files/CTU-IDSEVAL-6-summary.csv?download=1",
+        ),
+        "labels.zip": DatasetFileSpec(
+            filename="labels.zip",
+            size_bytes=17486,
+            md5="a017b6f47fe0603595cec7d643f7e4a2",
+            doi=CTU_IDSEVAL_6_DOI,
+            license=CTU_IDSEVAL_6_LICENSE,
+            publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
+            download_url="https://zenodo.org/records/21027042/files/labels.zip?download=1",
+        ),
+        "zeek.zip": DatasetFileSpec(
+            filename="zeek.zip",
+            size_bytes=7291205,
+            md5="33b57c813053eed12ec3738b65f27ef0",
+            doi=CTU_IDSEVAL_6_DOI,
+            license=CTU_IDSEVAL_6_LICENSE,
+            publication_date=CTU_IDSEVAL_6_PUBLICATION_DATE,
+            download_url="https://zenodo.org/records/21027042/files/zeek.zip?download=1",
+        ),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -261,7 +264,7 @@ def verify_file_checksums(path: Union[str, os.PathLike[str]], expected_md5: str)
     }
 
 
-def _validate_zip_member_path(member_name: str, dest_root: Path) -> Path:
+def _validate_zip_member_path(member_name: str, dest_root: Path, *, is_dir: bool = False) -> Path:
     """Validate a ZIP member path against traversal, absolute paths, and Windows drive letters."""
     if not isinstance(member_name, str) or not member_name:
         raise ValueError("ZIP archive contains an empty member name")
@@ -288,6 +291,11 @@ def _validate_zip_member_path(member_name: str, dest_root: Path) -> Path:
             f"ZIP archive member escapes destination directory: {member_name!r}"
         ) from exc
 
+    if not is_dir and (target == dest_root or not parts or all(part == "." for part in parts)):
+        raise ValueError(
+            f"ZIP archive non-directory member resolves to destination root: {member_name!r}"
+        )
+
     return target
 
 
@@ -301,8 +309,10 @@ def safe_extract_zip(
 ) -> List[Path]:
     """Safely extract a ZIP archive with path-traversal, symlink, and streaming-size guards.
 
-    Enforces per-file and cumulative uncompressed byte limits by counting actual bytes
-    streamed from the archive rather than trusting ZIP header metadata alone.
+    Pre-validates all archive member headers (paths, symlinks, special modes, file count,
+    and path collisions) BEFORE writing any files to disk, then enforces per-file and
+    cumulative uncompressed byte limits by counting actual bytes streamed from the archive
+    rather than trusting ZIP header metadata alone.
     """
     for param_name, param_val in (
         ("max_files", max_files),
@@ -319,13 +329,17 @@ def safe_extract_zip(
         raise ValueError(f"ZIP path is not a regular file: {archive_path}")
 
     dest_root = Path(dest_dir).resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
 
     extracted_paths: List[Path] = []
-    file_count = 0
     total_bytes = 0
 
     with zipfile.ZipFile(archive_path, "r") as zf:
+        # Phase 1: Pre-validate ALL entries before creating directories or writing any file.
+        validated_entries: List[Tuple[zipfile.ZipInfo, Path]] = []
+        planned_file_count = 0
+        planned_dir_paths: Set[Path] = set()
+        planned_file_paths: Set[Path] = set()
+
         for info in zf.infolist():
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
@@ -336,17 +350,36 @@ def safe_extract_zip(
                     f"ZIP archive contains prohibited special file mode {oct(file_type)}: {info.filename!r}"
                 )
 
-            target_path = _validate_zip_member_path(info.filename, dest_root)
+            is_dir_entry = info.is_dir() or file_type == stat.S_IFDIR
+            target_path = _validate_zip_member_path(info.filename, dest_root, is_dir=is_dir_entry)
 
-            if info.is_dir():
+            if is_dir_entry:
+                if target_path in planned_file_paths:
+                    raise ValueError(
+                        f"ZIP archive directory collides with file entry: {info.filename!r}"
+                    )
+                planned_dir_paths.add(target_path)
+            else:
+                planned_file_count += 1
+                if planned_file_count > max_files:
+                    raise ValueError(
+                        f"ZIP archive exceeds maximum allowed file count ({max_files})"
+                    )
+                if target_path in planned_dir_paths:
+                    raise ValueError(
+                        f"ZIP archive file collides with directory entry: {info.filename!r}"
+                    )
+                planned_file_paths.add(target_path)
+
+            validated_entries.append((info, target_path))
+
+        # Phase 2: Extract validated entries with streaming byte-bound enforcement.
+        dest_root.mkdir(parents=True, exist_ok=True)
+        for info, target_path in validated_entries:
+            mode = info.external_attr >> 16
+            if info.is_dir() or stat.S_IFMT(mode) == stat.S_IFDIR:
                 target_path.mkdir(parents=True, exist_ok=True)
                 continue
-
-            file_count += 1
-            if file_count > max_files:
-                raise ValueError(
-                    f"ZIP archive exceeds maximum allowed file count ({max_files})"
-                )
 
             target_path.parent.mkdir(parents=True, exist_ok=True)
             # Re-verify no symlink was traversed along target parent path
@@ -989,6 +1022,9 @@ def stream_zeek_labeled_conn_file(
         community_id_seed=community_id_seed,
     )
 
+    if ground_truth_sink is not None and not (callable(ground_truth_sink) or isinstance(ground_truth_sink, list)):
+        raise TypeError("ground_truth_sink must be a callable, a list, or None")
+
     path_str = os.fspath(file_path)
     if not os.path.exists(path_str):
         raise FileNotFoundError(f"Zeek labeled conn.log file not found: {path_str}")
@@ -996,16 +1032,20 @@ def stream_zeek_labeled_conn_file(
         raise ValueError(f"Zeek labeled conn.log path is a directory, expected a file: {path_str}")
 
     fh = open(path_str, "r", encoding="utf-8")
-    return ZeekLabeledConnStream(
-        fh,
-        capture_id=clean_capture,
-        routing_domain_id=eff_domain,
-        sensor_id=eff_sensor,
-        source_provenance=eff_prov,
-        community_id_seed=community_id_seed,
-        ground_truth_sink=ground_truth_sink,
-        close_resource=fh,
-    )
+    try:
+        return ZeekLabeledConnStream(
+            fh,
+            capture_id=clean_capture,
+            routing_domain_id=eff_domain,
+            sensor_id=eff_sensor,
+            source_provenance=eff_prov,
+            community_id_seed=community_id_seed,
+            ground_truth_sink=ground_truth_sink,
+            close_resource=fh,
+        )
+    except Exception:
+        fh.close()
+        raise
 
 
 def write_ground_truth_manifest(

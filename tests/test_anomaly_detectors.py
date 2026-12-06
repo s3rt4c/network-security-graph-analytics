@@ -5,7 +5,7 @@ universal static baselines (B0), partition isolation, and zero-lookahead invaria
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import json
 import math
 from typing import List
@@ -487,3 +487,59 @@ def test_pipeline_determinism_and_strict_zero_lookahead_invariance():
         ]
         prefix_all = [f.to_dict() for f in res_prefix.findings_by_detector[det_id]]
         assert prefix_all == full_before_cutoff
+
+
+def test_windowed_detectors_fail_closed_on_already_flushed_window():
+    """Mid-window flush()/finalize() must reject subsequent events in that flushed window."""
+    cfg = AnalyticsConfig(window_seconds=60, d3_min_history_windows=1)
+    e1 = _make_event("FL1", "10", src_ip="10.0.0.1", dst_ip="10.0.0.2")
+    e2_same_window = _make_event("FL2", "25", src_ip="10.0.0.1", dst_ip="10.0.0.3")
+    e3_next_window = _make_event("FL3", "70", src_ip="10.0.0.1", dst_ip="10.0.0.4")
+
+    for det_cls in (NodeDegreeAnomalyDetector, StaticFlowRateBaseline, StaticNodeDegreeBaseline):
+        det = det_cls(cfg)
+        assert det.process_event(e1) == []
+        flushed = det.flush()
+        assert len(flushed) > 0
+
+        # Subsequent event in the same already-flushed window [0, 60) must fail closed
+        with pytest.raises(ValueError, match="already-flushed window"):
+            det.process_event(e2_same_window)
+
+        # Subsequent event in a strictly later window [60, 120) succeeds cleanly
+        assert det.process_event(e3_next_window) == []
+        later_findings = det.finalize()
+        assert len(later_findings) > 0
+
+
+def test_d2_no_negative_zero_when_single_destination_probability_is_one():
+    cfg = AnalyticsConfig(
+        d2_min_global_history=1,
+        d2_min_source_support=1,
+        d2_min_distinct_destinations=1,
+        d2_laplace_alpha=0.5,
+    )
+    det = RareConnectionDetector(cfg)
+    det.score_and_update(_make_event("K1_0", "1000", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    f = det.score_and_update(_make_event("K1_1", "1001", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    assert f.anomaly_score == 0.0
+    assert math.copysign(1.0, f.anomaly_score) == 1.0  # Positive +0.0, never -0.0
+
+
+def test_d3_inactive_gap_independent_of_decimal_context_precision():
+    cfg = AnalyticsConfig(window_seconds=60, d3_min_history_windows=4)
+    det = NodeDegreeAnomalyDetector(cfg)
+    e0 = _make_event("PREC0", "1725148810", src_ip="10.0.0.1", dst_ip="10.0.0.2")
+    # 3 inactive windows later (4 * 60 = 240s later)
+    e4 = _make_event("PREC4", "1725149050", src_ip="10.0.0.1", dst_ip="10.0.0.3")
+
+    with localcontext() as ctx:
+        ctx.prec = 4  # Extremely low Decimal precision; integer gap math must remain exact
+        det.process_event(e0)
+        det.process_event(e4)
+        final = det.finalize()
+
+    out_f = [
+        f for f in final if f.subject_id == "corp-a#10.0.0.1" and f.subject_type == "NODE_OUTBOUND_DEGREE"
+    ][0]
+    assert out_f.historical_reference["history_window_count"] == 4
