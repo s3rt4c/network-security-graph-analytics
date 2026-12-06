@@ -163,9 +163,10 @@ frontend/src/
   - `flow_observation_sensor_id_index`: RANGE INDEX on `FlowObservation.sensor_id`
   - `flow_observation_routing_domain_index`: RANGE INDEX on `FlowObservation.routing_domain_id`
   - `flow_observation_start_epoch_ns_index`: RANGE INDEX on `FlowObservation.start_epoch_ns`
+  - `flow_observation_domain_start_epoch_ns_index`, `flow_observation_src_ip_index`, `flow_observation_dst_ip_index`: Phase 5D.2 validated RANGE INDEXes on `:FlowObservation` for bounded temporal triage and endpoint pivots
   - `alert_definition_unique`: UNIQUE `AlertDefinition.definition_id`
   - `alert_event_unique`: UNIQUE `AlertEvent.event_id`
-  - `alert_event_flow_key_index`, `alert_event_community_id_index`, `alert_event_flow_id_index`, `alert_event_sensor_id_index`, `alert_event_routing_domain_index`, `alert_event_timestamp_epoch_ns_index`: RANGE INDEXes on `:AlertEvent`
+  - `alert_event_flow_key_index`, `alert_event_community_id_index`, `alert_event_flow_id_index`, `alert_event_sensor_id_index`, `alert_event_routing_domain_index`, `alert_event_timestamp_epoch_ns_index`, `alert_event_sid_index`, `alert_event_severity_index`, `alert_event_domain_timestamp_index`: RANGE INDEXes on `:AlertEvent` (single-property `routing_domain_id` indexes are preserved alongside composite temporal indexes so NULL-timestamp records remain visible; see [NEO4J_PERFORMANCE.md](NEO4J_PERFORMANCE.md))
   - **Preflight Safety**: `ensure_schema(driver)` refuses and raises `MigrationRequiredError` if unmigrated legacy nodes exist (`scoped_id IS NULL`), preventing premature removal of the legacy constraint.
   - `migrate_ip_identity_to_scoped()`: Automated preflight migration backfilling legacy IP nodes to the `default` routing domain and backfilling historical `AlertFact` nodes.
 - **`repository.py`**: Executes batched Cypher writes using parameterized `UNWIND` blocks inside managed write transactions (`session.execute_write`).
@@ -247,6 +248,7 @@ network-security-graph-analytics/
 │   ├── API.md                     # REST API endpoints & query behavior (V1 + V2)
 │   ├── IMPORT_SECURITY.md         # Browser import model & security boundaries
 │   ├── MIGRATION.md               # v1.1 -> v1.2 & V2 graph migration guidance
+│   ├── NEO4J_PERFORMANCE.md       # Phase 5D.2 Neo4j 5.26.29 EXPLAIN/PROFILE index validation
 │   └── images/                    # UI visuals (legacy V1 + v2/ real-stack screenshots)
 ├── scripts/
 │   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)

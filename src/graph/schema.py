@@ -71,6 +71,18 @@ REQUIRED_CORRELATION_INDEXES: Tuple[str, ...] = (
     "alert_event_timestamp_epoch_ns_index",
 )
 
+# Evidence-backed Phase 5D.2 read/triage performance indexes (created idempotently by
+# ensure_schema(), intentionally excluded from REQUIRED_CORRELATION_INDEXES so pre-5D.2
+# databases remain compatible with verify_schema_read_only() dry-run preflight).
+PHASE_5D2_PERFORMANCE_INDEXES: Tuple[str, ...] = (
+    "flow_observation_domain_start_epoch_ns_index",
+    "flow_observation_src_ip_index",
+    "flow_observation_dst_ip_index",
+    "alert_event_sid_index",
+    "alert_event_severity_index",
+    "alert_event_domain_timestamp_index",
+)
+
 
 # Legacy constraints to drop during schema migration / initialization
 LEGACY_DROP_STATEMENTS: List[str] = [
@@ -132,37 +144,67 @@ POST_DROP_SCHEMA_STATEMENTS: List[str] = [
     "CREATE INDEX flow_observation_start_epoch_ns_index IF NOT EXISTS "
     "FOR (fo:FlowObservation) ON (fo.start_epoch_ns)",
 
-    # 13. Suricata AlertDefinition unique rule identity constraint
+    # 13. FlowObservation composite domain + temporal RANGE index for bounded triage windows
+    #     (single-property flow_observation_routing_domain_index above is preserved so
+    #      NULL start_epoch_ns observations remain 100% visible on domain-only queries)
+    "CREATE INDEX flow_observation_domain_start_epoch_ns_index IF NOT EXISTS "
+    "FOR (fo:FlowObservation) ON (fo.routing_domain_id, fo.start_epoch_ns)",
+
+    # 14. FlowObservation lookup index on canonical originator IP (supports unscoped &
+    #     domain-scoped Suricata-to-Zeek factual pivots when Community ID is absent)
+    "CREATE INDEX flow_observation_src_ip_index IF NOT EXISTS "
+    "FOR (fo:FlowObservation) ON (fo.src_ip)",
+
+    # 15. FlowObservation lookup index on canonical responder IP (supports unscoped &
+    #     domain-scoped endpoint filtering)
+    "CREATE INDEX flow_observation_dst_ip_index IF NOT EXISTS "
+    "FOR (fo:FlowObservation) ON (fo.dst_ip)",
+
+    # 16. Suricata AlertDefinition unique rule identity constraint
     "CREATE CONSTRAINT alert_definition_unique IF NOT EXISTS "
     "FOR (ad:AlertDefinition) REQUIRE ad.definition_id IS UNIQUE",
 
-    # 14. Suricata AlertEvent unique immutable event identity constraint
+    # 17. Suricata AlertEvent unique immutable event identity constraint
     "CREATE CONSTRAINT alert_event_unique IF NOT EXISTS "
     "FOR (ae:AlertEvent) REQUIRE ae.event_id IS UNIQUE",
 
-    # 15. AlertEvent lookup index on normalized 5-tuple flow_key
+    # 18. AlertEvent lookup index on normalized 5-tuple flow_key
     "CREATE INDEX alert_event_flow_key_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.flow_key)",
 
-    # 16. AlertEvent lookup index on Flow/Suricata Community ID
+    # 19. AlertEvent lookup index on Flow/Suricata Community ID
     "CREATE INDEX alert_event_community_id_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.community_id)",
 
-    # 17. AlertEvent lookup index on canonical unsigned decimal flow_id string
+    # 20. AlertEvent lookup index on canonical unsigned decimal flow_id string
     "CREATE INDEX alert_event_flow_id_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.flow_id)",
 
-    # 18. AlertEvent lookup index on sensor_id
+    # 21. AlertEvent lookup index on sensor_id
     "CREATE INDEX alert_event_sensor_id_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.sensor_id)",
 
-    # 19. AlertEvent lookup index on routing_domain_id
+    # 22. AlertEvent lookup index on routing_domain_id
     "CREATE INDEX alert_event_routing_domain_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.routing_domain_id)",
 
-    # 20. AlertEvent numeric temporal index on lossless 64-bit epoch nanoseconds
+    # 23. AlertEvent numeric temporal index on lossless 64-bit epoch nanoseconds
     "CREATE INDEX alert_event_timestamp_epoch_ns_index IF NOT EXISTS "
     "FOR (ae:AlertEvent) ON (ae.timestamp_epoch_ns)",
+
+    # 24. AlertEvent lookup index on Suricata signature ID (sid) for triage filtering
+    "CREATE INDEX alert_event_sid_index IF NOT EXISTS "
+    "FOR (ae:AlertEvent) ON (ae.sid)",
+
+    # 25. AlertEvent lookup index on Suricata severity for triage filtering
+    "CREATE INDEX alert_event_severity_index IF NOT EXISTS "
+    "FOR (ae:AlertEvent) ON (ae.severity)",
+
+    # 26. AlertEvent composite domain + temporal RANGE index for bounded triage windows
+    #     (single-property alert_event_routing_domain_index above is preserved so
+    #      NULL timestamp_epoch_ns events remain 100% visible on domain-only queries)
+    "CREATE INDEX alert_event_domain_timestamp_index IF NOT EXISTS "
+    "FOR (ae:AlertEvent) ON (ae.routing_domain_id, ae.timestamp_epoch_ns)",
 ]
 
 # Neo4j 5.x constraint DDL statements (backed by RANGE indexes)
