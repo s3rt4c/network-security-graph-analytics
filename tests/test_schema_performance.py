@@ -20,15 +20,23 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.profile_neo4j_queries import (
     COMMON_SID,
     RARE_SID,
+    apply_candidate_indexes,
     assert_database_has_no_non_synthetic_nodes,
+    build_arg_parser,
     build_profile_query_suite,
     build_synthetic_dataset,
     cleanup_synthetic_dataset,
+    drop_all_candidate_indexes,
+    generate_profiler_execution_id,
     main as profiler_main,
+    profiler_domains_for_execution,
+    profiler_ruleset_for_execution,
     require_disposable_neo4j_env,
     resample_online_range_indexes,
+    run_performance_profile,
     summarize_plan_tree,
     validate_disposable_neo4j_uri,
+    verify_database_provenance,
 )
 from src.graph.schema import (
     PHASE_5D2_PERFORMANCE_INDEXES,
@@ -254,8 +262,8 @@ def test_profiler_require_disposable_env_happy_path(monkeypatch):
     }
 
 
-def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
-    """main() uses env['uri']/env['username']/env['password'] and fails closed on non-empty DB unless opted in."""
+def test_profiler_main_happy_path_fail_closed_and_no_override_flag(monkeypatch):
+    """main() enforces provenance + empty-DB guard, uses cli driver kwargs, and rejects --allow-non-empty-db."""
     monkeypatch.setenv("RUN_NEO4J_INTEGRATION", "1")
     monkeypatch.setenv("NEO4J_TEST_URI", "bolt://127.0.0.1:7687")
     monkeypatch.setenv("NEO4J_TEST_USERNAME", "neo4j")
@@ -263,7 +271,13 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
 
     driver_calls = []
     profile_calls = []
-    non_synthetic_holder = {"count": 0}
+    non_owned_holder = {"count": 0}
+
+    class _FakeReadTx:
+        def run(self, query, **_params):
+            if "CALL db.info()" in query:
+                return [{"id": "db-uuid-perf-01", "name": "neo4j"}]
+            return []
 
     class _FakeSession:
         def __enter__(self):
@@ -272,10 +286,13 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
         def __exit__(self, exc_type, exc, tb):
             return False
 
+        def execute_read(self, fn, *args, **kwargs):
+            return fn(_FakeReadTx(), *args, **kwargs)
+
         def run(self, query, **params):
             res = MagicMock()
-            if "non_synthetic_count" in query:
-                res.single.return_value = {"non_synthetic_count": non_synthetic_holder["count"]}
+            if "non_owned_count" in query:
+                res.single.return_value = {"non_owned_count": non_owned_holder["count"]}
             return res
 
     class _FakeDriver:
@@ -286,7 +303,7 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
         def verify_connectivity(self):
             self.verified = True
 
-        def session(self):
+        def session(self, **_kwargs):
             return _FakeSession()
 
         def close(self):
@@ -294,14 +311,17 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
 
     def _fake_driver_factory(uri, auth=None, **kwargs):
         drv = _FakeDriver()
-        driver_calls.append({"uri": uri, "auth": auth, "driver": drv})
+        driver_calls.append({"uri": uri, "auth": auth, "kwargs": kwargs, "driver": drv})
         return drv
 
     def _fake_run_profile(driver, **kwargs):
         profile_calls.append(kwargs)
         return {
+            "execution_id": kwargs.get("execution_id"),
+            "database_identity": {"target_database": "neo4j", "db_id": "db-uuid-perf-01", "db_name": "neo4j"},
             "neo4j": {"name": "Neo4j Kernel", "versions": ["5.26.29"], "edition": "community"},
             "dataset": {"total_alerts": 300, "total_flows": 300},
+            "cleanup_residuals": {"total": 0},
             "variants": {
                 "baseline": {
                     "queries": [
@@ -328,7 +348,7 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
     monkeypatch.setattr(profiler_mod.GraphDatabase, "driver", _fake_driver_factory)
     monkeypatch.setattr(profiler_mod, "run_performance_profile", _fake_run_profile)
 
-    # 1. Clean empty DB -> succeeds without KeyError
+    # 1. Clean empty DB -> succeeds with unique execution_id and cli profile driver kwargs
     rc = profiler_main(["--variants", "baseline"])
     assert rc == 0
     assert len(driver_calls) == 1
@@ -337,23 +357,175 @@ def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
     assert driver_calls[0]["driver"].verified is True
     assert driver_calls[0]["driver"].closed is True
     assert len(profile_calls) == 1
+    assert profile_calls[0]["execution_id"].startswith("perf5d2-")
+    assert profile_calls[0]["mode"] == "disposable-uri"
 
-    # 2. Non-empty DB without --allow-non-empty-db -> fails closed before profiling
-    non_synthetic_holder["count"] = 7
-    with pytest.raises(RuntimeError, match="non-synthetic node"):
+    # 2. Non-empty DB -> fails closed before profiling
+    non_owned_holder["count"] = 7
+    with pytest.raises(RuntimeError, match="7 non-owned"):
         profiler_main(["--variants", "baseline"])
     assert driver_calls[1]["driver"].closed is True
     assert len(profile_calls) == 1  # did NOT run profiling
 
-    # 3. Non-empty DB WITH --allow-non-empty-db -> explicitly permitted
-    rc2 = profiler_main(["--variants", "baseline", "--allow-non-empty-db"])
-    assert rc2 == 0
-    assert driver_calls[2]["driver"].closed is True
-    assert len(profile_calls) == 2
+    # 3. --allow-non-empty-db override MUST be rejected by CLI parser (no bypass flag)
+    with pytest.raises(SystemExit) as exc_info:
+        profiler_main(["--variants", "baseline", "--allow-non-empty-db"])
+    assert exc_info.value.code == 2
+    assert len(profile_calls) == 1
+
+    with pytest.raises(SystemExit) as parser_exc:
+        build_arg_parser().parse_args(["--allow-non-empty-db"])
+    assert parser_exc.value.code == 2
+
+    # 4. --mode docker is accepted cleanly by arg parser
+    parsed_docker = build_arg_parser().parse_args(["--mode", "docker", "--variants", "baseline"])
+    assert parsed_docker.mode == "docker"
 
 
-def test_profiler_resample_online_range_indexes_and_strict_cleanup():
-    """resample_online_range_indexes() resamples every ONLINE RANGE index; cleanup avoids DETACH DELETE on shared nodes."""
+def test_profiler_fail_closed_ownership_guard_and_provenance_enforcement(monkeypatch):
+    """Ownership guard uses fail-closed CASE semantics, rejects NULL/missing results, and blocks DDL before ensure_schema."""
+    # 1. Execution-scoped namespace helpers
+    exec_id = generate_profiler_execution_id()
+    assert exec_id.startswith("perf5d2-")
+    doms = profiler_domains_for_execution(exec_id)
+    assert doms == (f"{exec_id}-corp", f"{exec_id}-branch", f"{exec_id}-dmz")
+    assert profiler_ruleset_for_execution(exec_id) == f"{exec_id}-rules"
+
+    exec_bundle = build_synthetic_dataset(
+        alerts_per_domain=100,
+        flows_per_domain=100,
+        execution_id=exec_id,
+    )
+    assert exec_bundle.domains == doms
+    assert exec_bundle.domain_prefix == f"{exec_id}-"
+    assert exec_bundle.ruleset_namespace == f"{exec_id}-rules"
+    suite = build_profile_query_suite(exec_bundle)
+    domain_params = [
+        q["params"]["routing_domain_id"]
+        for q in suite
+        if "routing_domain_id" in q["params"] and q["params"]["routing_domain_id"] is not None
+    ]
+    assert domain_params and all(d == f"{exec_id}-corp" for d in domain_params)
+
+    # 2. allowed_execution_id=None requires 0 total nodes and fails closed on non-zero or None rows
+    captured_queries = []
+
+    def _make_guard_driver(result_row, db_info_row=None):
+        class _Tx:
+            def run(self, query, **_params):
+                if "CALL db.info()" in query:
+                    return [db_info_row] if db_info_row is not None else []
+                return []
+
+        class _Sess:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute_read(self, fn, *a, **kw):
+                return fn(_Tx(), *a, **kw)
+
+            def run(self, query, **params):
+                captured_queries.append((query, params))
+                res = MagicMock()
+                res.single.return_value = result_row
+                return res
+
+        drv = MagicMock()
+        drv.session.side_effect = lambda **_kw: _Sess()
+        return drv
+
+    # Clean empty DB passes
+    assert_database_has_no_non_synthetic_nodes(_make_guard_driver({"non_owned_count": 0}))
+    assert "MATCH (n) RETURN count(n) AS non_owned_count" in captured_queries[-1][0]
+
+    # Non-empty DB fails closed (no mention of --allow-non-empty-db)
+    with pytest.raises(RuntimeError, match="3 non-owned") as err_nonempty:
+        assert_database_has_no_non_synthetic_nodes(_make_guard_driver({"non_owned_count": 3}))
+    assert "allow-non-empty-db" not in str(err_nonempty.value)
+
+    # Missing/None result row fails closed
+    with pytest.raises(RuntimeError, match="returned no result row"):
+        assert_database_has_no_non_synthetic_nodes(_make_guard_driver(None))
+    with pytest.raises(RuntimeError, match="NULL non_owned_count"):
+        assert_database_has_no_non_synthetic_nodes(_make_guard_driver({"non_owned_count": None}))
+
+    # Mid-run execution-scoped guard uses fail-closed CASE + size(labels(n)) = 1 + IS :: STRING NOT NULL
+    assert_database_has_no_non_synthetic_nodes(
+        _make_guard_driver({"non_owned_count": 0}),
+        allowed_execution_id=exec_id,
+    )
+    mid_q, mid_params = captured_queries[-1]
+    assert "CASE" in mid_q
+    assert "ELSE false" in mid_q
+    assert "WHERE is_owned = false" in mid_q
+    assert "size(labels(n)) = 1" in mid_q
+    assert "IS NOT NULL" in mid_q
+    assert "IS :: STRING NOT NULL" in mid_q
+    assert "WHERE NOT (" not in mid_q  # old vulnerable 3VL pattern must NOT exist
+    assert mid_params == {
+        "domain_prefix": f"{exec_id}-",
+        "ruleset_namespace": f"{exec_id}-rules",
+    }
+
+    with pytest.raises(RuntimeError, match="2 non-owned"):
+        assert_database_has_no_non_synthetic_nodes(
+            _make_guard_driver({"non_owned_count": 2}),
+            allowed_execution_id=exec_id,
+        )
+
+    # 3. Provenance validation rejects non-default DB names and db_id drift
+    prov = verify_database_provenance(
+        _make_guard_driver({"non_owned_count": 0}, {"id": "uuid-a", "name": "neo4j"})
+    )
+    assert prov == {"target_database": "neo4j", "db_id": "uuid-a", "db_name": "neo4j"}
+
+    with pytest.raises(RuntimeError, match="unexpected Neo4j database"):
+        verify_database_provenance(
+            _make_guard_driver({"non_owned_count": 0}, {"id": "uuid-a", "name": "neo4j"}),
+            database="production",
+        )
+    with pytest.raises(RuntimeError, match="unexpected Neo4j database"):
+        verify_database_provenance(
+            _make_guard_driver({"non_owned_count": 0}, {"id": "uuid-a", "name": "prod_db"}),
+        )
+    with pytest.raises(RuntimeError, match="database identity changed unexpectedly"):
+        verify_database_provenance(
+            _make_guard_driver({"non_owned_count": 0}, {"id": "uuid-b", "name": "neo4j"}),
+            expected_db_id="uuid-a",
+        )
+
+    # 4. run_performance_profile() enforces provenance + ownership BEFORE ensure_schema() or any DDL
+    import scripts.profile_neo4j_queries as profiler_mod
+
+    ensure_called = {"count": 0}
+    monkeypatch.setattr(
+        profiler_mod,
+        "ensure_schema",
+        lambda _drv: ensure_called.__setitem__("count", ensure_called["count"] + 1),
+    )
+
+    non_empty_drv = _make_guard_driver({"non_owned_count": 5}, {"id": "uuid-a", "name": "neo4j"})
+    with pytest.raises(RuntimeError, match="5 non-owned"):
+        run_performance_profile(
+            non_empty_drv,
+            alerts_per_domain=100,
+            flows_per_domain=100,
+            variants=("baseline",),
+        )
+    assert ensure_called["count"] == 0
+
+    # apply_candidate_indexes & drop_all_candidate_indexes also fail closed on non-empty DB
+    with pytest.raises(RuntimeError, match="5 non-owned"):
+        apply_candidate_indexes(non_empty_drv, ("alert_event_sid_index",))
+    with pytest.raises(RuntimeError, match="5 non-owned"):
+        drop_all_candidate_indexes(non_empty_drv)
+
+
+def test_profiler_resample_online_range_indexes_and_zero_detach_delete_cleanup():
+    """resample_online_range_indexes() resamples ONLINE RANGE indexes; cleanup uses ZERO DETACH DELETE and returns residuals."""
     resampled = []
 
     class _FakeResampleSession:
@@ -382,8 +554,14 @@ def test_profiler_resample_online_range_indexes_and_strict_cleanup():
     assert names == ["alert_event_sid_index", "flow_observation_src_ip_index"]
     assert resampled == ["alert_event_sid_index", "flow_observation_src_ip_index"]
 
-    # Verify cleanup_synthetic_dataset uses strict zero-relationship DELETE on AlertDefinition & RoutingDomain
-    cleanup_queries = []
+    # Verify cleanup_synthetic_dataset executes ZERO DETACH DELETE and enforces strict execution-scoped guards
+    cleanup_calls = []
+
+    class _FakeReadTx:
+        def run(self, query, **_params):
+            if "CALL db.info()" in query:
+                return [{"id": "uuid-cleanup-1", "name": "neo4j"}]
+            return []
 
     class _FakeCleanupSession:
         def __enter__(self):
@@ -392,31 +570,59 @@ def test_profiler_resample_online_range_indexes_and_strict_cleanup():
         def __exit__(self, exc_type, exc, tb):
             return False
 
+        def execute_read(self, fn, *a, **kw):
+            return fn(_FakeReadTx(), *a, **kw)
+
         def run(self, query, **params):
-            cleanup_queries.append(query)
-            return MagicMock()
+            cleanup_calls.append((query, params))
+            res = MagicMock()
+            if "AS alert_events" in query:
+                res.single.return_value = {
+                    "alert_events": 0,
+                    "flow_observations": 0,
+                    "ip_addresses": 0,
+                    "alert_definitions": 0,
+                    "routing_domains": 0,
+                }
+            return res
 
     cleanup_driver = MagicMock()
-    cleanup_driver.session.return_value = _FakeCleanupSession()
-    bundle = build_synthetic_dataset(alerts_per_domain=100, flows_per_domain=100)
-    cleanup_synthetic_dataset(cleanup_driver, bundle)
+    cleanup_driver.session.side_effect = lambda **_kw: _FakeCleanupSession()
+    exec_id = "perf5d2-001122334455"
+    bundle = build_synthetic_dataset(
+        alerts_per_domain=100,
+        flows_per_domain=100,
+        execution_id=exec_id,
+    )
+    residuals = cleanup_synthetic_dataset(cleanup_driver, bundle)
+    assert residuals == {
+        "alert_events": 0,
+        "flow_observations": 0,
+        "ip_addresses": 0,
+        "alert_definitions": 0,
+        "routing_domains": 0,
+        "total": 0,
+    }
 
-    ad_queries = [q for q in cleanup_queries if "AlertDefinition" in q]
-    rd_queries = [q for q in cleanup_queries if "RoutingDomain" in q]
-    assert len(ad_queries) == 1
-    assert len(rd_queries) == 1
-    assert "DETACH DELETE" not in ad_queries[0]
-    assert "NOT (ad)--() DELETE ad" in ad_queries[0]
-    assert "DETACH DELETE" not in rd_queries[0]
-    assert "NOT (rd)--() DELETE rd" in rd_queries[0]
+    delete_calls = [(q, p) for q, p in cleanup_calls if "DELETE" in q.upper()]
+    assert len(delete_calls) >= 7
+    for q, p in delete_calls:
+        assert "DETACH DELETE" not in q.upper(), f"Forbidden DETACH DELETE in cleanup query: {q}"
+        assert "size(labels(" in q, f"Missing single-label guard in cleanup query: {q}"
+        if "domain_prefix" in p:
+            assert p["domain_prefix"] == f"{exec_id}-"
+        if "ruleset_namespace" in p:
+            assert p["ruleset_namespace"] == f"{exec_id}-rules"
 
-    # Verify non-empty DB guard directly
-    non_empty_session = MagicMock()
-    non_empty_res = MagicMock()
-    non_empty_res.single.return_value = {"non_synthetic_count": 3}
-    non_empty_session.run.return_value = non_empty_res
-    non_empty_driver = MagicMock()
-    non_empty_driver.session.return_value.__enter__.return_value = non_empty_session
-    with pytest.raises(RuntimeError, match="3 non-synthetic"):
-        assert_database_has_no_non_synthetic_nodes(non_empty_driver)
+    ae_node_deletes = [q for q, _ in delete_calls if "DELETE ae" in q]
+    fo_node_deletes = [q for q, _ in delete_calls if "DELETE fo" in q]
+    ip_node_deletes = [q for q, _ in delete_calls if "DELETE rd_rel, ip" in q]
+    ad_node_deletes = [q for q, _ in delete_calls if "DELETE ad" in q]
+    rd_node_deletes = [q for q, _ in delete_calls if "DELETE rd" in q and "DELETE rd_rel" not in q]
+
+    assert len(ae_node_deletes) == 1 and "NOT (ae)--()" in ae_node_deletes[0]
+    assert len(fo_node_deletes) == 1 and "NOT (fo)--()" in fo_node_deletes[0]
+    assert len(ip_node_deletes) == 1 and "NOT EXISTS" in ip_node_deletes[0] and "IN_DOMAIN" in ip_node_deletes[0]
+    assert len(ad_node_deletes) == 1 and "NOT (ad)--()" in ad_node_deletes[0]
+    assert len(rd_node_deletes) == 1 and "NOT (rd)--()" in rd_node_deletes[0]
 
