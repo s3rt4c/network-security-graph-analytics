@@ -62,7 +62,7 @@ def perf_live_driver():
         driver.close()
 
 
-def test_phase5d2_live_profile_baseline_vs_candidates(perf_live_driver):
+def test_phase5d2_live_profile_baseline_vs_candidates(perf_live_driver, capsys):
     """Run Pass 1 real EXPLAIN/PROFILE benchmark on Neo4j 5.26.29 and verify NULL visibility."""
     report = run_performance_profile(
         perf_live_driver,
@@ -75,13 +75,13 @@ def test_phase5d2_live_profile_baseline_vs_candidates(perf_live_driver):
 
     table = format_comparison_table(report)
     compact_json = json.dumps(report, sort_keys=True, separators=(",", ":"))
-    sys.__stdout__.write("\n=== PHASE_5D2_PROFILE_TABLE_BEGIN ===\n")
-    sys.__stdout__.write(table + "\n")
-    sys.__stdout__.write("=== PHASE_5D2_PROFILE_TABLE_END ===\n")
-    sys.__stdout__.write("=== PHASE_5D2_PROFILE_JSON_BEGIN ===\n")
-    sys.__stdout__.write(compact_json + "\n")
-    sys.__stdout__.write("=== PHASE_5D2_PROFILE_JSON_END ===\n")
-    sys.__stdout__.flush()
+    with capsys.disabled():
+        print("\n=== PHASE_5D2_PROFILE_TABLE_BEGIN ===")
+        print(table)
+        print("=== PHASE_5D2_PROFILE_TABLE_END ===")
+        print("=== PHASE_5D2_PROFILE_JSON_BEGIN ===")
+        print(compact_json)
+        print("=== PHASE_5D2_PROFILE_JSON_END ===", flush=True)
 
     assert report["dataset"]["total_alerts"] == 3000
     assert report["dataset"]["total_flows"] == 3000
