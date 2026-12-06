@@ -46,7 +46,7 @@ from src.graph.correlation_repository import (
 )
 from src.graph.read_repository import Neo4jReadRepository
 from src.graph.repository import Neo4jRepository
-from src.graph.schema import ensure_schema
+from src.graph.schema import PHASE_5D2_PERFORMANCE_INDEXES, ensure_schema
 from src.ingestion.community_id import compute_community_id
 from src.ingestion.v2_models import (
     SuricataAlertObservation,
@@ -121,6 +121,7 @@ CANDIDATE_INDEX_STATEMENTS: Dict[str, str] = {
 
 SCHEMA_VARIANTS: Dict[str, Tuple[str, ...]] = {
     "baseline": (),
+    "accepted_phase5d2": PHASE_5D2_PERFORMANCE_INDEXES,
     "candidate_single_ip": (
         "alert_event_sid_index",
         "alert_event_severity_index",
@@ -1374,6 +1375,19 @@ def format_comparison_table(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_operator_details(report: Dict[str, Any], variant_name: str) -> str:
+    """Format short per-query access operator details (index names + predicates) for logs."""
+    lines = [f"Operator details ({variant_name}):"]
+    for q in report["variants"][variant_name]["queries"]:
+        ops_str = "; ".join(
+            f"{a['operator']}({a['details']})" for a in q["profile_access_operators"]
+        )
+        lines.append(
+            f"  {q['name']:<40} hits={q['db_hits']:>6} rows={q['rows_returned']:>4} | {ops_str}"
+        )
+    return "\n".join(lines)
+
+
 def run_performance_profile(
     driver,
     *,
@@ -1381,10 +1395,12 @@ def run_performance_profile(
     flows_per_domain: int = 1000,
     write_bench_per_domain: int = 200,
     variants: Optional[Sequence[str]] = None,
-    restore_baseline_indexes: bool = True,
+    restore_baseline_indexes: bool = False,
 ) -> Dict[str, Any]:
     """Execute the full isolated profiling suite across requested schema variants."""
-    selected_variants = list(variants or SCHEMA_VARIANTS.keys())
+    selected_variants = list(
+        variants or ("baseline", "accepted_phase5d2", "candidate_composite_ip")
+    )
     for v in selected_variants:
         if v not in SCHEMA_VARIANTS:
             raise ValueError(f"Unknown schema variant: {v!r}")
@@ -1479,6 +1495,12 @@ def run_performance_profile(
         cleanup_synthetic_dataset(driver, bundle)
         if restore_baseline_indexes:
             drop_all_candidate_indexes(driver)
+        else:
+            # Drop any non-schema experimental indexes and restore canonical ensure_schema()
+            drop_all_candidate_indexes(driver, exclude=PHASE_5D2_PERFORMANCE_INDEXES)
+            ensure_schema(driver)
+            with driver.session() as session:
+                session.run("CALL db.awaitIndexes(60)").consume()
 
     return report
 
@@ -1509,7 +1531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--variants",
         nargs="+",
         choices=list(SCHEMA_VARIANTS.keys()),
-        default=list(SCHEMA_VARIANTS.keys()),
+        default=["baseline", "accepted_phase5d2", "candidate_composite_ip"],
         help="Schema variants to compare.",
     )
     parser.add_argument(
@@ -1536,7 +1558,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flows_per_domain=args.flows_per_domain,
             write_bench_per_domain=args.write_bench_per_domain,
             variants=args.variants,
-            restore_baseline_indexes=True,
+            restore_baseline_indexes=False,
         )
     finally:
         driver.close()

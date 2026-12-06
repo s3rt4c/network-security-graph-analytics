@@ -2,13 +2,20 @@
 Phase 5D.2 Live Neo4j Query Performance & Index Validation Integration Tests.
 
 Strictly opt-in via RUN_NEO4J_INTEGRATION=1 with loopback NEO4J_TEST_* credentials.
-Pass 1 executes real EXPLAIN/PROFILE comparisons across baseline vs candidate index
-sets on disposable Neo4j 5.26.29 and emits the exact measured report to CI logs.
+Verifies against disposable Neo4j 5.26.29:
+1. Idempotent creation and ONLINE population of all accepted Phase 5D.2 indexes
+   alongside preserved single-property routing_domain_id indexes.
+2. Real EXPLAIN/PROFILE index selection (NodeIndexSeek / NodeIndexSeekByRange) and
+   material db_hits reduction vs baseline across AlertEvent and FlowObservation queries.
+3. 100% NULL-timestamp visibility (NULLS LAST) on domain-only queries even with
+   composite (routing_domain_id, timestamp_epoch_ns) / (routing_domain_id, start_epoch_ns)
+   indexes ONLINE.
+4. Dry-run verify_schema_read_only() zero-DDL execution and compatibility with
+   pre-5D.2 databases containing only REQUIRED_CORRELATION_CONSTRAINTS/INDEXES.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import sys
@@ -22,9 +29,25 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.profile_neo4j_queries import (
+    PERF_DOMAIN_CORP,
+    build_synthetic_dataset,
+    cleanup_synthetic_dataset,
+    drop_all_candidate_indexes,
     format_comparison_table,
+    format_operator_details,
+    ingest_synthetic_dataset,
+    list_database_indexes,
+    profile_single_query,
     run_performance_profile,
     validate_disposable_neo4j_uri,
+    verify_null_timestamp_visibility,
+)
+from src.graph.read_repository import Neo4jReadRepository
+from src.graph.schema import (
+    PHASE_5D2_PERFORMANCE_INDEXES,
+    REQUIRED_CORRELATION_INDEXES,
+    ensure_schema,
+    verify_schema_read_only,
 )
 
 pytestmark = pytest.mark.integration
@@ -56,45 +79,283 @@ def perf_live_driver():
             driver.close()
         pytest.fail(f"Failed to connect to test Neo4j instance at {validated_uri}: {exc}")
 
+    ensure_schema(driver)
+    with driver.session() as session:
+        session.run("CALL db.awaitIndexes(60)").consume()
+
     yield driver
 
     if driver is not None:
         driver.close()
 
 
-def test_phase5d2_live_profile_baseline_vs_candidates(perf_live_driver, capsys):
-    """Run Pass 1 real EXPLAIN/PROFILE benchmark on Neo4j 5.26.29 and verify NULL visibility."""
+def _query_by_name(report: dict, variant: str, name: str) -> dict:
+    return next(q for q in report["variants"][variant]["queries"] if q["name"] == name)
+
+
+def _has_index_seek(query_result: dict) -> bool:
+    return any(
+        "IndexSeek" in op["operator"]
+        for op in query_result["profile_access_operators"]
+    )
+
+
+def _access_details_text(query_result: dict) -> str:
+    return " ".join(
+        f"{op['operator']} {op['details']}"
+        for op in query_result["profile_access_operators"]
+    )
+
+
+def test_01_phase5d2_schema_indexes_idempotent_and_online(perf_live_driver):
+    """ensure_schema() creates all 6 accepted Phase 5D.2 indexes idempotently and brings them ONLINE."""
+    # Run twice to prove strict idempotency
+    ensure_schema(perf_live_driver)
+    ensure_schema(perf_live_driver)
+    with perf_live_driver.session() as session:
+        session.run("CALL db.awaitIndexes(60)").consume()
+
+    indexes = {row["name"]: row for row in list_database_indexes(perf_live_driver)}
+
+    expected_specs = {
+        "alert_event_sid_index": (["AlertEvent"], ["sid"]),
+        "alert_event_severity_index": (["AlertEvent"], ["severity"]),
+        "alert_event_domain_timestamp_index": (
+            ["AlertEvent"],
+            ["routing_domain_id", "timestamp_epoch_ns"],
+        ),
+        "flow_observation_domain_start_epoch_ns_index": (
+            ["FlowObservation"],
+            ["routing_domain_id", "start_epoch_ns"],
+        ),
+        "flow_observation_src_ip_index": (["FlowObservation"], ["src_ip"]),
+        "flow_observation_dst_ip_index": (["FlowObservation"], ["dst_ip"]),
+        # Single-property domain indexes MUST remain intact for NULL-timestamp visibility
+        "alert_event_routing_domain_index": (["AlertEvent"], ["routing_domain_id"]),
+        "flow_observation_routing_domain_index": (["FlowObservation"], ["routing_domain_id"]),
+    }
+
+    assert set(PHASE_5D2_PERFORMANCE_INDEXES) == {
+        "alert_event_sid_index",
+        "alert_event_severity_index",
+        "alert_event_domain_timestamp_index",
+        "flow_observation_domain_start_epoch_ns_index",
+        "flow_observation_src_ip_index",
+        "flow_observation_dst_ip_index",
+    }
+
+    for name, (expected_labels, expected_props) in expected_specs.items():
+        assert name in indexes, f"Missing expected index {name}"
+        row = indexes[name]
+        assert row["type"] == "RANGE", f"{name} unexpected type: {row}"
+        assert row["labelsOrTypes"] == expected_labels, f"{name} labels mismatch: {row}"
+        assert row["properties"] == expected_props, f"{name} properties mismatch: {row}"
+        assert row["state"] == "ONLINE", f"{name} not ONLINE: {row}"
+        assert float(row["populationPercent"]) == 100.0, f"{name} not 100% populated: {row}"
+
+
+def test_02_phase5d2_explain_profile_index_usage_and_db_hit_reduction(perf_live_driver, capsys):
+    """Real Neo4j 5.26.29 EXPLAIN/PROFILE confirms index seeks and db_hits reductions vs baseline."""
     report = run_performance_profile(
         perf_live_driver,
         alerts_per_domain=1000,
         flows_per_domain=1000,
         write_bench_per_domain=200,
-        variants=("baseline", "candidate_single_ip", "candidate_composite_ip"),
-        restore_baseline_indexes=True,
+        variants=("baseline", "accepted_phase5d2"),
+        restore_baseline_indexes=False,
     )
 
     table = format_comparison_table(report)
-    compact_json = json.dumps(report, sort_keys=True, separators=(",", ":"))
+    details_base = format_operator_details(report, "baseline")
+    details_final = format_operator_details(report, "accepted_phase5d2")
     with capsys.disabled():
-        print("\n=== PHASE_5D2_PROFILE_TABLE_BEGIN ===")
+        print("\n=== PHASE_5D2_FINAL_PROFILE_TABLE_BEGIN ===")
         print(table)
-        print("=== PHASE_5D2_PROFILE_TABLE_END ===")
-        print("=== PHASE_5D2_PROFILE_JSON_BEGIN ===")
-        print(compact_json)
-        print("=== PHASE_5D2_PROFILE_JSON_END ===", flush=True)
+        print("=== PHASE_5D2_FINAL_PROFILE_TABLE_END ===")
+        print(details_base)
+        print(details_final, flush=True)
 
-    assert report["dataset"]["total_alerts"] == 3000
-    assert report["dataset"]["total_flows"] == 3000
+    # 1. AlertEvent SID filter (baseline label scan -> accepted NodeIndexSeek on ae.sid)
+    for q_name, min_reduction in (
+        ("ae_triage_sid_rare_count", 0.90),
+        ("ae_triage_sid_rare_page", 0.85),
+        ("ae_triage_domain_sid_rare_page", 0.80),
+    ):
+        b = _query_by_name(report, "baseline", q_name)
+        a = _query_by_name(report, "accepted_phase5d2", q_name)
+        assert _has_index_seek(a), f"{q_name} did not use index seek: {a}"
+        assert "(sid)" in _access_details_text(a), f"{q_name} expected sid index: {a}"
+        reduction = (b["db_hits"] - a["db_hits"]) / b["db_hits"]
+        assert reduction >= min_reduction, (
+            f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
+            f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
+        )
 
-    for variant_name, variant_data in report["variants"].items():
-        null_vis = variant_data["null_timestamp_visibility"]
-        assert null_vis["alert_total"] == null_vis["alert_expected_total"], variant_name
-        assert null_vis["alert_tail_null_count"] == null_vis["alert_expected_null_count"], variant_name
-        assert null_vis["alert_nulls_last_ok"] is True, variant_name
-        assert null_vis["flow_total"] == null_vis["flow_expected_total"], variant_name
-        assert null_vis["flow_tail_null_count"] == null_vis["flow_expected_null_count"], variant_name
-        assert null_vis["flow_nulls_last_ok"] is True, variant_name
+    # 2. AlertEvent severity filter (baseline label scan -> accepted NodeIndexSeek on ae.severity)
+    for q_name, min_reduction in (
+        ("ae_triage_sev_rare_count", 0.90),
+        ("ae_triage_sev_rare_page", 0.80),
+        ("ae_triage_domain_sev_rare_page", 0.70),
+    ):
+        b = _query_by_name(report, "baseline", q_name)
+        a = _query_by_name(report, "accepted_phase5d2", q_name)
+        assert _has_index_seek(a), f"{q_name} did not use index seek: {a}"
+        assert "(severity)" in _access_details_text(a), f"{q_name} expected severity index: {a}"
+        reduction = (b["db_hits"] - a["db_hits"]) / b["db_hits"]
+        assert reduction >= min_reduction, (
+            f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
+            f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
+        )
 
-        # Verify all indexes reached ONLINE
-        for idx in variant_data["indexes"]:
-            assert idx["state"] == "ONLINE", f"{variant_name}: {idx}"
+    # 3. AlertEvent composite (routing_domain_id, timestamp_epoch_ns)
+    for q_name, min_reduction in (
+        ("ae_triage_domain_time_10pct_count", 0.60),
+        ("ae_triage_domain_time_10pct_page", 0.35),
+        ("ae_triage_domain_time_50pct_deep_page", 0.45),
+    ):
+        b = _query_by_name(report, "baseline", q_name)
+        a = _query_by_name(report, "accepted_phase5d2", q_name)
+        assert _has_index_seek(a), f"{q_name} did not use index seek: {a}"
+        assert "routing_domain_id, timestamp_epoch_ns" in _access_details_text(a), (
+            f"{q_name} expected composite domain+timestamp index: {a}"
+        )
+        reduction = (b["db_hits"] - a["db_hits"]) / b["db_hits"]
+        assert reduction >= min_reduction, (
+            f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
+            f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
+        )
+
+    # 4. FlowObservation composite (routing_domain_id, start_epoch_ns)
+    for q_name, min_reduction in (
+        ("fo_triage_domain_time_10pct_count", 0.65),
+        ("fo_triage_domain_time_10pct_page", 0.45),
+        ("fo_triage_domain_time_50pct_deep_page", 0.55),
+    ):
+        b = _query_by_name(report, "baseline", q_name)
+        a = _query_by_name(report, "accepted_phase5d2", q_name)
+        assert _has_index_seek(a), f"{q_name} did not use index seek: {a}"
+        assert "routing_domain_id, start_epoch_ns" in _access_details_text(a), (
+            f"{q_name} expected composite domain+start_epoch_ns index: {a}"
+        )
+        reduction = (b["db_hits"] - a["db_hits"]) / b["db_hits"]
+        assert reduction >= min_reduction, (
+            f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
+            f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
+        )
+
+    # 5. FlowObservation src_ip / dst_ip indexes (domain pivot AND unscoped IP filter)
+    for q_name, min_reduction in (
+        ("fo_pivot_domain_src_dst_rare_count", 0.85),
+        ("fo_pivot_domain_src_dst_rare_page", 0.80),
+        ("fo_pivot_domain_src_common_page", 0.80),
+        ("fo_pivot_domain_dst_common_page", 0.80),
+        ("fo_filter_src_ip_only_page", 0.85),
+        ("fo_filter_dst_ip_only_page", 0.85),
+    ):
+        b = _query_by_name(report, "baseline", q_name)
+        a = _query_by_name(report, "accepted_phase5d2", q_name)
+        assert _has_index_seek(a), f"{q_name} did not use index seek: {a}"
+        reduction = (b["db_hits"] - a["db_hits"]) / b["db_hits"]
+        assert reduction >= min_reduction, (
+            f"{q_name} reduction {reduction:.2%} < {min_reduction:.0%} "
+            f"(baseline={b['db_hits']}, accepted={a['db_hits']})"
+        )
+
+    # 6. NULL-timestamp visibility intact in both variants
+    for v_name in ("baseline", "accepted_phase5d2"):
+        nv = report["variants"][v_name]["null_timestamp_visibility"]
+        assert nv["alert_total"] == nv["alert_expected_total"]
+        assert nv["alert_tail_null_count"] == nv["alert_expected_null_count"]
+        assert nv["alert_nulls_last_ok"] is True
+        assert nv["flow_total"] == nv["flow_expected_total"]
+        assert nv["flow_tail_null_count"] == nv["flow_expected_null_count"]
+        assert nv["flow_nulls_last_ok"] is True
+
+
+def test_03_phase5d2_null_timestamp_visibility_and_bounded_exclusion(perf_live_driver):
+    """Composite temporal RANGE indexes never hide NULL-timestamp records on domain-only reads."""
+    ensure_schema(perf_live_driver)
+    with perf_live_driver.session() as session:
+        session.run("CALL db.awaitIndexes(60)").consume()
+
+    bundle = build_synthetic_dataset(
+        alerts_per_domain=150,
+        flows_per_domain=150,
+        domains=(PERF_DOMAIN_CORP,),
+        tag="nullvis",
+    )
+    try:
+        ingest_synthetic_dataset(perf_live_driver, bundle, batch_size=150)
+
+        # Domain-only queries MUST include all 150 records (including 3 NULL-timestamp rows LAST)
+        vis = verify_null_timestamp_visibility(perf_live_driver, bundle)
+        assert vis["alert_total"] == 150
+        assert vis["alert_tail_null_count"] == bundle.per_domain_null_alert_count == 3
+        assert vis["alert_nulls_last_ok"] is True
+        assert vis["flow_total"] == 150
+        assert vis["flow_tail_null_count"] == bundle.per_domain_null_flow_count == 3
+        assert vis["flow_nulls_last_ok"] is True
+
+        # Domain-only EXPLAIN must use single-property routing_domain_id index (not composite)
+        ae_plan = profile_single_query(
+            perf_live_driver,
+            "MATCH (ae:AlertEvent) WHERE ae.source_type = 'suricata' AND ae.routing_domain_id = $d RETURN count(ae) AS total",
+            {"d": PERF_DOMAIN_CORP},
+        )
+        assert ae_plan["count_total"] == 150
+        assert "(routing_domain_id)" in _access_details_text(ae_plan)
+
+        fo_plan = profile_single_query(
+            perf_live_driver,
+            "MATCH (fo:FlowObservation) WHERE fo.source_type = 'zeek' AND fo.routing_domain_id = $d RETURN count(fo) AS total",
+            {"d": PERF_DOMAIN_CORP},
+        )
+        assert fo_plan["count_total"] == 150
+        assert "(routing_domain_id)" in _access_details_text(fo_plan)
+
+        # Time-bounded queries MUST exclude NULL-timestamp records
+        read_repo = Neo4jReadRepository(perf_live_driver)
+        _, ae_bounded_total = read_repo.list_alert_events_for_triage(
+            routing_domain_id=PERF_DOMAIN_CORP,
+            start_epoch_ns=0,
+            limit=50,
+            offset=0,
+        )
+        assert ae_bounded_total == 150 - bundle.per_domain_null_alert_count
+
+        _, fo_bounded_total = read_repo.list_flow_observations(
+            routing_domain_id=PERF_DOMAIN_CORP,
+            start_epoch_ns_min=0,
+            limit=50,
+            offset=0,
+            triage_compact=True,
+        )
+        assert fo_bounded_total == 150 - bundle.per_domain_null_flow_count
+    finally:
+        cleanup_synthetic_dataset(perf_live_driver, bundle)
+
+
+def test_04_phase5d2_verify_schema_read_only_historical_compatibility_and_zero_ddl(perf_live_driver):
+    """verify_schema_read_only() passes on pre-5D.2 schemas without Phase 5D.2 indexes and runs zero DDL."""
+    try:
+        # Simulate pre-5D.2 historical database by dropping ONLY the 6 Phase 5D.2 indexes
+        drop_all_candidate_indexes(perf_live_driver)
+
+        before_names = {row["name"] for row in list_database_indexes(perf_live_driver)}
+        for perf_idx in PHASE_5D2_PERFORMANCE_INDEXES:
+            assert perf_idx not in before_names
+        for req_idx in REQUIRED_CORRELATION_INDEXES:
+            assert req_idx in before_names
+
+        # Must succeed strictly read-only (no SchemaNotReadyError, no DDL side effects)
+        verify_schema_read_only(perf_live_driver)
+
+        after_names = {row["name"] for row in list_database_indexes(perf_live_driver)}
+        assert after_names == before_names
+        for perf_idx in PHASE_5D2_PERFORMANCE_INDEXES:
+            assert perf_idx not in after_names
+    finally:
+        # Restore full canonical Phase 5D.2 schema for any subsequent integration tests
+        ensure_schema(perf_live_driver)
+        with perf_live_driver.session() as session:
+            session.run("CALL db.awaitIndexes(60)").consume()
