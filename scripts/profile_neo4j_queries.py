@@ -568,12 +568,6 @@ def cleanup_synthetic_dataset(driver, bundle: SyntheticDatasetBundle) -> None:
                 "MATCH (fo:FlowObservation) WHERE fo.observation_id IN $ids DETACH DELETE fo",
                 ids=list(bundle.flow_ids[i : i + 1000]),
             ).consume()
-        if bundle.definition_ids:
-            session.run(
-                "MATCH (ad:AlertDefinition) WHERE ad.definition_id IN $ids "
-                "AND NOT (()-[:TRIGGERED_RULE]->(ad)) DETACH DELETE ad",
-                ids=list(bundle.definition_ids),
-            ).consume()
         for i in range(0, len(bundle.scoped_ids), 1000):
             session.run(
                 "MATCH (ip:IPAddress) WHERE ip.scoped_id IN $ids "
@@ -583,12 +577,57 @@ def cleanup_synthetic_dataset(driver, bundle: SyntheticDatasetBundle) -> None:
                 "DETACH DELETE ip",
                 ids=list(bundle.scoped_ids[i : i + 1000]),
             ).consume()
+        if bundle.definition_ids:
+            session.run(
+                "MATCH (ad:AlertDefinition) WHERE ad.definition_id IN $ids "
+                "AND NOT (ad)--() DELETE ad",
+                ids=list(bundle.definition_ids),
+            ).consume()
         if bundle.domains:
             session.run(
                 "MATCH (rd:RoutingDomain) WHERE rd.domain_id IN $ids "
-                "AND NOT ((:IPAddress)-[:IN_DOMAIN]->(rd)) DETACH DELETE rd",
+                "AND NOT (rd)--() DELETE rd",
                 ids=list(bundle.domains),
             ).consume()
+
+
+def resample_online_range_indexes(driver) -> List[str]:
+    """Synchronously resample statistics for every ONLINE RANGE index before profiling."""
+    with driver.session() as session:
+        rows = session.run(
+            "SHOW INDEXES YIELD name, type, state "
+            "WHERE type = 'RANGE' AND state = 'ONLINE' "
+            "RETURN name ORDER BY name ASC"
+        ).data()
+        names = [str(row["name"]) for row in rows if row.get("name")]
+        for idx_name in names:
+            session.run("CALL db.resampleIndex($name)", name=idx_name).consume()
+    return names
+
+
+def assert_database_has_no_non_synthetic_nodes(driver) -> None:
+    """Fail closed if the target Neo4j database contains nodes outside the perf5d2-* namespace."""
+    with driver.session() as session:
+        rec = session.run(
+            """
+            MATCH (n)
+            WHERE NOT (
+                (n:RoutingDomain AND n.domain_id STARTS WITH 'perf5d2-')
+                OR (n:IPAddress AND n.routing_domain_id STARTS WITH 'perf5d2-')
+                OR (n:AlertDefinition AND n.ruleset_namespace = 'perf5d2-rules')
+                OR (n:AlertEvent AND n.routing_domain_id STARTS WITH 'perf5d2-')
+                OR (n:FlowObservation AND n.routing_domain_id STARTS WITH 'perf5d2-')
+            )
+            RETURN count(n) AS non_synthetic_count
+            """
+        ).single()
+        non_synthetic = int(rec["non_synthetic_count"]) if rec and rec.get("non_synthetic_count") else 0
+    if non_synthetic > 0:
+        raise RuntimeError(
+            f"Refusing to run profiler against a non-empty Neo4j database containing "
+            f"{non_synthetic} non-synthetic node(s). Use a clean disposable database or "
+            f"pass --allow-non-empty-db explicitly."
+        )
 
 
 def apply_candidate_indexes(
@@ -597,7 +636,7 @@ def apply_candidate_indexes(
     *,
     await_timeout_sec: int = 60,
 ) -> None:
-    """Drop all candidate indexes not in index_names, create those in index_names, and await ONLINE."""
+    """Drop non-selected candidates, create selected candidates, await ONLINE, resample stats, and clear caches."""
     desired = set(index_names)
     with driver.session() as session:
         for name in CANDIDATE_INDEX_STATEMENTS:
@@ -607,6 +646,8 @@ def apply_candidate_indexes(
             stmt = CANDIDATE_INDEX_STATEMENTS[name]
             session.run(stmt).consume()
         session.run(f"CALL db.awaitIndexes({int(await_timeout_sec)})").consume()
+    resample_online_range_indexes(driver)
+    with driver.session() as session:
         try:
             session.run("CALL db.clearQueryCaches()").consume()
         except Exception:
@@ -1448,6 +1489,7 @@ def run_performance_profile(
         drop_all_candidate_indexes(driver)
         ingest_stats = ingest_synthetic_dataset(driver, bundle, batch_size=500)
         report["dataset"]["initial_ingest"] = ingest_stats
+        resample_online_range_indexes(driver)
 
         for variant_name in selected_variants:
             candidate_names = SCHEMA_VARIANTS[variant_name]
@@ -1540,18 +1582,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Optional path to write full structured JSON report.",
     )
+    parser.add_argument(
+        "--allow-non-empty-db",
+        action="store_true",
+        default=False,
+        help="Allow running against a disposable loopback database that already contains non-synthetic nodes.",
+    )
     args = parser.parse_args(argv)
 
     env = require_disposable_neo4j_env()
-    uri = validate_disposable_neo4j_uri(env["NEO4J_TEST_URI"])
+    uri = validate_disposable_neo4j_uri(env["uri"])
 
     driver = GraphDatabase.driver(
         uri,
-        auth=(env["NEO4J_TEST_USERNAME"], env["NEO4J_TEST_PASSWORD"]),
+        auth=(env["username"], env["password"]),
         **get_neo4j_driver_kwargs(),
     )
     try:
         driver.verify_connectivity()
+        if not args.allow_non_empty_db:
+            assert_database_has_no_non_synthetic_nodes(driver)
         report = run_performance_profile(
             driver,
             alerts_per_domain=args.alerts_per_domain,

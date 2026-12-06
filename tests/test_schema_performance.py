@@ -20,9 +20,13 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.profile_neo4j_queries import (
     COMMON_SID,
     RARE_SID,
+    assert_database_has_no_non_synthetic_nodes,
     build_profile_query_suite,
     build_synthetic_dataset,
+    cleanup_synthetic_dataset,
+    main as profiler_main,
     require_disposable_neo4j_env,
+    resample_online_range_indexes,
     summarize_plan_tree,
     validate_disposable_neo4j_uri,
 )
@@ -233,3 +237,186 @@ def test_profiler_dataset_determinism_distributions_and_plan_summarizer():
     assert summary["root_rows"] == 30
     assert len(summary["access_operators"]) == 1
     assert summary["access_operators"][0]["operator"] == "NodeIndexSeek@neo4j"
+
+
+def test_profiler_require_disposable_env_happy_path(monkeypatch):
+    """require_disposable_neo4j_env() returns exact {'uri', 'username', 'password'} keys."""
+    monkeypatch.setenv("RUN_NEO4J_INTEGRATION", "1")
+    monkeypatch.setenv("NEO4J_TEST_URI", "bolt://localhost:7687")
+    monkeypatch.setenv("NEO4J_TEST_USERNAME", "neo4j")
+    monkeypatch.setenv("NEO4J_TEST_PASSWORD", "disposable-secret")
+
+    env = require_disposable_neo4j_env()
+    assert env == {
+        "uri": "bolt://localhost:7687",
+        "username": "neo4j",
+        "password": "disposable-secret",
+    }
+
+
+def test_profiler_main_happy_path_and_non_empty_db_guard(monkeypatch):
+    """main() uses env['uri']/env['username']/env['password'] and fails closed on non-empty DB unless opted in."""
+    monkeypatch.setenv("RUN_NEO4J_INTEGRATION", "1")
+    monkeypatch.setenv("NEO4J_TEST_URI", "bolt://127.0.0.1:7687")
+    monkeypatch.setenv("NEO4J_TEST_USERNAME", "neo4j")
+    monkeypatch.setenv("NEO4J_TEST_PASSWORD", "disposable-secret")
+
+    driver_calls = []
+    profile_calls = []
+    non_synthetic_holder = {"count": 0}
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def run(self, query, **params):
+            res = MagicMock()
+            if "non_synthetic_count" in query:
+                res.single.return_value = {"non_synthetic_count": non_synthetic_holder["count"]}
+            return res
+
+    class _FakeDriver:
+        def __init__(self):
+            self.verified = False
+            self.closed = False
+
+        def verify_connectivity(self):
+            self.verified = True
+
+        def session(self):
+            return _FakeSession()
+
+        def close(self):
+            self.closed = True
+
+    def _fake_driver_factory(uri, auth=None, **kwargs):
+        drv = _FakeDriver()
+        driver_calls.append({"uri": uri, "auth": auth, "driver": drv})
+        return drv
+
+    def _fake_run_profile(driver, **kwargs):
+        profile_calls.append(kwargs)
+        return {
+            "neo4j": {"name": "Neo4j Kernel", "versions": ["5.26.29"], "edition": "community"},
+            "dataset": {"total_alerts": 300, "total_flows": 300},
+            "variants": {
+                "baseline": {
+                    "queries": [
+                        {
+                            "name": "q1",
+                            "db_hits": 100,
+                            "rows_returned": 1,
+                            "profile_access_operators": [{"operator": "NodeIndexSeek@neo4j", "details": ""}],
+                        }
+                    ],
+                    "write_overhead": {
+                        "alerts_written": 10,
+                        "flows_written": 10,
+                        "alert_write_ms": 1.0,
+                        "flow_write_ms": 1.0,
+                        "total_write_ms": 2.0,
+                    },
+                }
+            },
+        }
+
+    import scripts.profile_neo4j_queries as profiler_mod
+
+    monkeypatch.setattr(profiler_mod.GraphDatabase, "driver", _fake_driver_factory)
+    monkeypatch.setattr(profiler_mod, "run_performance_profile", _fake_run_profile)
+
+    # 1. Clean empty DB -> succeeds without KeyError
+    rc = profiler_main(["--variants", "baseline"])
+    assert rc == 0
+    assert len(driver_calls) == 1
+    assert driver_calls[0]["uri"] == "bolt://127.0.0.1:7687"
+    assert driver_calls[0]["auth"] == ("neo4j", "disposable-secret")
+    assert driver_calls[0]["driver"].verified is True
+    assert driver_calls[0]["driver"].closed is True
+    assert len(profile_calls) == 1
+
+    # 2. Non-empty DB without --allow-non-empty-db -> fails closed before profiling
+    non_synthetic_holder["count"] = 7
+    with pytest.raises(RuntimeError, match="non-synthetic node"):
+        profiler_main(["--variants", "baseline"])
+    assert driver_calls[1]["driver"].closed is True
+    assert len(profile_calls) == 1  # did NOT run profiling
+
+    # 3. Non-empty DB WITH --allow-non-empty-db -> explicitly permitted
+    rc2 = profiler_main(["--variants", "baseline", "--allow-non-empty-db"])
+    assert rc2 == 0
+    assert driver_calls[2]["driver"].closed is True
+    assert len(profile_calls) == 2
+
+
+def test_profiler_resample_online_range_indexes_and_strict_cleanup():
+    """resample_online_range_indexes() resamples every ONLINE RANGE index; cleanup avoids DETACH DELETE on shared nodes."""
+    resampled = []
+
+    class _FakeResampleSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def run(self, query, **params):
+            res = MagicMock()
+            if "SHOW INDEXES" in query:
+                assert "RANGE" in query and "ONLINE" in query
+                res.data.return_value = [
+                    {"name": "alert_event_sid_index"},
+                    {"name": "flow_observation_src_ip_index"},
+                ]
+            elif "CALL db.resampleIndex" in query:
+                resampled.append(params["name"])
+            return res
+
+    mock_driver = MagicMock()
+    mock_driver.session.return_value = _FakeResampleSession()
+
+    names = resample_online_range_indexes(mock_driver)
+    assert names == ["alert_event_sid_index", "flow_observation_src_ip_index"]
+    assert resampled == ["alert_event_sid_index", "flow_observation_src_ip_index"]
+
+    # Verify cleanup_synthetic_dataset uses strict zero-relationship DELETE on AlertDefinition & RoutingDomain
+    cleanup_queries = []
+
+    class _FakeCleanupSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def run(self, query, **params):
+            cleanup_queries.append(query)
+            return MagicMock()
+
+    cleanup_driver = MagicMock()
+    cleanup_driver.session.return_value = _FakeCleanupSession()
+    bundle = build_synthetic_dataset(alerts_per_domain=100, flows_per_domain=100)
+    cleanup_synthetic_dataset(cleanup_driver, bundle)
+
+    ad_queries = [q for q in cleanup_queries if "AlertDefinition" in q]
+    rd_queries = [q for q in cleanup_queries if "RoutingDomain" in q]
+    assert len(ad_queries) == 1
+    assert len(rd_queries) == 1
+    assert "DETACH DELETE" not in ad_queries[0]
+    assert "NOT (ad)--() DELETE ad" in ad_queries[0]
+    assert "DETACH DELETE" not in rd_queries[0]
+    assert "NOT (rd)--() DELETE rd" in rd_queries[0]
+
+    # Verify non-empty DB guard directly
+    non_empty_session = MagicMock()
+    non_empty_res = MagicMock()
+    non_empty_res.single.return_value = {"non_synthetic_count": 3}
+    non_empty_session.run.return_value = non_empty_res
+    non_empty_driver = MagicMock()
+    non_empty_driver.session.return_value.__enter__.return_value = non_empty_session
+    with pytest.raises(RuntimeError, match="3 non-synthetic"):
+        assert_database_has_no_non_synthetic_nodes(non_empty_driver)
+

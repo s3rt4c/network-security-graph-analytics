@@ -175,6 +175,29 @@ def test_02_phase5d2_explain_profile_index_usage_and_db_hit_reduction(perf_live_
         print(details_base)
         print(details_final, flush=True)
 
+    # 0. Baseline sanity guards on unchanged control queries (detects stale index stats)
+    inv_base = _query_by_name(report, "baseline", "inv_graph_alert_lookup")
+    assert any(
+        "NodeUniqueIndexSeek" in op["operator"]
+        for op in inv_base["profile_access_operators"]
+    ), f"baseline inv_graph_alert_lookup expected NodeUniqueIndexSeek: {inv_base}"
+    assert inv_base["db_hits"] <= 50, (
+        f"baseline inv_graph_alert_lookup db_hits unexpectedly high (stale stats?): {inv_base}"
+    )
+
+    path_a_base = _query_by_name(report, "baseline", "corr_path_a_by_cid")
+    assert "(community_id)" in _access_details_text(path_a_base), (
+        f"baseline corr_path_a_by_cid expected community_id index seek: {path_a_base}"
+    )
+
+    for control_q in ("ae_triage_domain_only_page", "fo_triage_domain_only_page"):
+        b_ctrl = _query_by_name(report, "baseline", control_q)
+        a_ctrl = _query_by_name(report, "accepted_phase5d2", control_q)
+        assert b_ctrl["db_hits"] == a_ctrl["db_hits"], (
+            f"Control query {control_q} diverged between baseline ({b_ctrl['db_hits']}) "
+            f"and accepted_phase5d2 ({a_ctrl['db_hits']}); stale baseline index stats?"
+        )
+
     # 1. AlertEvent SID filter (baseline label scan -> accepted NodeIndexSeek on ae.sid)
     for q_name, min_reduction in (
         ("ae_triage_sid_rare_count", 0.90),
