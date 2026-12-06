@@ -195,7 +195,16 @@ def test_live_anomaly_neo4j_ignores_v1_communicated_to_edges(live_driver):
     )
 
     try:
-        repo.write_traffic_records([rec], routing_domain_id=dom_v1)
+        repo.write_traffic_records([rec], domain_id=dom_v1)
+
+        with live_driver.session() as session:
+            comm_count = session.run(
+                "MATCH (:IPAddress {scoped_id: $src})-[r:COMMUNICATED_TO]->(:IPAddress {scoped_id: $dst}) "
+                "RETURN count(r) AS c",
+                src=f"{dom_v1}#10.88.0.1",
+                dst=f"{dom_v1}#10.88.0.2",
+            ).single()["c"]
+            assert comm_count == 1
 
         reader = Neo4jFlowObservationReader(live_driver, batch_size=10)
         events, report = reader.read_temporal_events(routing_domain_id=dom_v1)
