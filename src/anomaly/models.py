@@ -38,6 +38,25 @@ class EdgeIdentityMode(str, Enum):
     DIRECTED_IP_PAIR_PROTO_DST_PORT = "DIRECTED_IP_PAIR_PROTO_DST_PORT"
 
 
+class AddressScopePolicy(str, Enum):
+    """Non-destructive address-scope suppression policy for D2 rare-connection scoring.
+
+    Suppressed flows emit ``NON_UNICAST_SCOPE_SUPPRESSED`` with score ``0.0`` and are
+    NEVER dropped from evaluation ground-truth denominators.
+    """
+
+    INCLUDE_ALL = "INCLUDE_ALL"
+    SUPPRESS_LINK_LOCAL_MULTICAST = "SUPPRESS_LINK_LOCAL_MULTICAST"
+    SUPPRESS_MULTICAST_AND_LINK_LOCAL = "SUPPRESS_MULTICAST_AND_LINK_LOCAL"
+
+
+class D2ScoreMode(str, Enum):
+    """Scoring formulation for D2 (``RareConnectionDetector``)."""
+
+    RAW_SURPRISAL = "RAW_SURPRISAL"
+    EXCESS_SURPRISAL = "EXCESS_SURPRISAL"
+
+
 class DataQualityLimitation(str, Enum):
     """Explicit data-quality and statistical-fallback limitations attached to findings."""
 
@@ -61,6 +80,7 @@ class AnomalyReasonCode(str, Enum):
 
     # D2: Rare Connection Detector
     UNSEEN_EDGE_DEFERRED_TO_D1 = "UNSEEN_EDGE_DEFERRED_TO_D1"
+    NON_UNICAST_SCOPE_SUPPRESSED = "NON_UNICAST_SCOPE_SUPPRESSED"
     INSUFFICIENT_SOURCE_SUPPORT = "INSUFFICIENT_SOURCE_SUPPORT"
     INSUFFICIENT_DISTINCT_DESTINATIONS = "INSUFFICIENT_DISTINCT_DESTINATIONS"
     RARE_DIRECTED_EDGE = "RARE_DIRECTED_EDGE"
@@ -222,6 +242,8 @@ class AnalyticsConfig:
     d2_min_distinct_destinations: int = 2
     d2_laplace_alpha: float = 0.5
     d2_surprisal_threshold: float = 3.0
+    d2_score_mode: D2ScoreMode = D2ScoreMode.RAW_SURPRISAL
+    d2_address_scope_policy: AddressScopePolicy = AddressScopePolicy.INCLUDE_ALL
 
     # D3: Node Degree Anomaly Detector
     d3_min_history_windows: int = 6
@@ -262,6 +284,14 @@ class AnalyticsConfig:
         _validate_positive_int(self.d2_min_distinct_destinations, "d2_min_distinct_destinations", minimum=1)
         _validate_finite_float(self.d2_laplace_alpha, "d2_laplace_alpha", strictly_positive=True)
         _validate_finite_float(self.d2_surprisal_threshold, "d2_surprisal_threshold", strictly_positive=True)
+        if not isinstance(self.d2_score_mode, D2ScoreMode):
+            raise ValueError(
+                f"d2_score_mode must be D2ScoreMode, got {self.d2_score_mode!r}"
+            )
+        if not isinstance(self.d2_address_scope_policy, AddressScopePolicy):
+            raise ValueError(
+                f"d2_address_scope_policy must be AddressScopePolicy, got {self.d2_address_scope_policy!r}"
+            )
 
         _validate_positive_int(self.d3_min_history_windows, "d3_min_history_windows", minimum=1)
         _validate_finite_float(self.d3_robust_z_threshold, "d3_robust_z_threshold", strictly_positive=True)
@@ -300,6 +330,8 @@ class AnalyticsConfig:
             "d2_min_distinct_destinations": self.d2_min_distinct_destinations,
             "d2_laplace_alpha": float(self.d2_laplace_alpha),
             "d2_surprisal_threshold": float(self.d2_surprisal_threshold),
+            "d2_score_mode": self.d2_score_mode.value,
+            "d2_address_scope_policy": self.d2_address_scope_policy.value,
             "d3_min_history_windows": self.d3_min_history_windows,
             "d3_robust_z_threshold": float(self.d3_robust_z_threshold),
             "d3_zero_mad_min_delta": self.d3_zero_mad_min_delta,

@@ -12,15 +12,20 @@ floating-point conversion or Decimal context rounding.
 from __future__ import annotations
 
 from decimal import Decimal
+import ipaddress
 from typing import Optional, Tuple
 
 from src.anomaly.models import (
+    AddressScopePolicy,
     DataQualityLimitation,
     EdgeIdentityMode,
     TemporalFlowEvent,
     TimestampAvailabilityPolicy,
 )
 from src.ingestion.v2_models import ZeekConnectionObservation
+
+_IPV4_LINK_LOCAL_MULTICAST = ipaddress.ip_network("224.0.0.0/24")
+_IPV4_LIMITED_BROADCAST = ipaddress.ip_address("255.255.255.255")
 
 
 def _is_valid_non_negative_decimal(value: object) -> bool:
@@ -144,3 +149,91 @@ def partition_key(event: TemporalFlowEvent, per_sensor: bool = True) -> Tuple[st
     if per_sensor:
         return (event.routing_domain_id, event.sensor_id)
     return (event.routing_domain_id, "*")
+
+
+def classify_address_scope(ip_str: str) -> str:
+    """Classify a canonical IPv4/IPv6 string into a deterministic RFC address-scope label.
+
+    Unwraps IPv4-mapped IPv6 addresses (``::ffff:0:0/96``) to their underlying IPv4
+    address so scope classification is consistent across Python 3.10+ versions.
+    """
+    if not isinstance(ip_str, str) or not ip_str.strip():
+        raise ValueError(f"ip_str must be a non-empty IP address string, got {ip_str!r}")
+    ip_obj = ipaddress.ip_address(ip_str.strip())
+    if ip_obj.version == 6 and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_multicast:
+        # RFC 4291: IPv6 multicast scope nibble 0x2 covers permanent (ff02::/16) and transient (ff12::/16, etc.)
+        if ip_obj.version == 6 and (ip_obj.packed[1] & 0x0F) == 2:
+            return "ipv6_link_local_multicast"
+        if ip_obj.version == 4 and ip_obj in _IPV4_LINK_LOCAL_MULTICAST:
+            return "ipv4_link_local_multicast"
+        return f"ipv{ip_obj.version}_other_multicast"
+    if ip_obj.version == 4 and ip_obj == _IPV4_LIMITED_BROADCAST:
+        return "ipv4_limited_broadcast"
+    if ip_obj.is_link_local:
+        return f"ipv{ip_obj.version}_link_local_unicast"
+    if ip_obj.is_loopback:
+        return "loopback"
+    if ip_obj.is_unspecified:
+        return "unspecified"
+    if ip_obj.is_private:
+        return f"ipv{ip_obj.version}_private_unicast"
+    return f"ipv{ip_obj.version}_global_unicast"
+
+
+_LINK_LOCAL_MULTICAST_OR_BROADCAST_SCOPES = frozenset(
+    {
+        "ipv6_link_local_multicast",
+        "ipv4_link_local_multicast",
+        "ipv4_limited_broadcast",
+    }
+)
+_ALL_MULTICAST_OR_LINK_LOCAL_SCOPES = _LINK_LOCAL_MULTICAST_OR_BROADCAST_SCOPES | frozenset(
+    {
+        "ipv4_other_multicast",
+        "ipv6_other_multicast",
+        "ipv4_link_local_unicast",
+        "ipv6_link_local_unicast",
+    }
+)
+
+
+def is_ip_suppressed_by_scope_policy(ip_str: str, policy: AddressScopePolicy) -> bool:
+    """Return True if ``ip_str`` is suppressed under ``policy``."""
+    if not isinstance(policy, AddressScopePolicy):
+        raise ValueError(f"Invalid AddressScopePolicy: {policy!r}")
+    scope = classify_address_scope(ip_str)
+    if policy == AddressScopePolicy.INCLUDE_ALL:
+        return False
+    if policy == AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST:
+        return scope in _LINK_LOCAL_MULTICAST_OR_BROADCAST_SCOPES
+    if policy == AddressScopePolicy.SUPPRESS_MULTICAST_AND_LINK_LOCAL:
+        return scope in _ALL_MULTICAST_OR_LINK_LOCAL_SCOPES
+    raise ValueError(f"Unsupported AddressScopePolicy: {policy!r}")
+
+
+def is_event_suppressed_by_scope_policy(
+    event: TemporalFlowEvent,
+    policy: AddressScopePolicy,
+) -> Tuple[bool, str, str]:
+    """Classify ``(src_ip, dst_ip)`` and report whether ``event`` is suppressed under ``policy``."""
+    if not isinstance(policy, AddressScopePolicy):
+        raise ValueError(f"Invalid AddressScopePolicy: {policy!r}")
+    src_scope = classify_address_scope(event.src_ip)
+    dst_scope = classify_address_scope(event.dst_ip)
+    if policy == AddressScopePolicy.INCLUDE_ALL:
+        return False, src_scope, dst_scope
+    if policy == AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST:
+        suppressed = (
+            src_scope in _LINK_LOCAL_MULTICAST_OR_BROADCAST_SCOPES
+            or dst_scope in _LINK_LOCAL_MULTICAST_OR_BROADCAST_SCOPES
+        )
+        return suppressed, src_scope, dst_scope
+    if policy == AddressScopePolicy.SUPPRESS_MULTICAST_AND_LINK_LOCAL:
+        suppressed = (
+            src_scope in _ALL_MULTICAST_OR_LINK_LOCAL_SCOPES
+            or dst_scope in _ALL_MULTICAST_OR_LINK_LOCAL_SCOPES
+        )
+        return suppressed, src_scope, dst_scope
+    raise ValueError(f"Unsupported AddressScopePolicy: {policy!r}")
