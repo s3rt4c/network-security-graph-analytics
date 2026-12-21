@@ -411,9 +411,13 @@ def test_analytics_config_validation_and_fingerprint_determinism():
     c1 = AnalyticsConfig()
     c2 = AnalyticsConfig()
     c3 = AnalyticsConfig(window_seconds=600)
+    c4 = AnalyticsConfig(d3_zero_mad_scale_floor=0.5)
     assert c1.config_fingerprint() == c2.config_fingerprint()
     assert len(c1.config_fingerprint()) == 64
     assert c1.config_fingerprint() != c3.config_fingerprint()
+    assert c1.config_fingerprint() != c4.config_fingerprint()
+    assert c1.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
+    assert c4.effective_d3_zero_mad_scale_floor() == pytest.approx(0.5, rel=1e-12)
 
     with pytest.raises(ValueError):
         AnalyticsConfig(window_seconds=0)
@@ -421,6 +425,9 @@ def test_analytics_config_validation_and_fingerprint_determinism():
         AnalyticsConfig(max_history_windows=3, d3_min_history_windows=6)
     with pytest.raises(ValueError):
         AnalyticsConfig(d2_laplace_alpha=0.0)
+    for bad_floor in (0.0, -0.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            AnalyticsConfig(d3_zero_mad_scale_floor=bad_floor)  # type: ignore[arg-type]
 
 
 def test_offline_replay_adapter_quality_report_and_max_events():
@@ -601,3 +608,47 @@ def test_stream_zeek_labeled_conn_file_validates_sink_before_opening_file(
     with pytest.raises(TypeError, match="ground_truth_sink"):
         stream_zeek_labeled_conn_file(sample, capture_id="cap-bad", ground_truth_sink="not-a-sink")  # type: ignore[arg-type]
     assert open_called is False
+
+
+def test_ctu_default_routing_domain_avoids_double_prefix_and_allows_explicit_legacy_override(tmp_path: Path):
+    sample_line = json.dumps(
+        {
+            "ts": "1725148800.5",
+            "uid": "CPrefix01",
+            "id.orig_h": "10.0.0.1",
+            "id.orig_p": 50000,
+            "id.resp_h": "10.0.0.2",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "0.5",
+            "label": "Benign",
+        }
+    )
+    sample_file = tmp_path / "conn.jsonl"
+    sample_file.write_text(sample_line + "\n", encoding="utf-8")
+
+    # 1. Short capture_id preserves historical 'ctu-idseval-6-' prefix
+    obs_short = list(iter_zeek_labeled_conn_lines([sample_line], capture_id="cap-01"))[0]
+    assert obs_short.routing_domain_id == "ctu-idseval-6-cap-01"
+
+    # 2. Already-prefixed capture_id does NOT double-prefix (both lines and file entrypoints)
+    cap_id = "ctu-idseval-6-benign-user-traffic-1"
+    obs_lines = list(iter_zeek_labeled_conn_lines([sample_line], capture_id=cap_id))[0]
+    with stream_zeek_labeled_conn_file(sample_file, capture_id=cap_id) as stream:
+        obs_file = list(stream)[0]
+    assert obs_lines.routing_domain_id == cap_id
+    assert obs_file.routing_domain_id == cap_id
+    assert obs_lines.observation_id == obs_file.observation_id
+    assert obs_lines.src_scoped_id == f"{cap_id}#10.0.0.1"
+
+    # 3. Case-insensitive and whitespace-padded prefix check
+    obs_mixed = list(iter_zeek_labeled_conn_lines([sample_line], capture_id="  CTU-IDSEVAL-6-Malicious-1  "))[0]
+    assert obs_mixed.routing_domain_id == "ctu-idseval-6-malicious-1"
+
+    # 4. Explicit legacy routing_domain_id override reproduces pre-6B-1 double-prefixed identity
+    legacy_domain = f"ctu-idseval-6-{cap_id}"
+    obs_legacy = list(
+        iter_zeek_labeled_conn_lines([sample_line], capture_id=cap_id, routing_domain_id=legacy_domain)
+    )[0]
+    assert obs_legacy.routing_domain_id == legacy_domain
+    assert obs_legacy.observation_id != obs_lines.observation_id

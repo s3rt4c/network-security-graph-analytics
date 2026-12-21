@@ -263,7 +263,8 @@ def test_d3_mad_mean_ad_and_constant_history_fallbacks_and_inactive_zero_windows
     assert spike_f.anomaly_score == pytest.approx((10.0 - 2.5) / (1.4826 * 1.0), rel=1e-9)
     assert spike_f.historical_reference["scale_method"] == "mad"
 
-    # Case B: MAD == 0, mean_ad > 0 (e.g. history [2, 2, 2, 4] -> median=2, abs_devs=[0,0,0,2], MAD=0, mean_ad=0.5)
+    # Case B: MAD == 0, mean_ad > 0 (history [2, 2, 2, 4] -> median=2, abs_devs=[0,0,0,2], MAD=0, mean_ad=0.5)
+    # raw_scale = 1.2533 * 0.5 = 0.62665 < unified default scale_floor = 3 / 3.5 = 0.85714...
     det_mean_ad = NodeDegreeAnomalyDetector(cfg)
     emitted_b: List = []
     for w_idx, deg in enumerate([2, 2, 2, 4]):
@@ -286,9 +287,40 @@ def test_d3_mad_mean_ad_and_constant_history_fallbacks_and_inactive_zero_windows
     ][-1]
     assert spike_b.historical_reference["scale_method"] == "mean_ad"
     assert DataQualityLimitation.ZERO_MAD_MEAN_AD_FALLBACK.value in spike_b.data_quality_limitations
-    expected_z_b = (6.0 - 2.0) / (1.2533 * 0.5)
+    assert DataQualityLimitation.ZERO_MAD_SCALE_FLOOR_APPLIED.value in spike_b.data_quality_limitations
+    assert spike_b.historical_reference["raw_scale"] == pytest.approx(1.2533 * 0.5, rel=1e-9)
+    assert spike_b.historical_reference["effective_scale"] == pytest.approx(3.0 / 3.5, rel=1e-9)
+    expected_z_b = ((6.0 - 2.0) / 3.0) * 3.5
     assert spike_b.anomaly_score == pytest.approx(expected_z_b, rel=1e-9)
     assert spike_b.is_anomalous is True
+
+    # Case B2: MAD == 0, mean_ad large enough that raw_scale > scale_floor
+    # history [2, 2, 2, 6] -> median=2, mean_ad=1.0, raw_scale=1.2533 > 0.85714
+    det_mean_ad_hi = NodeDegreeAnomalyDetector(cfg)
+    emitted_b2: List = []
+    for w_idx, deg in enumerate([2, 2, 2, 6]):
+        base_ts = w_idx * 60 + 10
+        for d in range(deg):
+            emitted_b2.extend(
+                det_mean_ad_hi.process_event(
+                    _make_event(f"B2_{w_idx}_{d}", str(base_ts + d), src_ip="10.0.0.1", dst_ip=f"10.0.1.{d + 1}")
+                )
+            )
+    for d in range(7):  # delta = 5 >= 3 -> z = 5 / 1.2533 = 3.9895 >= 3.5
+        emitted_b2.extend(
+            det_mean_ad_hi.process_event(
+                _make_event(f"B2_sp_{d}", str(4 * 60 + 10 + d), src_ip="10.0.0.1", dst_ip=f"10.0.2.{d + 1}")
+            )
+        )
+    emitted_b2.extend(det_mean_ad_hi.finalize())
+    spike_b2 = [
+        f for f in emitted_b2 if f.subject_id == "corp-a#10.0.0.1" and f.subject_type == "NODE_OUTBOUND_DEGREE"
+    ][-1]
+    assert spike_b2.historical_reference["scale_method"] == "mean_ad"
+    assert DataQualityLimitation.ZERO_MAD_MEAN_AD_FALLBACK.value in spike_b2.data_quality_limitations
+    assert DataQualityLimitation.ZERO_MAD_SCALE_FLOOR_APPLIED.value not in spike_b2.data_quality_limitations
+    assert spike_b2.anomaly_score == pytest.approx(5.0 / (1.2533 * 1.0), rel=1e-9)
+    assert spike_b2.is_anomalous is True
 
     # Case C: MAD == 0, mean_ad == 0 (constant history [2, 2, 2, 2])
     det_const = NodeDegreeAnomalyDetector(cfg)
@@ -301,7 +333,7 @@ def test_d3_mad_mean_ad_and_constant_history_fallbacks_and_inactive_zero_windows
                     _make_event(f"C_{w_idx}_{d}", str(base_ts + d), src_ip="10.0.0.1", dst_ip=f"10.0.1.{d + 1}")
                 )
             )
-    # Window 4: degree 4 (delta=2 < 3 -> within baseline)
+    # Window 4: degree 4 (delta=2 < 3 -> gated by min-delta floor, score=0.0)
     for d in range(4):
         emitted_c.extend(
             det_const.process_event(
@@ -313,9 +345,12 @@ def test_d3_mad_mean_ad_and_constant_history_fallbacks_and_inactive_zero_windows
     f_c_ok = [
         f for f in emitted_c if f.subject_id == "corp-a#10.0.0.1" and f.subject_type == "NODE_OUTBOUND_DEGREE"
     ][-1]
-    assert f_c_ok.reason_code == AnomalyReasonCode.DEGREE_WITHIN_BASELINE
+    assert f_c_ok.reason_code == AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
+    assert f_c_ok.anomaly_score == 0.0
     assert f_c_ok.is_anomalous is False
+    assert f_c_ok.historical_reference["below_min_delta_floor"] is True
     assert DataQualityLimitation.ZERO_MAD_CONSTANT_HISTORY_FALLBACK.value in f_c_ok.data_quality_limitations
+    assert DataQualityLimitation.ZERO_MAD_SCALE_FLOOR_APPLIED.value in f_c_ok.data_quality_limitations
 
     det_const2 = NodeDegreeAnomalyDetector(cfg)
     emitted_c2: List = []
@@ -543,3 +578,180 @@ def test_d3_inactive_gap_independent_of_decimal_context_precision():
         f for f in final if f.subject_id == "corp-a#10.0.0.1" and f.subject_type == "NODE_OUTBOUND_DEGREE"
     ][0]
     assert out_f.historical_reference["history_window_count"] == 4
+
+
+def _run_d3_single_node_probe(
+    cfg: AnalyticsConfig,
+    *,
+    prior_degrees: List[int],
+    probe_degree: int,
+    inactive_gap_windows: int = 0,
+):
+    """Helper producing the final OUTBOUND D3 finding for 10.0.0.1 after prior_degrees + gap."""
+    det = NodeDegreeAnomalyDetector(cfg)
+    ws = cfg.window_seconds
+    emitted: List = []
+    for w_idx, deg in enumerate(prior_degrees):
+        base_ts = w_idx * ws + 5
+        for d in range(deg):
+            emitted.extend(
+                det.process_event(
+                    _make_event(
+                        f"P_{w_idx}_{d}",
+                        str(base_ts + d),
+                        src_ip="10.0.0.1",
+                        dst_ip=f"10.1.{w_idx % 250}.{d + 1}",
+                    )
+                )
+            )
+    probe_w = len(prior_degrees) + inactive_gap_windows
+    probe_ts = probe_w * ws + 5
+    for d in range(probe_degree):
+        emitted.extend(
+            det.process_event(
+                _make_event(
+                    f"PROBE_{d}",
+                    str(probe_ts + d),
+                    src_ip="10.0.0.1",
+                    dst_ip=f"10.9.0.{d + 1}",
+                )
+            )
+        )
+    emitted.extend(det.finalize())
+    out = [
+        f for f in emitted if f.subject_id == "corp-a#10.0.0.1" and f.subject_type == "NODE_OUTBOUND_DEGREE"
+    ]
+    return out[-1]
+
+
+def test_d3_zero_streak_mean_ad_suppression_and_continuity_with_constant_history():
+    """Verify 270-window zero streak no longer explodes z>200 on delta=1/2 and matches constant history continuously."""
+    cfg = AnalyticsConfig(
+        window_seconds=300,
+        d3_min_history_windows=6,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=3,
+        max_history_windows=288,
+    )
+
+    # 1 active window (degree=1) followed by 269 inactive zero windows -> history=[1, 0, ..., 0] (N=270)
+    f_d1 = _run_d3_single_node_probe(cfg, prior_degrees=[1], probe_degree=1, inactive_gap_windows=269)
+    assert f_d1.historical_reference["history_window_count"] == 270
+    assert f_d1.historical_reference["scale_method"] == "mean_ad"
+    assert f_d1.reason_code == AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
+    assert f_d1.anomaly_score == 0.0
+    assert f_d1.is_anomalous is False
+    assert f_d1.historical_reference["below_min_delta_floor"] is True
+    assert DataQualityLimitation.ZERO_MAD_MEAN_AD_FALLBACK.value in f_d1.data_quality_limitations
+    assert DataQualityLimitation.ZERO_MAD_SCALE_FLOOR_APPLIED.value in f_d1.data_quality_limitations
+
+    f_d2 = _run_d3_single_node_probe(cfg, prior_degrees=[1], probe_degree=2, inactive_gap_windows=269)
+    assert f_d2.reason_code == AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
+    assert f_d2.anomaly_score == 0.0
+    assert f_d2.is_anomalous is False
+
+    # Genuine delta == 3 boundary triggers cleanly at exact score == 3.5 (never z > 600!)
+    f_d3 = _run_d3_single_node_probe(cfg, prior_degrees=[1], probe_degree=3, inactive_gap_windows=269)
+    assert f_d3.reason_code == AnomalyReasonCode.DEGREE_ROBUST_ZSCORE_EXCEEDED
+    assert f_d3.anomaly_score == pytest.approx(3.5, rel=1e-12)
+    assert f_d3.is_anomalous is True
+    assert f_d3.historical_reference["below_min_delta_floor"] is False
+
+    # Continuity proof: compare mean_ad -> 0+ ([1] + 287 zeros, N=288) vs constant history ([1] + 288 zeros, N=288 all 0s)
+    for probe_deg in (1, 2, 3, 4, 6):
+        f_mean_ad = _run_d3_single_node_probe(cfg, prior_degrees=[1], probe_degree=probe_deg, inactive_gap_windows=287)
+        f_const = _run_d3_single_node_probe(cfg, prior_degrees=[1], probe_degree=probe_deg, inactive_gap_windows=288)
+        assert f_mean_ad.historical_reference["scale_method"] == "mean_ad"
+        assert f_const.historical_reference["scale_method"] == "constant_history_delta"
+        assert f_mean_ad.anomaly_score == pytest.approx(f_const.anomaly_score, rel=1e-12)
+        assert f_mean_ad.is_anomalous is f_const.is_anomalous
+        assert f_mean_ad.historical_reference["effective_scale"] == pytest.approx(
+            f_const.historical_reference["effective_scale"], rel=1e-12
+        )
+        assert f_mean_ad.historical_reference["unclamped_floored_z"] == pytest.approx(
+            f_const.historical_reference["unclamped_floored_z"], rel=1e-12
+        )
+
+
+def test_d3_custom_zero_mad_scale_floor_consistency_across_both_branches():
+    """Custom d3_zero_mad_scale_floor (< and > default implied floor) stays consistent across zero-MAD branches."""
+    # 1. Custom floor = 0.5 (< default implied floor 3/3.5 = 0.8571)
+    cfg_tight = AnalyticsConfig(
+        window_seconds=60,
+        d3_min_history_windows=4,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=3,
+        d3_zero_mad_scale_floor=0.5,
+        max_history_windows=20,
+    )
+    # delta=2 is STILL blocked by min_delta=3 in BOTH branches
+    for gap, expected_method in ((19, "mean_ad"), (20, "constant_history_delta")):
+        f2 = _run_d3_single_node_probe(cfg_tight, prior_degrees=[1], probe_degree=2, inactive_gap_windows=gap)
+        assert f2.historical_reference["scale_method"] == expected_method
+        assert f2.reason_code == AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
+        assert f2.anomaly_score == 0.0
+        assert f2.is_anomalous is False
+        assert f2.historical_reference["unclamped_floored_z"] == pytest.approx(2.0 / 0.5, rel=1e-12)
+
+        # delta=3 passes min_delta and scores identically at 3.0 / 0.5 = 6.0 in BOTH branches
+        f3 = _run_d3_single_node_probe(cfg_tight, prior_degrees=[1], probe_degree=3, inactive_gap_windows=gap)
+        assert f3.historical_reference["scale_method"] == expected_method
+        assert f3.anomaly_score == pytest.approx(6.0, rel=1e-12)
+        assert f3.is_anomalous is True
+
+    # 2. Custom floor = 1.5 (> default implied floor 3/3.5 = 0.8571)
+    cfg_wide = AnalyticsConfig(
+        window_seconds=60,
+        d3_min_history_windows=4,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=3,
+        d3_zero_mad_scale_floor=1.5,
+        max_history_windows=20,
+    )
+    for gap, expected_method in ((19, "mean_ad"), (20, "constant_history_delta")):
+        # delta=3 meets min_delta, but score = 3.0 / 1.5 = 2.0 < 3.5 -> DEGREE_WITHIN_BASELINE in BOTH branches!
+        f3 = _run_d3_single_node_probe(cfg_wide, prior_degrees=[1], probe_degree=3, inactive_gap_windows=gap)
+        assert f3.historical_reference["scale_method"] == expected_method
+        assert f3.reason_code == AnomalyReasonCode.DEGREE_WITHIN_BASELINE
+        assert f3.anomaly_score == pytest.approx(2.0, rel=1e-12)
+        assert f3.is_anomalous is False
+
+        # delta=6 -> score = 6.0 / 1.5 = 4.0 >= 3.5 -> anomalous in BOTH branches!
+        f6 = _run_d3_single_node_probe(cfg_wide, prior_degrees=[1], probe_degree=6, inactive_gap_windows=gap)
+        assert f6.historical_reference["scale_method"] == expected_method
+        assert f6.anomaly_score == pytest.approx(4.0, rel=1e-12)
+        assert f6.is_anomalous is True
+
+    # 3. delta == 0 on constant history -> DEGREE_WITHIN_BASELINE (not DEGREE_BELOW_MIN_DELTA_FLOOR)
+    f0 = _run_d3_single_node_probe(cfg_wide, prior_degrees=[2, 2, 2, 2], probe_degree=2)
+    assert f0.reason_code == AnomalyReasonCode.DEGREE_WITHIN_BASELINE
+    assert f0.anomaly_score == 0.0
+    assert f0.is_anomalous is False
+    assert f0.historical_reference["below_min_delta_floor"] is False
+
+    # 4. Explicit custom scale_floor == min_delta / z_thresh matches default None exactly (IEEE-754 boundary)
+    # Example: 9.0 / (9.0 / 3.5) == 3.4999999999999996 in float arithmetic, but must score exact 3.5!
+    cfg_def_9 = AnalyticsConfig(
+        window_seconds=60,
+        d3_min_history_windows=4,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=9,
+        d3_zero_mad_scale_floor=None,
+        max_history_windows=20,
+    )
+    cfg_exp_9 = AnalyticsConfig(
+        window_seconds=60,
+        d3_min_history_windows=4,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=9,
+        d3_zero_mad_scale_floor=9.0 / 3.5,
+        max_history_windows=20,
+    )
+    for gap in (19, 20):
+        f_def = _run_d3_single_node_probe(cfg_def_9, prior_degrees=[1], probe_degree=9, inactive_gap_windows=gap)
+        f_exp = _run_d3_single_node_probe(cfg_exp_9, prior_degrees=[1], probe_degree=9, inactive_gap_windows=gap)
+        assert f_def.anomaly_score == pytest.approx(3.5, rel=1e-15)
+        assert f_exp.anomaly_score == pytest.approx(3.5, rel=1e-15)
+        assert f_def.is_anomalous is True
+        assert f_exp.is_anomalous is True
+        assert f_def.reason_code == f_exp.reason_code

@@ -757,13 +757,24 @@ def _extract_subject_ip(finding: AnomalyFinding) -> str:
     return finding.subject_id
 
 
-def _is_finding_predicted_anomalous(finding: AnomalyFinding, threshold: float) -> bool:
+def _is_finding_gated_non_anomalous(finding: AnomalyFinding) -> bool:
+    """Return True when a finding is structurally non-anomalous regardless of score threshold."""
     reason = finding.reason_code.value if isinstance(finding.reason_code, Enum) else str(finding.reason_code)
     if reason in _COLD_START_REASONS:
-        return False
-    if reason == AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1.value:
-        return False
-    if reason == AnomalyReasonCode.SEEN_DIRECTED_EDGE.value:
+        return True
+    if reason in (
+        AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1.value,
+        AnomalyReasonCode.SEEN_DIRECTED_EDGE.value,
+        AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR.value,
+    ):
+        return True
+    if bool(finding.historical_reference.get("below_min_delta_floor", False)):
+        return True
+    return False
+
+
+def _is_finding_predicted_anomalous(finding: AnomalyFinding, threshold: float) -> bool:
+    if _is_finding_gated_non_anomalous(finding):
         return False
     return finding.anomaly_score >= threshold
 
@@ -817,8 +828,8 @@ def _score_finding_split(
 
         is_pos = norm_lbl == "MALICIOUS"
         pred = _is_finding_predicted_anomalous(finding, threshold)
-        # Effective ranking score: suppressed/cold-start/deferred items have score 0.0
-        eff_score = 0.0 if (is_cold or is_d2_deferred) else float(finding.anomaly_score)
+        # Effective ranking score: suppressed/cold-start/deferred/min-delta-gated items have score 0.0
+        eff_score = 0.0 if _is_finding_gated_non_anomalous(finding) else float(finding.anomaly_score)
         scored_binary.append((eff_score, is_pos))
 
         if not is_cold and not is_d2_deferred:
@@ -1146,12 +1157,7 @@ def evaluate_capture(
 
             if sp == "validation":
                 if norm_lbl != "UNKNOWN":
-                    reason = f.reason_code.value if isinstance(f.reason_code, Enum) else str(f.reason_code)
-                    eff_score = (
-                        0.0
-                        if (reason in _COLD_START_REASONS or reason == AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1.value)
-                        else float(f.anomaly_score)
-                    )
+                    eff_score = 0.0 if _is_finding_gated_non_anomalous(f) else float(f.anomaly_score)
                     val_scored.append((eff_score, norm_lbl == "MALICIOUS"))
             elif sp == "test":
                 test_labeled.append((f, norm_lbl, raw_lbl, det_lbl))

@@ -381,56 +381,89 @@ class NodeDegreeAnomalyDetector:
                     "median": _median(prior_values) if prior_values else None,
                     "mad": None,
                     "mean_ad": None,
+                    "delta": None,
+                    "raw_scale": None,
+                    "effective_scale": None,
                     "scale": None,
+                    "scale_floor": None,
                     "scale_method": "cold_start",
+                    "below_min_delta_floor": False,
+                    "unclamped_floored_z": None,
                     "robust_z_threshold": self.config.d3_robust_z_threshold,
                     "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
                 }
             else:
                 med = _median(prior_values)
+                delta = float(observed_degree) - med
                 abs_devs = [abs(v - med) for v in prior_values]
                 mad = _median(abs_devs)
                 mean_ad = sum(abs_devs) / len(abs_devs)
+                min_delta = float(self.config.d3_zero_mad_min_delta)
+                z_thresh = float(self.config.d3_robust_z_threshold)
 
                 if mad > 0.0:
-                    scale: Optional[float] = 1.4826 * mad
-                    raw_z = (observed_degree - med) / scale
+                    raw_scale: float = 1.4826 * mad
+                    effective_scale: float = raw_scale
+                    scale_floor: Optional[float] = None
+                    raw_z = delta / effective_scale
                     anomaly_score = max(0.0, raw_z)
-                    is_anomalous = anomaly_score >= self.config.d3_robust_z_threshold
+                    is_anomalous = anomaly_score >= z_thresh
                     reason_code = (
                         AnomalyReasonCode.DEGREE_ROBUST_ZSCORE_EXCEEDED
                         if is_anomalous
                         else AnomalyReasonCode.DEGREE_WITHIN_BASELINE
                     )
                     scale_method = "mad"
-                elif mean_ad > 0.0:
-                    scale = 1.2533 * mean_ad
-                    raw_z = (observed_degree - med) / scale
-                    anomaly_score = max(0.0, raw_z)
-                    is_anomalous = anomaly_score >= self.config.d3_robust_z_threshold
-                    reason_code = (
-                        AnomalyReasonCode.DEGREE_ROBUST_ZSCORE_EXCEEDED
-                        if is_anomalous
-                        else AnomalyReasonCode.DEGREE_WITHIN_BASELINE
-                    )
-                    limitations.add(DataQualityLimitation.ZERO_MAD_MEAN_AD_FALLBACK.value)
-                    scale_method = "mean_ad"
+                    below_min_delta_floor = False
+                    unclamped_floored_z: Optional[float] = None
                 else:
-                    delta = observed_degree - med
-                    anomaly_score = max(
-                        0.0,
-                        (delta / float(self.config.d3_zero_mad_min_delta))
-                        * self.config.d3_robust_z_threshold,
-                    )
-                    is_anomalous = delta >= self.config.d3_zero_mad_min_delta
-                    reason_code = (
-                        AnomalyReasonCode.DEGREE_CONSTANT_HISTORY_DELTA_EXCEEDED
-                        if is_anomalous
-                        else AnomalyReasonCode.DEGREE_WITHIN_BASELINE
-                    )
-                    limitations.add(DataQualityLimitation.ZERO_MAD_CONSTANT_HISTORY_FALLBACK.value)
-                    scale = None
-                    scale_method = "constant_history_delta"
+                    # Unified zero-MAD scoring across both mean_ad > 0 and constant-history
+                    # (mean_ad == 0) branches so the mean_ad -> 0+ limit is strictly continuous.
+                    implied_floor = min_delta / z_thresh
+                    scale_floor = self.config.effective_d3_zero_mad_scale_floor()
+                    if mean_ad > 0.0:
+                        raw_scale = 1.2533 * mean_ad
+                        scale_method = "mean_ad"
+                        limitations.add(DataQualityLimitation.ZERO_MAD_MEAN_AD_FALLBACK.value)
+                        exceeded_reason = AnomalyReasonCode.DEGREE_ROBUST_ZSCORE_EXCEEDED
+                    else:
+                        raw_scale = 0.0
+                        scale_method = "constant_history_delta"
+                        limitations.add(DataQualityLimitation.ZERO_MAD_CONSTANT_HISTORY_FALLBACK.value)
+                        exceeded_reason = AnomalyReasonCode.DEGREE_CONSTANT_HISTORY_DELTA_EXCEEDED
+
+                    floor_applied = raw_scale < scale_floor
+                    if floor_applied:
+                        effective_scale = scale_floor
+                        limitations.add(DataQualityLimitation.ZERO_MAD_SCALE_FLOOR_APPLIED.value)
+                    else:
+                        effective_scale = raw_scale
+
+                    # Exact closed form whenever effective_scale equals implied_floor (both
+                    # default None and explicit d3_zero_mad_scale_floor == min_delta / z_thresh)
+                    # avoids IEEE-754 boundary rounding (e.g., 9.0 / (9.0 / 3.5) < 3.5).
+                    if delta <= 0.0:
+                        unclamped_floored_z = 0.0
+                    elif effective_scale == implied_floor:
+                        unclamped_floored_z = (delta / min_delta) * z_thresh
+                    else:
+                        unclamped_floored_z = delta / effective_scale
+
+                    below_min_delta_floor = 0.0 < delta < min_delta
+                    if delta <= 0.0:
+                        anomaly_score = 0.0
+                        is_anomalous = False
+                        reason_code = AnomalyReasonCode.DEGREE_WITHIN_BASELINE
+                    elif below_min_delta_floor:
+                        # Hard min-delta floor: zero score + explicit reason code prevents
+                        # validation threshold sweeps or AP ranking from bypassing min_delta.
+                        anomaly_score = 0.0
+                        is_anomalous = False
+                        reason_code = AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
+                    else:
+                        anomaly_score = max(0.0, unclamped_floored_z)
+                        is_anomalous = anomaly_score >= z_thresh
+                        reason_code = exceeded_reason if is_anomalous else AnomalyReasonCode.DEGREE_WITHIN_BASELINE
 
                 hist_ref = {
                     "direction": direction.value,
@@ -439,9 +472,15 @@ class NodeDegreeAnomalyDetector:
                     "median": med,
                     "mad": mad,
                     "mean_ad": mean_ad,
-                    "scale": scale,
+                    "delta": delta,
+                    "raw_scale": raw_scale,
+                    "effective_scale": effective_scale,
+                    "scale": effective_scale,
+                    "scale_floor": scale_floor,
                     "scale_method": scale_method,
-                    "robust_z_threshold": self.config.d3_robust_z_threshold,
+                    "below_min_delta_floor": below_min_delta_floor,
+                    "unclamped_floored_z": unclamped_floored_z,
+                    "robust_z_threshold": z_thresh,
                     "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
                 }
 

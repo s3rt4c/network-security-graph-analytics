@@ -25,6 +25,8 @@ from src.anomaly.evaluation import (
     CaptureEvalProtocol,
     EvaluationUnit,
     StaticPerFlowBurstBaseline,
+    _is_finding_predicted_anomalous,
+    _score_finding_split,
     build_deterministic_pilot_fixtures,
     build_node_window_ground_truth,
     compute_average_precision,
@@ -34,6 +36,7 @@ from src.anomaly.evaluation import (
 )
 from src.anomaly.models import (
     AnalyticsConfig,
+    AnomalyFinding,
     AnomalyReasonCode,
     TimestampAvailabilityPolicy,
 )
@@ -386,3 +389,144 @@ def test_single_class_protocols_return_none_for_undefined_metrics():
     assert d1_mal["f1"] is None
     assert d1_mal["recall"] is not None
     assert "NO_BENIGN_CLASS_NO_SPLIT_POSSIBLE" in d1_mal["limitations"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 6B-1: D3 Min-Delta Floor Non-Bypass & AP Ranking Integrity
+# ---------------------------------------------------------------------------
+
+def test_d3_min_delta_guard_cannot_be_bypassed_by_validation_sweep_or_low_threshold():
+    """Verify validation threshold sweeps and low alternative thresholds never bypass D3 min_delta."""
+    # 1. Defense-in-depth unit check on _is_finding_predicted_anomalous even with tampered non-zero score
+    gated_by_reason = AnomalyFinding(
+        detector_id=NodeDegreeAnomalyDetector.DETECTOR_ID,
+        subject_type="NODE_INBOUND_DEGREE",
+        subject_id="dom#31.13.67.35",
+        routing_domain_id="dom",
+        sensor_id="s1",
+        window_start=Decimal("81000"),
+        window_end=Decimal("81300"),
+        observed_value=1.0,
+        historical_reference={"direction": "INBOUND", "below_min_delta_floor": False},
+        anomaly_score=215.0,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR,
+        supporting_observation_ids=("obs-1",),
+        total_supporting_observations=1,
+        data_quality_limitations=(),
+        config_fingerprint="0" * 64,
+    )
+    assert _is_finding_predicted_anomalous(gated_by_reason, threshold=0.0001) is False
+
+    gated_by_flag = replace(
+        gated_by_reason,
+        reason_code=AnomalyReasonCode.DEGREE_WITHIN_BASELINE,
+        historical_reference={"direction": "INBOUND", "below_min_delta_floor": True},
+    )
+    assert _is_finding_predicted_anomalous(gated_by_flag, threshold=0.0001) is False
+
+    # Defense-in-depth on _score_finding_split: tampered high score on gated benign finding
+    # MUST be zeroed in eff_score so it cannot outrank a true positive in Average Precision.
+    true_spike = replace(
+        gated_by_reason,
+        subject_id="dom#10.0.0.1",
+        observed_value=10.0,
+        historical_reference={"direction": "OUTBOUND", "below_min_delta_floor": False},
+        anomaly_score=5.0,
+        is_anomalous=True,
+        reason_code=AnomalyReasonCode.DEGREE_ROBUST_ZSCORE_EXCEEDED,
+    )
+    tampered_metrics = _score_finding_split(
+        detector_id=NodeDegreeAnomalyDetector.DETECTOR_ID,
+        evaluation_unit=EvaluationUnit.NODE_WINDOW,
+        split_name="test",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        findings_with_labels=[
+            (gated_by_reason, "BENIGN", "Benign", None),
+            (true_spike, "MALICIOUS", "Malicious", "Scan"),
+        ],
+        threshold=0.0001,
+        threshold_selection_status="TEST_LOW_THRESHOLD",
+        threshold_selection_detail={},
+        missing_timestamp_or_end_count=0,
+    )
+    assert tampered_metrics.tp == 1
+    assert tampered_metrics.fp == 0
+    assert tampered_metrics.average_precision == pytest.approx(1.0)
+
+    # 2. End-to-end capture with zero-streak benign delta=1, malicious delta=1, and real delta=5 scan
+    lines: List[str] = []
+    specs: List[tuple[str, str]] = []  # (raw_lbl, norm_lbl)
+    uid = 0
+
+    def _add(ts: int, src: str, dst: str, raw_lbl: str, norm_lbl: str) -> None:
+        nonlocal uid
+        uid += 1
+        lines.append(
+            json.dumps(
+                {
+                    "ts": f"{ts}.0",
+                    "uid": f"CD3Guard{uid:05d}",
+                    "id.orig_h": src,
+                    "id.orig_p": 40000 + uid,
+                    "id.resp_h": dst,
+                    "id.resp_p": 443,
+                    "proto": "tcp",
+                    "duration": "0.1",
+                }
+            )
+        )
+        specs.append((raw_lbl, norm_lbl))
+
+    # 15 windows of 60s: baseline(0..5), validation(6..8), test(9..14)
+    # Seed quiet nodes in window 0 so they accumulate zero streaks before val/test
+    _add(10, "10.0.0.10", "10.0.1.1", "Benign", "BENIGN")
+    _add(11, "10.0.0.20", "10.0.2.1", "Benign", "BENIGN")
+    # Background heartbeat every window so all 15 windows exist
+    for w in range(15):
+        _add(w * 60 + 5, "10.0.0.1", "10.0.0.2", "Benign", "BENIGN")
+        _add(w * 60 + 6, "10.0.0.1", "10.0.0.3", "Benign", "BENIGN")
+
+    # Validation (window 7): malicious zero-streak delta=1 on 10.0.0.20 + benign zero-streak delta=1 on 10.0.0.10
+    # Plus a genuine delta=5 scan by 10.0.0.1
+    _add(7 * 60 + 10, "10.0.0.10", "10.0.1.2", "Benign", "BENIGN")
+    _add(7 * 60 + 11, "10.0.0.20", "10.0.2.2", "Malicious", "MALICIOUS")
+    for k in range(5):
+        _add(7 * 60 + 15 + k, "10.0.0.1", f"10.0.99.{k + 1}", "Malicious", "MALICIOUS")
+
+    # Test (window 12): benign zero-streak delta=1 on 10.0.0.10 + genuine delta=6 scan by 10.0.0.1
+    _add(12 * 60 + 10, "10.0.0.10", "10.0.1.3", "Benign", "BENIGN")
+    for k in range(6):
+        _add(12 * 60 + 15 + k, "10.0.0.1", f"10.0.88.{k + 1}", "Malicious", "MALICIOUS")
+
+    obs = list(iter_zeek_conn_lines(lines, sensor_id="s1", routing_domain_id="d3-guard"))
+    gt = {
+        o.observation_id: GroundTruthRecord("d3-guard", o.observation_id, raw, norm, None, idx)
+        for idx, (o, (raw, norm)) in enumerate(zip(obs, specs), start=1)
+    }
+
+    cfg = AnalyticsConfig(
+        window_seconds=60,
+        d3_min_history_windows=4,
+        d3_robust_z_threshold=3.5,
+        d3_zero_mad_min_delta=3,
+    )
+    rep = evaluate_capture(
+        obs,
+        gt,
+        capture_id="d3-guard",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        config=cfg,
+        measure_memory=False,
+    )
+    d3_m = rep.metrics_by_detector[NodeDegreeAnomalyDetector.DETECTOR_ID]
+    # Zero-streak benign delta=1 in test MUST NOT trigger a false positive
+    assert d3_m["fp"] == 0
+    # Genuine delta=6 horizontal scan in test MUST be caught
+    assert d3_m["tp"] >= 1
+    # Eligible subset must NOT hide DEGREE_BELOW_MIN_DELTA_FLOOR as cold-start
+    assert d3_m["eligible_subset_metrics"] is not None
+    assert d3_m["eligible_subset_metrics"]["fp"] == 0
+    assert d3_m["eligible_subset_metrics"]["tn"] >= 1
+    # Genuine scan ranks strictly above all benign windows -> eligible AP == 1.0
+    assert d3_m["eligible_subset_metrics"]["average_precision"] == pytest.approx(1.0)
