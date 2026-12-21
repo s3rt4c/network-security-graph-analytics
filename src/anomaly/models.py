@@ -45,6 +45,7 @@ class DataQualityLimitation(str, Enum):
     MISSING_END_TIME_FALLBACK_START = "MISSING_END_TIME_FALLBACK_START"
     ZERO_MAD_MEAN_AD_FALLBACK = "ZERO_MAD_MEAN_AD_FALLBACK"
     ZERO_MAD_CONSTANT_HISTORY_FALLBACK = "ZERO_MAD_CONSTANT_HISTORY_FALLBACK"
+    ZERO_MAD_SCALE_FLOOR_APPLIED = "ZERO_MAD_SCALE_FLOOR_APPLIED"
     EVIDENCE_TRUNCATED = "EVIDENCE_TRUNCATED"
     STREAM_TRUNCATED_MAX_EVENTS = "STREAM_TRUNCATED_MAX_EVENTS"
 
@@ -68,6 +69,7 @@ class AnomalyReasonCode(str, Enum):
     # D3: Node Degree Anomaly Detector
     COLD_START_NODE_WINDOW_HISTORY = "COLD_START_NODE_WINDOW_HISTORY"
     DEGREE_WITHIN_BASELINE = "DEGREE_WITHIN_BASELINE"
+    DEGREE_BELOW_MIN_DELTA_FLOOR = "DEGREE_BELOW_MIN_DELTA_FLOOR"
     DEGREE_ROBUST_ZSCORE_EXCEEDED = "DEGREE_ROBUST_ZSCORE_EXCEEDED"
     DEGREE_CONSTANT_HISTORY_DELTA_EXCEEDED = "DEGREE_CONSTANT_HISTORY_DELTA_EXCEEDED"
 
@@ -225,6 +227,7 @@ class AnalyticsConfig:
     d3_min_history_windows: int = 6
     d3_robust_z_threshold: float = 3.5
     d3_zero_mad_min_delta: int = 3
+    d3_zero_mad_scale_floor: Optional[float] = None
 
     # B0: Universal Static Baselines
     b0_flow_rate_threshold: int = 50
@@ -263,6 +266,12 @@ class AnalyticsConfig:
         _validate_positive_int(self.d3_min_history_windows, "d3_min_history_windows", minimum=1)
         _validate_finite_float(self.d3_robust_z_threshold, "d3_robust_z_threshold", strictly_positive=True)
         _validate_positive_int(self.d3_zero_mad_min_delta, "d3_zero_mad_min_delta", minimum=1)
+        if self.d3_zero_mad_scale_floor is not None:
+            _validate_finite_float(
+                self.d3_zero_mad_scale_floor,
+                "d3_zero_mad_scale_floor",
+                strictly_positive=True,
+            )
 
         _validate_positive_int(self.b0_flow_rate_threshold, "b0_flow_rate_threshold", minimum=1)
         _validate_positive_int(self.b0_node_degree_threshold, "b0_node_degree_threshold", minimum=1)
@@ -294,11 +303,31 @@ class AnalyticsConfig:
             "d3_min_history_windows": self.d3_min_history_windows,
             "d3_robust_z_threshold": float(self.d3_robust_z_threshold),
             "d3_zero_mad_min_delta": self.d3_zero_mad_min_delta,
+            "d3_zero_mad_scale_floor": (
+                float(self.d3_zero_mad_scale_floor)
+                if self.d3_zero_mad_scale_floor is not None
+                else None
+            ),
             "b0_flow_rate_threshold": self.b0_flow_rate_threshold,
             "b0_node_degree_threshold": self.b0_node_degree_threshold,
             "max_history_windows": self.max_history_windows,
             "max_evidence_ids": self.max_evidence_ids,
         }
+
+    def effective_d3_zero_mad_scale_floor(self) -> float:
+        """Return the active scale floor shared by both zero-MAD D3 fallback branches.
+
+        Always enforces the continuity lower bound ``implied_floor = d3_zero_mad_min_delta /
+        d3_robust_z_threshold`` so neither zero-MAD branch can suffer small-scale score
+        explosion even if a smaller custom floor is supplied. When ``d3_zero_mad_scale_floor``
+        is explicitly configured, returns ``max(d3_zero_mad_scale_floor, implied_floor)``
+        uniformly across both zero-MAD branches so operators can make zero-MAD scoring
+        stricter without ever weakening the continuity floor.
+        """
+        implied_floor = float(self.d3_zero_mad_min_delta) / float(self.d3_robust_z_threshold)
+        if self.d3_zero_mad_scale_floor is not None:
+            return max(float(self.d3_zero_mad_scale_floor), implied_floor)
+        return implied_floor
 
     def config_fingerprint(self) -> str:
         """Compute a deterministic SHA-256 hex digest over canonical sorted JSON of all parameters."""

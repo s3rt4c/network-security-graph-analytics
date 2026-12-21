@@ -461,6 +461,26 @@ def _emit_ground_truth(
         raise TypeError("ground_truth_sink must be a callable, a list, or None")
 
 
+def _default_ctu_routing_domain_id(capture_id: str) -> str:
+    """Derive default CTU routing_domain_id without doubling an existing 'ctu-idseval-6-' prefix.
+
+    Impact note (Phase 6B-1):
+    Because ``routing_domain_id`` feeds ``src_scoped_id``, ``dst_scoped_id``, ``flow_key``, and
+    ``observation_id``, normalizing double-prefixed CTU capture IDs (e.g.,
+    ``ctu-idseval-6-benign-user-traffic-1``) changes derived identities for those captures
+    relative to pre-6B-1 double-prefixed runs. Existing ground-truth manifests on disk are
+    NEVER silently migrated; callers joining against legacy manifests must pass explicit
+    ``routing_domain_id`` or regenerate the manifest explicitly.
+    """
+    cleaned = capture_id.strip()
+    if not cleaned:
+        raise ValueError("capture_id must be a non-empty string")
+    prefix = "ctu-idseval-6-"
+    if cleaned.lower().startswith(prefix):
+        return cleaned
+    return f"{prefix}{cleaned}"
+
+
 class ZeekLabeledConnStream:
     """Dual-format (Zeek ASCII TSV + Zeek JSONL) streaming parser with strict label stripping.
 
@@ -485,7 +505,11 @@ class ZeekLabeledConnStream:
             raise ValueError("capture_id must be a non-empty string")
         self._capture_id = capture_id.strip()
 
-        eff_domain = routing_domain_id if routing_domain_id is not None else f"ctu-idseval-6-{self._capture_id}"
+        eff_domain = (
+            routing_domain_id
+            if routing_domain_id is not None
+            else _default_ctu_routing_domain_id(self._capture_id)
+        )
         eff_sensor = sensor_id if sensor_id is not None else self._capture_id
         eff_prov = source_provenance if source_provenance is not None else f"ctu-idseval-6:{self._capture_id}"
 
@@ -1011,7 +1035,11 @@ def stream_zeek_labeled_conn_file(
     if not isinstance(capture_id, str) or not capture_id.strip():
         raise ValueError("capture_id must be a non-empty string")
     clean_capture = capture_id.strip()
-    eff_domain = routing_domain_id if routing_domain_id is not None else f"ctu-idseval-6-{clean_capture}"
+    eff_domain = (
+        routing_domain_id
+        if routing_domain_id is not None
+        else _default_ctu_routing_domain_id(clean_capture)
+    )
     eff_sensor = sensor_id if sensor_id is not None else clean_capture
     eff_prov = source_provenance if source_provenance is not None else f"ctu-idseval-6:{clean_capture}"
 
