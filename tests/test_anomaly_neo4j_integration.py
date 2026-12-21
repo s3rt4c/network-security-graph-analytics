@@ -19,7 +19,7 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import AuthError, ServiceUnavailable
 
 from src.anomaly.detectors import AnomalyDetectionPipeline
-from src.anomaly.models import AnalyticsConfig
+from src.anomaly.models import ANOMALY_FINDING_SCHEMA_VERSION, AnalyticsConfig, StreamingRunStats
 from src.anomaly.neo4j_adapter import Neo4jFlowObservationReader
 from src.anomaly.replay_adapter import OfflineReplayAdapter
 from src.graph.repository import Neo4jRepository
@@ -90,11 +90,16 @@ def _cleanup_test_entities(driver, obs_ids, scoped_ids, domain_ids, l2_ids=()):
 def _snapshot_graph_counts(driver):
     with driver.session() as session:
         row = session.run(
-            "MATCH (n) WITH count(n) AS nodes "
+            "MATCH (n) WITH count(n) AS nodes, sum(size(keys(n))) AS node_props "
             "OPTIONAL MATCH ()-[r]->() "
-            "RETURN nodes, count(r) AS rels"
+            "RETURN nodes, node_props, count(r) AS rels, sum(size(keys(r))) AS rel_props"
         ).single()
-        return int(row["nodes"]), int(row["rels"])
+        return (
+            int(row["nodes"]),
+            int(row["node_props"] or 0),
+            int(row["rels"]),
+            int(row["rel_props"] or 0),
+        )
 
 
 @pytest.mark.integration
@@ -218,4 +223,115 @@ def test_live_anomaly_neo4j_ignores_v1_communicated_to_edges(live_driver):
             [f"{dom_v1}#10.88.0.1", f"{dom_v1}#10.88.0.2"],
             [dom_v1],
             l2_ids=["02:00:00:aa:66:01", "02:00:00:aa:66:02"],
+        )
+
+
+@pytest.mark.integration
+def test_live_anomaly_neo4j_streaming_anomalous_only_parity_and_zero_mutation(live_driver):
+    """Verify read-only Neo4j streaming matches offline streaming bit-for-bit and causes zero graph mutations."""
+    dom_stream = "phase6b3-stream-dom-a"
+    dom_other = "phase6b3-stream-dom-b"
+
+    lines_a = []
+    # Windows 0..3: steady baseline traffic + 1 rare edge seed
+    for w in range(4):
+        base = 1725300000 + w * 60 + 5
+        for i in range(4):
+            lines_a.append(
+                json.dumps(
+                    {
+                        "ts": f"{base + i}.123456789",
+                        "uid": f"CStrW{w}_{i:02d}",
+                        "id.orig_h": "10.77.0.1",
+                        "id.orig_p": 45000 + w * 10 + i,
+                        "id.resp_h": "10.77.0.2",
+                        "id.resp_p": 443,
+                        "proto": "tcp",
+                        "duration": "0.5",
+                    }
+                )
+            )
+    # Window 4: horizontal fan-out triggering D1, D3, and B0 anomalies
+    w4_base = 1725300000 + 4 * 60 + 5
+    for k in range(6):
+        lines_a.append(
+            json.dumps(
+                {
+                    "ts": f"{w4_base + k}.5",
+                    "uid": f"CStrScan{k:02d}",
+                    "id.orig_h": "10.77.0.1",
+                    "id.orig_p": 46000 + k,
+                    "id.resp_h": f"10.77.9.{k + 1}",
+                    "id.resp_p": 445,
+                    "proto": "tcp",
+                    "duration": "0.25",
+                }
+            )
+        )
+
+    lines_b = [
+        json.dumps(
+            {
+                "ts": "1725300010.0",
+                "uid": "CStrOther01",
+                "id.orig_h": "10.77.0.1",
+                "id.orig_p": 47000,
+                "id.resp_h": "10.77.0.2",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "duration": "0.5",
+            }
+        )
+    ]
+
+    obs_a = list(iter_zeek_conn_lines(lines_a, sensor_id="stream-s1", routing_domain_id=dom_stream))
+    obs_b = list(iter_zeek_conn_lines(lines_b, sensor_id="stream-s1", routing_domain_id=dom_other))
+    repo = Neo4jRepository(live_driver, batch_size=10)
+
+    try:
+        repo.write_zeek_observations(obs_a + obs_b)
+        before_snapshot = _snapshot_graph_counts(live_driver)
+
+        cfg = AnalyticsConfig(
+            window_seconds=60,
+            d1_min_global_history=4,
+            d1_min_source_history=4,
+            d3_min_history_windows=4,
+            d3_zero_mad_min_delta=3,
+            b0_flow_rate_threshold=5,
+            b0_node_degree_threshold=5,
+        )
+        pipeline = AnomalyDetectionPipeline(cfg, include_baselines=True)
+
+        offline_events, _ = OfflineReplayAdapter().adapt(obs_a)
+        offline_stats = StreamingRunStats()
+        offline_stream = list(pipeline.stream(offline_events, anomalous_only=True, stats=offline_stats))
+
+        reader = Neo4jFlowObservationReader(live_driver, batch_size=3)
+        neo4j_events, neo4j_report = reader.read_temporal_events(routing_domain_id=dom_stream)
+        neo4j_stats = StreamingRunStats(ingestion_quality=neo4j_report)
+        neo4j_stream = list(pipeline.stream(neo4j_events, anomalous_only=True, stats=neo4j_stats))
+
+        assert len(neo4j_stream) > 0
+        assert all(f.is_anomalous for f in neo4j_stream)
+        assert all(f.schema_version == ANOMALY_FINDING_SCHEMA_VERSION for f in neo4j_stream)
+        assert all(f.routing_domain_id == dom_stream for f in neo4j_stream)
+        assert [f.to_dict() for f in neo4j_stream] == [f.to_dict() for f in offline_stream]
+        assert neo4j_stats.completed is True
+        assert neo4j_stats.terminated_early is False
+        assert neo4j_stats.events_processed == len(obs_a)
+        assert neo4j_stats.findings_emitted == len(neo4j_stream)
+        assert neo4j_stats.anomalies_by_detector == offline_stats.anomalies_by_detector
+        assert neo4j_stats.evaluated_by_detector == offline_stats.evaluated_by_detector
+
+        # Zero graph mutation (nodes, node properties, relationships, relationship properties)
+        after_snapshot = _snapshot_graph_counts(live_driver)
+        assert after_snapshot == before_snapshot
+    finally:
+        all_obs = obs_a + obs_b
+        _cleanup_test_entities(
+            live_driver,
+            [o.observation_id for o in all_obs],
+            list({o.src_scoped_id for o in all_obs} | {o.dst_scoped_id for o in all_obs}),
+            [dom_stream, dom_other],
         )

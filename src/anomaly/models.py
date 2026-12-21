@@ -13,15 +13,20 @@ strictly on observable network telemetry.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 import hashlib
 import json
 import math
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from src.ingestion.v2_models import format_canonical_decimal
+
+ANOMALY_FINDING_SCHEMA_VERSION = "anomaly.finding.v1"
+STREAMING_RUN_STATS_SCHEMA_VERSION = "anomaly.streaming_stats.v1"
+_HEX_LOWER = frozenset("0123456789abcdef")
 
 
 class TimestampAvailabilityPolicy(str, Enum):
@@ -372,6 +377,150 @@ class AnalyticsConfig:
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
+def _normalize_canonical_float(value: Any, name: str) -> float:
+    fval = _validate_finite_float(value, name)
+    return 0.0 if fval == 0.0 else fval
+
+
+def _canonicalize_json_value(value: Any, path: str) -> Any:
+    """Recursively validate and deep-copy into strictly JSON-serializable finite values."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} cannot contain non-finite float {value!r}")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{path} cannot contain non-finite Decimal {value!r}")
+        return format_canonical_decimal(value)
+    if isinstance(value, Enum):
+        return _canonicalize_json_value(value.value, path)
+    if isinstance(value, dict):
+        result: Dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{path} keys must be strings, got {type(k).__name__}")
+            result[k] = _canonicalize_json_value(v, f"{path}.{k}")
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_json_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+    raise ValueError(f"{path} contains non-JSON-serializable type {type(value).__name__}")
+
+
+def _validate_sha256_hex(value: Any, name: str) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(ch not in _HEX_LOWER for ch in value):
+        raise ValueError(f"{name} must be a 64-character lowercase hex SHA-256 string, got {value!r}")
+    return value
+
+
+def _validate_non_empty_str(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _validate_non_empty_str_sequence(value: Any, name: str) -> Tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
+        raise ValueError(f"{name} must be a tuple or list of non-empty strings, got {type(value).__name__}")
+    items = tuple(value)
+    if any(not isinstance(item, str) or not item.strip() for item in items):
+        raise ValueError(f"{name} must contain only non-empty strings")
+    return items
+
+
+def _validate_window_bounds(window_start: Any, window_end: Any, prefix: str) -> Tuple[Decimal, Decimal]:
+    for ts_name, ts_val in (("window_start", window_start), ("window_end", window_end)):
+        if isinstance(ts_val, bool) or not isinstance(ts_val, Decimal):
+            raise ValueError(f"{prefix}.{ts_name} must be a Decimal, got {type(ts_val).__name__}")
+        if not ts_val.is_finite() or ts_val < 0:
+            raise ValueError(f"{prefix}.{ts_name} must be a finite non-negative Decimal")
+    if window_end < window_start:
+        raise ValueError(f"{prefix}.window_end cannot precede window_start")
+    return window_start, window_end
+
+
+def compute_finding_id(
+    *,
+    schema_version: str = ANOMALY_FINDING_SCHEMA_VERSION,
+    detector_id: str,
+    subject_type: str,
+    subject_id: str,
+    routing_domain_id: str,
+    sensor_id: str,
+    window_start: Decimal,
+    window_end: Decimal,
+    observed_value: float,
+    anomaly_score: float,
+    is_anomalous: bool,
+    reason_code: Any,
+    supporting_observation_ids: Sequence[str],
+    total_supporting_observations: int,
+    data_quality_limitations: Sequence[str],
+    config_fingerprint: str,
+    finding_classification: str = "INVESTIGATIVE_FINDING",
+) -> str:
+    """Compute a deterministic, collision-resistant 64-char SHA-256 finding identifier.
+
+    Binds every canonical contract field (schema version, detector, domain/sensor scope,
+    subject, exact Decimal window bounds, finite numeric outputs, reason code, evidence
+    references, data quality limitations, and config fingerprint) into one canonical JSON
+    payload so identical findings always produce the same ID and any contract mutation
+    produces a distinct ID.
+    """
+    _validate_non_empty_str(schema_version, "schema_version")
+    _validate_non_empty_str(detector_id, "detector_id")
+    _validate_non_empty_str(subject_type, "subject_type")
+    _validate_non_empty_str(subject_id, "subject_id")
+    _validate_non_empty_str(routing_domain_id, "routing_domain_id")
+    _validate_non_empty_str(sensor_id, "sensor_id")
+    _validate_non_empty_str(finding_classification, "finding_classification")
+    _validate_sha256_hex(config_fingerprint, "config_fingerprint")
+    w_start, w_end = _validate_window_bounds(window_start, window_end, "compute_finding_id")
+    obs_val = _normalize_canonical_float(observed_value, "observed_value")
+    score_val = _normalize_canonical_float(anomaly_score, "anomaly_score")
+    if not isinstance(is_anomalous, bool):
+        raise ValueError(f"is_anomalous must be a bool, got {is_anomalous!r}")
+    reason_str = reason_code.value if isinstance(reason_code, Enum) else reason_code
+    _validate_non_empty_str(reason_str, "reason_code")
+    ev_ids = _validate_non_empty_str_sequence(supporting_observation_ids, "supporting_observation_ids")
+    total_obs = _validate_non_negative_int(total_supporting_observations, "total_supporting_observations")
+    if total_obs < len(ev_ids):
+        raise ValueError(
+            f"total_supporting_observations ({total_obs}) cannot be less than "
+            f"len(supporting_observation_ids) ({len(ev_ids)})"
+        )
+    lims = _validate_non_empty_str_sequence(data_quality_limitations, "data_quality_limitations")
+
+    payload = {
+        "schema_version": schema_version,
+        "detector_id": detector_id,
+        "subject_type": subject_type,
+        "subject_id": subject_id,
+        "routing_domain_id": routing_domain_id,
+        "sensor_id": sensor_id,
+        "window_start": format_canonical_decimal(w_start),
+        "window_end": format_canonical_decimal(w_end),
+        "observed_value": obs_val,
+        "anomaly_score": score_val,
+        "is_anomalous": is_anomalous,
+        "reason_code": reason_str,
+        "supporting_observation_ids": list(ev_ids),
+        "total_supporting_observations": total_obs,
+        "data_quality_limitations": list(lims),
+        "config_fingerprint": config_fingerprint,
+        "finding_classification": finding_classification,
+    }
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True)
 class AnomalyFinding:
     """Immutable, explainable investigative finding produced by a detector or baseline."""
@@ -387,16 +536,109 @@ class AnomalyFinding:
     historical_reference: Dict[str, Any]
     anomaly_score: float
     is_anomalous: bool
-    reason_code: str
+    reason_code: Any
     supporting_observation_ids: Tuple[str, ...]
     total_supporting_observations: int
     data_quality_limitations: Tuple[str, ...]
     config_fingerprint: str
     finding_classification: str = "INVESTIGATIVE_FINDING"
+    schema_version: str = ANOMALY_FINDING_SCHEMA_VERSION
+    finding_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.schema_version != ANOMALY_FINDING_SCHEMA_VERSION:
+            raise ValueError(
+                f"AnomalyFinding.schema_version must be {ANOMALY_FINDING_SCHEMA_VERSION!r}, "
+                f"got {self.schema_version!r}"
+            )
+        for field_name in (
+            "detector_id",
+            "subject_type",
+            "subject_id",
+            "routing_domain_id",
+            "sensor_id",
+            "finding_classification",
+        ):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"AnomalyFinding.{field_name} must be a non-empty string")
+
+        _validate_sha256_hex(self.config_fingerprint, "AnomalyFinding.config_fingerprint")
+
+        for ts_name in ("window_start", "window_end"):
+            ts_val = getattr(self, ts_name)
+            if isinstance(ts_val, bool) or not isinstance(ts_val, Decimal):
+                raise ValueError(f"AnomalyFinding.{ts_name} must be a Decimal, got {type(ts_val).__name__}")
+            if not ts_val.is_finite() or ts_val < 0:
+                raise ValueError(f"AnomalyFinding.{ts_name} must be a finite non-negative Decimal")
+        if self.window_end < self.window_start:
+            raise ValueError("AnomalyFinding.window_end cannot precede window_start")
+
+        obs_val = _normalize_canonical_float(self.observed_value, "AnomalyFinding.observed_value")
+        score_val = _normalize_canonical_float(self.anomaly_score, "AnomalyFinding.anomaly_score")
+        object.__setattr__(self, "observed_value", obs_val)
+        object.__setattr__(self, "anomaly_score", score_val)
+
+        if not isinstance(self.is_anomalous, bool):
+            raise ValueError(f"AnomalyFinding.is_anomalous must be a bool, got {self.is_anomalous!r}")
+
+        reason_val = self.reason_code.value if isinstance(self.reason_code, Enum) else self.reason_code
+        if not isinstance(reason_val, str) or not reason_val.strip():
+            raise ValueError(f"AnomalyFinding.reason_code must be a non-empty string or Enum, got {self.reason_code!r}")
+
+        if not isinstance(self.historical_reference, dict):
+            raise ValueError("AnomalyFinding.historical_reference must be a dict")
+        canonical_hr = _canonicalize_json_value(self.historical_reference, "AnomalyFinding.historical_reference")
+        object.__setattr__(self, "historical_reference", canonical_hr)
+
+        if (
+            not isinstance(self.supporting_observation_ids, tuple)
+            or any(not isinstance(item, str) or not item.strip() for item in self.supporting_observation_ids)
+        ):
+            raise ValueError("AnomalyFinding.supporting_observation_ids must be a tuple of non-empty strings")
+
+        _validate_non_negative_int(
+            self.total_supporting_observations,
+            "AnomalyFinding.total_supporting_observations",
+        )
+        if self.total_supporting_observations < len(self.supporting_observation_ids):
+            raise ValueError(
+                f"AnomalyFinding.total_supporting_observations ({self.total_supporting_observations}) "
+                f"cannot be less than len(supporting_observation_ids) ({len(self.supporting_observation_ids)})"
+            )
+
+        if (
+            not isinstance(self.data_quality_limitations, tuple)
+            or any(not isinstance(item, str) or not item.strip() for item in self.data_quality_limitations)
+        ):
+            raise ValueError("AnomalyFinding.data_quality_limitations must be a tuple of non-empty strings")
+
+        computed_id = compute_finding_id(
+            schema_version=self.schema_version,
+            detector_id=self.detector_id,
+            subject_type=self.subject_type,
+            subject_id=self.subject_id,
+            routing_domain_id=self.routing_domain_id,
+            sensor_id=self.sensor_id,
+            window_start=self.window_start,
+            window_end=self.window_end,
+            observed_value=obs_val,
+            anomaly_score=score_val,
+            is_anomalous=self.is_anomalous,
+            reason_code=self.reason_code,
+            supporting_observation_ids=self.supporting_observation_ids,
+            total_supporting_observations=self.total_supporting_observations,
+            data_quality_limitations=self.data_quality_limitations,
+            config_fingerprint=self.config_fingerprint,
+            finding_classification=self.finding_classification,
+        )
+        object.__setattr__(self, "finding_id", computed_id)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the finding to a deterministic JSON-compatible dictionary."""
         return {
+            "schema_version": self.schema_version,
+            "finding_id": self.finding_id,
             "detector_id": self.detector_id,
             "subject_type": self.subject_type,
             "subject_id": self.subject_id,
@@ -405,7 +647,7 @@ class AnomalyFinding:
             "window_start": format_canonical_decimal(self.window_start),
             "window_end": format_canonical_decimal(self.window_end),
             "observed_value": self.observed_value,
-            "historical_reference": dict(self.historical_reference),
+            "historical_reference": copy.deepcopy(self.historical_reference),
             "anomaly_score": self.anomaly_score,
             "is_anomalous": self.is_anomalous,
             "reason_code": self.reason_code.value if isinstance(self.reason_code, Enum) else str(self.reason_code),
@@ -430,3 +672,85 @@ class IngestionQualityReport:
     routing_domains: Tuple[str, ...]
     sensor_ids: Tuple[str, ...]
     truncated_by_max_events: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize ingestion quality metrics to a deterministic JSON-compatible dict."""
+        return {
+            "total_input": self.total_input,
+            "accepted": self.accepted,
+            "excluded_missing_start_ts": self.excluded_missing_start_ts,
+            "excluded_missing_end_ts": self.excluded_missing_end_ts,
+            "excluded_invalid_timestamp": self.excluded_invalid_timestamp,
+            "fallback_to_start_ts_count": self.fallback_to_start_ts_count,
+            "routing_domains": list(self.routing_domains),
+            "sensor_ids": list(self.sensor_ids),
+            "truncated_by_max_events": self.truncated_by_max_events,
+        }
+
+
+@dataclass
+class StreamingRunStats:
+    """Mutable audit summary updated incrementally during ``AnomalyDetectionPipeline.stream``.
+
+    Tracks run completion, early generator closure (``CLOSED_EARLY``), exceptions (``ERROR``),
+    and ``max_events`` truncation (``TRUNCATED_MAX_EVENTS``) accurately so downstream consumers
+    (including future Phase 7 read-only tools) never mistake an incomplete stream for a full run.
+
+    Note: under ``anomalous_only=True``, ``data_quality_limitations`` captures all input event
+    limitations, ``STREAM_TRUNCATED_MAX_EVENTS`` (if truncated), and limitations attached to
+    yielded anomalous findings; limitations on skipped non-anomalous findings are not materialized.
+    """
+
+    schema_version: str = STREAMING_RUN_STATS_SCHEMA_VERSION
+    config_fingerprint: str = ""
+    d2_score_mode: str = D2ScoreMode.RAW_SURPRISAL.value
+    d2_address_scope_policy: str = AddressScopePolicy.INCLUDE_ALL.value
+    anomalous_only: bool = True
+    include_baselines: bool = False
+    events_processed: int = 0
+    findings_evaluated: int = 0
+    findings_emitted: int = 0
+    evaluated_by_detector: Dict[str, int] = field(default_factory=dict)
+    anomalies_by_detector: Dict[str, int] = field(default_factory=dict)
+    cold_start_by_detector: Dict[str, int] = field(default_factory=dict)
+    suppressed_by_detector: Dict[str, int] = field(default_factory=dict)
+    routing_domains: Set[str] = field(default_factory=set)
+    sensor_ids: Set[str] = field(default_factory=set)
+    data_quality_limitations: Set[str] = field(default_factory=set)
+    completed: bool = False
+    terminated_early: bool = False
+    truncated_by_max_events: bool = False
+    termination_reason: str = "NOT_STARTED"
+    error_type: Optional[str] = None
+    error_message: Optional[str] = None
+    ingestion_quality: Optional[IngestionQualityReport] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize streaming run statistics to a deterministic JSON-compatible dict."""
+        return {
+            "schema_version": self.schema_version,
+            "config_fingerprint": self.config_fingerprint,
+            "d2_score_mode": self.d2_score_mode,
+            "d2_address_scope_policy": self.d2_address_scope_policy,
+            "anomalous_only": self.anomalous_only,
+            "include_baselines": self.include_baselines,
+            "events_processed": self.events_processed,
+            "findings_evaluated": self.findings_evaluated,
+            "findings_emitted": self.findings_emitted,
+            "evaluated_by_detector": dict(sorted(self.evaluated_by_detector.items())),
+            "anomalies_by_detector": dict(sorted(self.anomalies_by_detector.items())),
+            "cold_start_by_detector": dict(sorted(self.cold_start_by_detector.items())),
+            "suppressed_by_detector": dict(sorted(self.suppressed_by_detector.items())),
+            "routing_domains": sorted(self.routing_domains),
+            "sensor_ids": sorted(self.sensor_ids),
+            "data_quality_limitations": sorted(self.data_quality_limitations),
+            "completed": self.completed,
+            "terminated_early": self.terminated_early,
+            "truncated_by_max_events": self.truncated_by_max_events,
+            "termination_reason": self.termination_reason,
+            "error_type": self.error_type,
+            "error_message": self.error_message,
+            "ingestion_quality": (
+                self.ingestion_quality.to_dict() if self.ingestion_quality is not None else None
+            ),
+        }

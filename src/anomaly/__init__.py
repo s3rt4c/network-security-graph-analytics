@@ -54,6 +54,8 @@ from src.anomaly.evaluation import (
     select_threshold_on_validation,
 )
 from src.anomaly.models import (
+    ANOMALY_FINDING_SCHEMA_VERSION,
+    STREAMING_RUN_STATS_SCHEMA_VERSION,
     AddressScopePolicy,
     AnalyticsConfig,
     AnomalyFinding,
@@ -63,8 +65,10 @@ from src.anomaly.models import (
     Direction,
     EdgeIdentityMode,
     IngestionQualityReport,
+    StreamingRunStats,
     TemporalFlowEvent,
     TimestampAvailabilityPolicy,
+    compute_finding_id,
 )
 from src.anomaly.neo4j_adapter import Neo4jFlowObservationReader
 from src.anomaly.replay_adapter import OfflineReplayAdapter
@@ -80,6 +84,7 @@ from src.anomaly.temporal import (
 )
 
 __all__ = [
+    "ANOMALY_FINDING_SCHEMA_VERSION",
     "AddressScopePolicy",
     "AnalyticsConfig",
     "AnomalyDetectionPipeline",
@@ -109,10 +114,12 @@ __all__ = [
     "OfflineReplayAdapter",
     "PipelineResult",
     "RareConnectionDetector",
+    "STREAMING_RUN_STATS_SCHEMA_VERSION",
     "SplitPlan",
     "StaticFlowRateBaseline",
     "StaticNodeDegreeBaseline",
     "StaticPerFlowBurstBaseline",
+    "StreamingRunStats",
     "TemporalFlowEvent",
     "TimestampAvailabilityPolicy",
     "ZeekLabeledConnStream",
@@ -122,6 +129,7 @@ __all__ = [
     "build_source_window_ground_truth",
     "classify_address_scope",
     "compute_average_precision",
+    "compute_finding_id",
     "compute_window_bounds",
     "evaluate_capture",
     "event_sort_key",
