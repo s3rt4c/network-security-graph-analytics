@@ -242,6 +242,11 @@ def _validate_finite_float(value: Any, name: str) -> float:
     return fval
 
 
+def _positive_fallback_threshold(default_threshold: float) -> float:
+    """Ensure fallback thresholds remain strictly positive so score==0.0 never triggers an alert storm."""
+    return default_threshold if default_threshold > 0.0 else math.nextafter(0.0, math.inf)
+
+
 def _validate_optional_fpr_budget(value: Optional[float], name: str) -> Optional[float]:
     if value is None:
         return None
@@ -346,6 +351,7 @@ def select_threshold_on_validation(
     satisfies ``max_validation_fpr`` (or ``default_threshold`` itself violates ``max_validation_fpr``).
     """
     def_t = _validate_finite_float(default_threshold, "default_threshold")
+    safe_def_t = _positive_fallback_threshold(def_t)
     budget = _validate_optional_fpr_budget(max_validation_fpr, "max_validation_fpr")
     parsed_items: List[Tuple[float, bool]] = [
         (_validate_finite_float(score, "validation score"), bool(is_pos))
@@ -356,13 +362,13 @@ def select_threshold_on_validation(
 
     if total_pos == 0 or total_neg == 0:
         return (
-            def_t,
+            safe_def_t,
             "FALLBACK_DEFAULT_SINGLE_OR_EMPTY_VALIDATION",
             {
                 "validation_positives": total_pos,
                 "validation_negatives": total_neg,
                 "default_threshold": def_t,
-                "selected_threshold": def_t,
+                "selected_threshold": safe_def_t,
                 "max_validation_fpr": budget,
                 "fpr_budget_applied": budget is not None,
                 "fpr_budget_satisfied": None,
@@ -461,25 +467,28 @@ def select_threshold_on_validation(
                     "validation_fpr": q_fpr,
                 },
             )
-        def_prec = (def_tp / float(def_tp + def_fp)) if (def_tp + def_fp) > 0 else 0.0
-        def_rec = def_tp / float(total_pos)
-        def_f1 = (2.0 * def_prec * def_rec / (def_prec + def_rec)) if (def_prec + def_rec) > 0.0 else 0.0
+        safe_tp = sum(1 for s, p in parsed_items if p and s >= safe_def_t)
+        safe_fp = sum(1 for s, p in parsed_items if (not p) and s >= safe_def_t)
+        safe_fpr = safe_fp / float(total_neg)
+        safe_prec = (safe_tp / float(safe_tp + safe_fp)) if (safe_tp + safe_fp) > 0 else 0.0
+        safe_rec = safe_tp / float(total_pos)
+        safe_f1 = (2.0 * safe_prec * safe_rec / (safe_prec + safe_rec)) if (safe_prec + safe_rec) > 0.0 else 0.0
         return (
-            def_t,
+            safe_def_t,
             "FALLBACK_DEFAULT_ZERO_TP_ON_VALIDATION",
             {
                 "validation_positives": total_pos,
                 "validation_negatives": total_neg,
                 "default_threshold": def_t,
-                "selected_threshold": def_t,
+                "selected_threshold": safe_def_t,
                 "max_validation_fpr": budget,
                 "fpr_budget_applied": budget is not None,
-                "fpr_budget_satisfied": (def_fpr <= budget) if budget is not None else None,
+                "fpr_budget_satisfied": (safe_fpr <= budget) if budget is not None else None,
                 "validation_fpr_is_in_sample_only": True,
-                "validation_f1": def_f1,
-                "validation_precision": def_prec,
-                "validation_recall": def_rec,
-                "validation_fpr": def_fpr,
+                "validation_f1": safe_f1,
+                "validation_precision": safe_prec,
+                "validation_recall": safe_rec,
+                "validation_fpr": safe_fpr,
             },
         )
 
@@ -519,6 +528,7 @@ def select_threshold_on_benign_calibration(
     and does NOT guarantee test or production FPR.
     """
     def_t = _validate_finite_float(default_threshold, "default_threshold")
+    safe_def_t = _positive_fallback_threshold(def_t)
     budget = _validate_optional_fpr_budget(max_calibration_fpr, "max_calibration_fpr")
     if budget is None:
         raise ValueError("max_calibration_fpr must be a finite float in [0.0, 1.0], got None")
@@ -528,22 +538,22 @@ def select_threshold_on_benign_calibration(
     parsed_scores = [_validate_finite_float(s, "benign_scores element") for s in benign_scores]
     n_samples = len(parsed_scores)
     if n_samples < min_calibration_samples:
-        def_fp = sum(1 for s in parsed_scores if s >= def_t)
-        def_fpr = (def_fp / float(n_samples)) if n_samples > 0 else None
+        safe_fp = sum(1 for s in parsed_scores if s >= safe_def_t)
+        safe_fpr = (safe_fp / float(n_samples)) if n_samples > 0 else None
         return (
-            def_t,
+            safe_def_t,
             "FALLBACK_DEFAULT_INSUFFICIENT_CALIBRATION_SAMPLES",
             {
                 "calibration_samples": n_samples,
                 "min_calibration_samples": min_calibration_samples,
                 "default_threshold": def_t,
-                "selected_threshold": def_t,
+                "selected_threshold": safe_def_t,
                 "max_calibration_fpr": budget,
                 "fpr_budget_applied": True,
-                "fpr_budget_satisfied": (def_fpr <= budget) if def_fpr is not None else None,
+                "fpr_budget_satisfied": (safe_fpr <= budget) if safe_fpr is not None else None,
                 "validation_fpr_is_in_sample_only": True,
-                "calibration_fp": def_fp,
-                "calibration_fpr": def_fpr,
+                "calibration_fp": safe_fp,
+                "calibration_fpr": safe_fpr,
             },
         )
 
@@ -716,6 +726,12 @@ def plan_chronological_split(
                 next_candidates = [w for w in unique_ws if w > cand_cal]
                 if next_candidates:
                     cand_test = next_candidates[0]
+                else:
+                    # Skewed event distribution landed both cutoffs in the final window:
+                    # keep strict window-boundary alignment (never split mid-window) and
+                    # fall back cleanly to a 2-way split with an explicit limitation.
+                    cand_cal = cand_test
+                    limitations.append("EMPTY_BENIGN_CALIBRATION_SPLIT_FALLBACK_DEFAULT")
             val_start = cand_cal
             test_start = cand_test
         else:
@@ -791,6 +807,13 @@ def plan_chronological_split(
     if protocol in (CaptureEvalProtocol.CHRONOLOGICAL_SPLIT, CaptureEvalProtocol.ACTIVE_PHASE_PLUS_BENIGN_TAIL):
         if val_counts.get("BENIGN", 0) == 0 or val_counts.get("MALICIOUS", 0) == 0:
             limitations.append("VALIDATION_SINGLE_CLASS_FALLBACK_DEFAULT_THRESHOLD")
+    elif (
+        protocol == CaptureEvalProtocol.BENIGN_ONLY_FPR
+        and benign_calibration_frac > 0.0
+        and val_counts.get("BENIGN", 0) == 0
+        and "INSUFFICIENT_WINDOWS_FOR_BENIGN_CALIBRATION_SPLIT" not in limitations
+    ):
+        limitations.append("EMPTY_BENIGN_CALIBRATION_SPLIT_FALLBACK_DEFAULT")
 
     test_counts = counts.get("test", {})
     test_labeled = test_counts.get("BENIGN", 0) + test_counts.get("MALICIOUS", 0)

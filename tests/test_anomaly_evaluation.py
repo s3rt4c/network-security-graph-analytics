@@ -619,7 +619,7 @@ def test_select_threshold_on_validation_fpr_budget_quantile_fallback_ties_and_sm
         with pytest.raises(ValueError):
             select_threshold_on_validation(val_imbal, default_threshold=bad_score, max_validation_fpr=0.01)
 
-    # 6. Zero default_threshold with all-zero scores must NEVER return threshold=0.0 with fabricated 0 FP
+    # 6. Zero/negative default_threshold must NEVER leak through ANY fallback branch (positive threshold guarantee)
     val_all_zero = [(0.0, True)] * 5 + [(0.0, False)] * 95
     t_zero, s_zero, d_zero = select_threshold_on_validation(
         val_all_zero, default_threshold=0.0, max_validation_fpr=0.01
@@ -629,6 +629,24 @@ def test_select_threshold_on_validation_fpr_budget_quantile_fallback_ties_and_sm
     assert d_zero["validation_fpr"] == 0.0
     assert d_zero["validation_recall"] == 0.0
     assert d_zero["fpr_budget_satisfied"] is True
+
+    # Single-class, empty, and unconstrained zero-TP fallbacks with default_threshold <= 0.0
+    for bad_def in (0.0, -2.5):
+        for empty_or_single in ([], [(1.0, True)], [(1.0, False)]):
+            t_sc, s_sc, d_sc = select_threshold_on_validation(
+                empty_or_single, default_threshold=bad_def, max_validation_fpr=0.01
+            )
+            assert s_sc == "FALLBACK_DEFAULT_SINGLE_OR_EMPTY_VALIDATION"
+            assert t_sc > 0.0
+            assert d_sc["selected_threshold"] == t_sc
+            assert d_sc["default_threshold"] == bad_def
+        t_uncon_z, s_uncon_z, d_uncon_z = select_threshold_on_validation(
+            val_all_zero, default_threshold=bad_def, max_validation_fpr=None
+        )
+        assert s_uncon_z == "FALLBACK_DEFAULT_ZERO_TP_ON_VALIDATION"
+        assert t_uncon_z > 0.0
+        assert d_uncon_z["validation_fpr"] == 0.0
+        assert d_uncon_z["validation_recall"] == 0.0
 
 
 def test_select_threshold_on_benign_calibration_ties_small_samples_and_zero_test_leakage():
@@ -688,6 +706,17 @@ def test_select_threshold_on_benign_calibration_ties_small_samples_and_zero_test
     assert d_zcal["calibration_fp"] == 0
     assert d_zcal["calibration_fpr"] == 0.0
 
+    # Empty / insufficient-sample benign calibration fallback with default_threshold <= 0.0 must stay > 0.0
+    for bad_def in (0.0, -1.5):
+        for small_scores in ([], [0.0, 0.0, 0.0]):
+            t_ins_z, s_ins_z, d_ins_z = select_threshold_on_benign_calibration(
+                small_scores, default_threshold=bad_def, max_calibration_fpr=0.01, min_calibration_samples=20
+            )
+            assert s_ins_z == "FALLBACK_DEFAULT_INSUFFICIENT_CALIBRATION_SAMPLES"
+            assert t_ins_z > 0.0
+            assert d_ins_z["selected_threshold"] == t_ins_z
+            assert d_ins_z["calibration_fp"] == 0
+
     # 2c. 2-window BENIGN_ONLY_FPR with benign_calibration_frac > 0 degrades cleanly to 2-way split
     #     instead of starving baseline to 0 events
     two_win_lines = [
@@ -723,6 +752,52 @@ def test_select_threshold_on_benign_calibration_ties_small_samples_and_zero_test
     assert "INSUFFICIENT_WINDOWS_FOR_BENIGN_CALIBRATION_SPLIT" in tw_plan.limitations
     assert tw_plan.split_event_counts["baseline"]["total"] == 10
     assert tw_plan.split_event_counts["test"]["total"] == 10
+
+    # 2c-bis. >=3 unique windows with heavily skewed event counts (1 in W0, 1 in W1, 100 in W2):
+    #         window-boundary alignment cannot split W2, so calibration slice is empty -> explicit limitation
+    #         and safe fallback to default_threshold without breaking window alignment.
+    skewed_lines = [
+        json.dumps({"ts": "5.0", "uid": "SKW0", "id.orig_h": "10.0.0.1", "id.orig_p": 40000, "id.resp_h": "10.0.1.1", "id.resp_p": 443, "proto": "tcp", "duration": "0.1"}),
+        json.dumps({"ts": "65.0", "uid": "SKW1", "id.orig_h": "10.0.0.1", "id.orig_p": 40001, "id.resp_h": "10.0.1.1", "id.resp_p": 443, "proto": "tcp", "duration": "0.1"}),
+    ] + [
+        json.dumps(
+            {
+                "ts": f"{120 + (i % 50)}.{(i // 50)}",
+                "uid": f"SKW2_{i:03d}",
+                "id.orig_h": "10.0.0.1",
+                "id.orig_p": 41000 + i,
+                "id.resp_h": "10.0.1.2",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "duration": "0.1",
+            }
+        )
+        for i in range(100)
+    ]
+    sk_obs = list(iter_zeek_conn_lines(skewed_lines, sensor_id="s1", routing_domain_id="skw"))
+    sk_gt = {
+        o.observation_id: GroundTruthRecord("skw", o.observation_id, "Benign", "BENIGN", None, idx)
+        for idx, o in enumerate(sk_obs, 1)
+    }
+    sk_rep = evaluate_capture(
+        sk_obs,
+        sk_gt,
+        capture_id="skw",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60),
+        baseline_frac=0.4,
+        benign_calibration_frac=0.25,
+        min_benign_calibration_samples=10,
+        max_validation_fpr=0.01,
+        measure_memory=False,
+    )
+    assert "EMPTY_BENIGN_CALIBRATION_SPLIT_FALLBACK_DEFAULT" in sk_rep.split_plan["limitations"]
+    assert sk_rep.split_plan["split_event_counts"]["baseline"]["total"] == 2
+    assert sk_rep.split_plan["split_event_counts"].get("validation", {}).get("total", 0) == 0
+    assert sk_rep.split_plan["split_event_counts"]["test"]["total"] == 100
+    for det_id, det_m in sk_rep.metrics_by_detector.items():
+        assert det_m["threshold_selection_status"] == "FALLBACK_DEFAULT_INSUFFICIENT_CALIBRATION_SAMPLES"
+        assert det_m["threshold_used"] > 0.0
 
     # 2d. evaluate_capture fails closed if benign_calibration_frac > 0 with max_validation_fpr=None
     with pytest.raises(ValueError, match="max_validation_fpr"):
