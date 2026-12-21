@@ -21,8 +21,10 @@ from src.anomaly.detectors import (
     StaticNodeDegreeBaseline,
 )
 from src.anomaly.models import (
+    AddressScopePolicy,
     AnalyticsConfig,
     AnomalyReasonCode,
+    D2ScoreMode,
     DataQualityLimitation,
     EdgeIdentityMode,
     TemporalFlowEvent,
@@ -757,3 +759,149 @@ def test_d3_custom_zero_mad_scale_floor_consistency_across_both_branches():
         assert f_def.is_anomalous is True
         assert f_exp.is_anomalous is True
         assert f_def.reason_code == f_exp.reason_code
+
+
+def test_d2_excess_surprisal_mode_and_diagnostics():
+    """Verify EXCESS_SURPRISAL computes max(0.0, raw_surprisal - log2(K_s)) while RAW remains default."""
+    cfg_raw = AnalyticsConfig(
+        d2_min_global_history=4,
+        d2_min_source_support=10,
+        d2_min_distinct_destinations=2,
+        d2_laplace_alpha=0.5,
+        d2_surprisal_threshold=2.0,
+        d2_score_mode=D2ScoreMode.RAW_SURPRISAL,
+    )
+    cfg_ex = AnalyticsConfig(
+        d2_min_global_history=4,
+        d2_min_source_support=10,
+        d2_min_distinct_destinations=2,
+        d2_laplace_alpha=0.5,
+        d2_surprisal_threshold=2.0,
+        d2_score_mode=D2ScoreMode.EXCESS_SURPRISAL,
+    )
+    det_raw = RareConnectionDetector(cfg_raw)
+    det_ex = RareConnectionDetector(cfg_ex)
+
+    # Seed 4 destinations: B (10x), C (1x), D (1x), E (1x) -> N=13, K=4, log2(4)=2.0
+    events = [_make_event(f"B{i}", str(1000 + i), src_ip="10.0.0.1", dst_ip="10.0.0.2") for i in range(10)]
+    events.append(_make_event("C0", "1010", src_ip="10.0.0.1", dst_ip="10.0.0.3"))
+    events.append(_make_event("D0", "1011", src_ip="10.0.0.1", dst_ip="10.0.0.4"))
+    events.append(_make_event("E0", "1012", src_ip="10.0.0.1", dst_ip="10.0.0.5"))
+    # Probe rare edge C again (edge_prior=1, src_prior=13, K=4 -> p_hat=1.5/15=0.1, raw=3.3219, excess=1.3219)
+    probe_rare = _make_event("C1", "1013", src_ip="10.0.0.1", dst_ip="10.0.0.3")
+    # Probe common edge B again -> raw < log2(4) -> excess clamped to +0.0
+    probe_common = _make_event("B_common", "1014", src_ip="10.0.0.1", dst_ip="10.0.0.2")
+
+    for ev in events:
+        det_raw.score_and_update(ev)
+        det_ex.score_and_update(ev)
+
+    f_raw = det_raw.score_and_update(probe_rare)
+    f_ex = det_ex.score_and_update(probe_rare)
+    expected_raw = -math.log2(1.5 / 15.0)
+    expected_ex = expected_raw - math.log2(4.0)
+
+    assert f_raw.anomaly_score == pytest.approx(expected_raw, rel=1e-12)
+    assert f_raw.is_anomalous is True
+    assert f_raw.historical_reference["excess_surprisal"] == pytest.approx(expected_ex, rel=1e-12)
+    assert f_raw.historical_reference["score_mode"] == "RAW_SURPRISAL"
+
+    assert f_ex.anomaly_score == pytest.approx(expected_ex, rel=1e-12)
+    assert f_ex.is_anomalous is False  # 1.3219 < 2.0
+    assert f_ex.historical_reference["raw_surprisal"] == pytest.approx(expected_raw, rel=1e-12)
+    assert f_ex.historical_reference["score_mode"] == "EXCESS_SURPRISAL"
+
+    f_ex_common = det_ex.score_and_update(probe_common)
+    assert f_ex_common.anomaly_score == 0.0
+    assert math.copysign(1.0, f_ex_common.anomaly_score) == 1.0
+
+    # Exact uniform distribution across K=3 destinations (edge_prior=3, src_prior=9) must yield
+    # exact 0.0 in EXCESS_SURPRISAL mode (zero ~2.22e-16 floating-point rounding dust).
+    det_unif = RareConnectionDetector(
+        AnalyticsConfig(
+            d2_min_global_history=1,
+            d2_min_source_support=1,
+            d2_min_distinct_destinations=2,
+            d2_laplace_alpha=0.5,
+            d2_score_mode=D2ScoreMode.EXCESS_SURPRISAL,
+        )
+    )
+    ts = 2000
+    for r in range(3):
+        for dst in ("10.0.0.2", "10.0.0.3", "10.0.0.4"):
+            ts += 1
+            det_unif.score_and_update(_make_event(f"U_{r}_{dst}", str(ts), src_ip="10.0.0.1", dst_ip=dst))
+    f_unif = det_unif.score_and_update(_make_event("U_PROBE", str(ts + 1), src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    assert f_unif.anomaly_score == 0.0
+    assert f_unif.historical_reference["excess_surprisal"] == 0.0
+
+
+def test_d2_address_scope_policy_suppression_isolation_and_monotonic_guard():
+    """Opt-in D2 scope policy suppresses non-unicast chatter cleanly without affecting D1, D3, or B0."""
+    cfg_all = AnalyticsConfig(
+        window_seconds=60,
+        d1_min_global_history=2,
+        d1_min_source_history=2,
+        d2_min_global_history=4,
+        d2_min_source_support=4,
+        d2_min_distinct_destinations=2,
+        d2_surprisal_threshold=2.0,
+        d3_min_history_windows=2,
+        d2_address_scope_policy=AddressScopePolicy.INCLUDE_ALL,
+    )
+    cfg_mcast = AnalyticsConfig(
+        window_seconds=60,
+        d1_min_global_history=2,
+        d1_min_source_history=2,
+        d2_min_global_history=4,
+        d2_min_source_support=4,
+        d2_min_distinct_destinations=2,
+        d2_surprisal_threshold=2.0,
+        d3_min_history_windows=2,
+        d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST,
+    )
+    events = [
+        _make_event("U0", "100", src_ip="10.0.0.1", dst_ip="10.0.0.2"),
+        _make_event("U1", "101", src_ip="10.0.0.1", dst_ip="10.0.0.2"),
+        _make_event("U2", "102", src_ip="10.0.0.1", dst_ip="10.0.0.2"),
+        _make_event("U3", "103", src_ip="10.0.0.1", dst_ip="10.0.0.2"),
+        _make_event("M0", "104", src_ip="10.0.0.1", dst_ip="224.0.0.252", proto="udp", dst_port=5355),
+        _make_event("M1", "105", src_ip="10.0.0.1", dst_ip="224.0.0.252", proto="udp", dst_port=5355),
+        _make_event("LL0", "106", src_ip="fe80::1", dst_ip="fe80::2", proto="udp", dst_port=547),
+        _make_event("U4", "107", src_ip="10.0.0.1", dst_ip="10.0.0.3"),
+        _make_event("U5", "108", src_ip="10.0.0.1", dst_ip="10.0.0.3"),
+    ]
+
+    res_all = AnomalyDetectionPipeline(cfg_all, include_baselines=True).run(events)
+    res_mcast = AnomalyDetectionPipeline(cfg_mcast, include_baselines=True).run(events)
+
+    # D1, D3, B0 MUST be 100% invariant to d2_address_scope_policy (ignoring config_fingerprint)
+    for det_id in (
+        NewConnectionDetector.DETECTOR_ID,
+        NodeDegreeAnomalyDetector.DETECTOR_ID,
+        StaticFlowRateBaseline.DETECTOR_ID,
+        StaticNodeDegreeBaseline.DETECTOR_ID,
+    ):
+        a = [{k: v for k, v in f.to_dict().items() if k != "config_fingerprint"} for f in res_all.findings_by_detector[det_id]]
+        b = [{k: v for k, v in f.to_dict().items() if k != "config_fingerprint"} for f in res_mcast.findings_by_detector[det_id]]
+        assert a == b
+
+    # D2 under INCLUDE_ALL scores M1 (224.0.0.252); under SUPPRESS_LINK_LOCAL_MULTICAST suppresses M0 & M1
+    d2_all = res_all.findings_by_detector[RareConnectionDetector.DETECTOR_ID]
+    d2_mcast = res_mcast.findings_by_detector[RareConnectionDetector.DETECTOR_ID]
+    assert d2_all[5].reason_code == AnomalyReasonCode.RARE_DIRECTED_EDGE
+    assert d2_mcast[4].reason_code == AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED
+    assert d2_mcast[5].reason_code == AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED
+    assert d2_mcast[5].anomaly_score == 0.0
+    assert d2_mcast[5].is_anomalous is False
+    assert d2_mcast[5].historical_reference["scope_suppressed"] is True
+    # Link-local unicast (fe80::1 -> fe80::2) is NOT suppressed under SUPPRESS_LINK_LOCAL_MULTICAST
+    assert d2_mcast[6].reason_code == AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1
+    # Suppressed multicast did not pollute 10.0.0.1's unicast counts (src_prior for U4 is 4, not 6)
+    assert d2_mcast[7].historical_reference["src_prior_events"] == 4
+
+    # Out-of-order availability_time after a suppressed event MUST still fail closed!
+    det_ooo = RareConnectionDetector(cfg_mcast)
+    det_ooo.score_and_update(_make_event("M_OK", "200", src_ip="10.0.0.1", dst_ip="224.0.0.252", proto="udp"))
+    with pytest.raises(ValueError, match="out-of-order"):
+        det_ooo.score_and_update(_make_event("M_OLD", "150", src_ip="10.0.0.1", dst_ip="10.0.0.2"))

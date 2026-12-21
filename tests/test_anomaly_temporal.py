@@ -32,7 +32,9 @@ from src.anomaly.dataset import (
     write_ground_truth_manifest,
 )
 from src.anomaly.models import (
+    AddressScopePolicy,
     AnalyticsConfig,
+    D2ScoreMode,
     DataQualityLimitation,
     EdgeIdentityMode,
     TemporalFlowEvent,
@@ -45,9 +47,12 @@ from src.anomaly.neo4j_adapter import (
 from src.anomaly.replay_adapter import OfflineReplayAdapter
 from src.anomaly.temporal import (
     build_edge_subject_id,
+    classify_address_scope,
     compute_window_bounds,
     event_sort_key,
     extract_temporal_event,
+    is_event_suppressed_by_scope_policy,
+    is_ip_suppressed_by_scope_policy,
     partition_key,
 )
 from src.ingestion.v2_models import ZeekConnectionObservation
@@ -413,11 +418,17 @@ def test_analytics_config_validation_and_fingerprint_determinism():
     c3 = AnalyticsConfig(window_seconds=600)
     c4 = AnalyticsConfig(d3_zero_mad_scale_floor=0.5)
     c5 = AnalyticsConfig(d3_zero_mad_scale_floor=1.5)
+    c6 = AnalyticsConfig(d2_score_mode=D2ScoreMode.EXCESS_SURPRISAL)
+    c7 = AnalyticsConfig(d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST)
     assert c1.config_fingerprint() == c2.config_fingerprint()
     assert len(c1.config_fingerprint()) == 64
     assert c1.config_fingerprint() != c3.config_fingerprint()
     assert c1.config_fingerprint() != c4.config_fingerprint()
     assert c4.config_fingerprint() != c5.config_fingerprint()
+    assert c1.config_fingerprint() != c6.config_fingerprint()
+    assert c1.config_fingerprint() != c7.config_fingerprint()
+    assert c1.d2_score_mode == D2ScoreMode.RAW_SURPRISAL
+    assert c1.d2_address_scope_policy == AddressScopePolicy.INCLUDE_ALL
     assert c1.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
     # Custom floor smaller than implied min_delta/z_thresh is clamped to implied floor
     assert c4.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
@@ -430,6 +441,10 @@ def test_analytics_config_validation_and_fingerprint_determinism():
         AnalyticsConfig(max_history_windows=3, d3_min_history_windows=6)
     with pytest.raises(ValueError):
         AnalyticsConfig(d2_laplace_alpha=0.0)
+    with pytest.raises(ValueError):
+        AnalyticsConfig(d2_score_mode="RAW_SURPRISAL")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        AnalyticsConfig(d2_address_scope_policy="INCLUDE_ALL")  # type: ignore[arg-type]
     for bad_floor in (0.0, -0.5, float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             AnalyticsConfig(d3_zero_mad_scale_floor=bad_floor)  # type: ignore[arg-type]
@@ -657,3 +672,62 @@ def test_ctu_default_routing_domain_avoids_double_prefix_and_allows_explicit_leg
     )[0]
     assert obs_legacy.routing_domain_id == legacy_domain
     assert obs_legacy.observation_id != obs_lines.observation_id
+
+
+def test_classify_address_scope_and_scope_policies():
+    assert classify_address_scope("ff02::1:ff00:1") == "ipv6_link_local_multicast"
+    assert classify_address_scope("224.0.0.252") == "ipv4_link_local_multicast"
+    assert classify_address_scope("255.255.255.255") == "ipv4_limited_broadcast"
+    assert classify_address_scope("239.255.255.250") == "ipv4_other_multicast"
+    assert classify_address_scope("ff05::1:3") == "ipv6_other_multicast"
+    assert classify_address_scope("fe80::5dd3:6bb3:7720:1e83") == "ipv6_link_local_unicast"
+    assert classify_address_scope("169.254.10.20") == "ipv4_link_local_unicast"
+    assert classify_address_scope("127.0.0.1") == "loopback"
+    assert classify_address_scope("::") == "unspecified"
+    assert classify_address_scope("10.0.0.5") == "ipv4_private_unicast"
+    assert classify_address_scope("fd2d:ab8c:225::1") == "ipv6_private_unicast"
+    assert classify_address_scope("93.184.216.34") == "ipv4_global_unicast"
+
+    # INCLUDE_ALL never suppresses any IP
+    for ip in ("ff02::1:3", "224.0.0.252", "255.255.255.255", "fe80::1", "10.0.0.1"):
+        assert is_ip_suppressed_by_scope_policy(ip, AddressScopePolicy.INCLUDE_ALL) is False
+
+    # SUPPRESS_LINK_LOCAL_MULTICAST suppresses link-local multicast + limited broadcast ONLY
+    for ip in ("ff02::1:3", "224.0.0.252", "255.255.255.255"):
+        assert is_ip_suppressed_by_scope_policy(ip, AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST) is True
+    for ip in ("fe80::1", "169.254.1.1", "239.255.255.250", "10.0.0.1", "93.184.216.34"):
+        assert is_ip_suppressed_by_scope_policy(ip, AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST) is False
+
+    # SUPPRESS_MULTICAST_AND_LINK_LOCAL suppresses all multicast + link-local unicast
+    for ip in ("ff02::1:3", "224.0.0.252", "255.255.255.255", "fe80::1", "169.254.1.1", "239.255.255.250"):
+        assert is_ip_suppressed_by_scope_policy(ip, AddressScopePolicy.SUPPRESS_MULTICAST_AND_LINK_LOCAL) is True
+    for ip in ("10.0.0.1", "fd2d:ab8c:225::1", "93.184.216.34"):
+        assert is_ip_suppressed_by_scope_policy(ip, AddressScopePolicy.SUPPRESS_MULTICAST_AND_LINK_LOCAL) is False
+
+    # RFC 4291 transient IPv6 link-local multicast (scope nibble 0x2)
+    assert classify_address_scope("ff12::1") == "ipv6_link_local_multicast"
+    assert classify_address_scope("ff32::1:3") == "ipv6_link_local_multicast"
+    assert is_ip_suppressed_by_scope_policy("ff12::1", AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST) is True
+
+    # IPv4-mapped IPv6 addresses (::ffff:0:0/96) unwrap consistently to IPv4 across Python 3.10+
+    assert classify_address_scope("::ffff:224.0.0.252") == "ipv4_link_local_multicast"
+    assert classify_address_scope("::ffff:255.255.255.255") == "ipv4_limited_broadcast"
+    assert classify_address_scope("::ffff:169.254.1.1") == "ipv4_link_local_unicast"
+    assert classify_address_scope("::ffff:127.0.0.1") == "loopback"
+    assert classify_address_scope("::ffff:0.0.0.0") == "unspecified"
+    assert is_ip_suppressed_by_scope_policy("::ffff:224.0.0.252", AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST) is True
+    assert is_ip_suppressed_by_scope_policy("::ffff:255.255.255.255", AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST) is True
+    assert is_ip_suppressed_by_scope_policy("::ffff:169.254.1.1", AddressScopePolicy.SUPPRESS_MULTICAST_AND_LINK_LOCAL) is True
+
+    # Event-level check (either src or dst triggers suppression)
+    ev_mcast, _ = extract_temporal_event(_make_obs("MC1", "1000", src_ip="fe80::1", dst_ip="ff02::1:3", proto="udp"))
+    assert ev_mcast is not None
+    sup, src_sc, dst_sc = is_event_suppressed_by_scope_policy(ev_mcast, AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST)
+    assert sup is True
+    assert src_sc == "ipv6_link_local_unicast"
+    assert dst_sc == "ipv6_link_local_multicast"
+
+    with pytest.raises(ValueError):
+        classify_address_scope("")
+    with pytest.raises(ValueError):
+        classify_address_scope("not-an-ip")

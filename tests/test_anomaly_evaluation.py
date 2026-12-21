@@ -32,9 +32,11 @@ from src.anomaly.evaluation import (
     compute_average_precision,
     evaluate_capture,
     plan_chronological_split,
+    select_threshold_on_benign_calibration,
     select_threshold_on_validation,
 )
 from src.anomaly.models import (
+    AddressScopePolicy,
     AnalyticsConfig,
     AnomalyFinding,
     AnomalyReasonCode,
@@ -530,3 +532,381 @@ def test_d3_min_delta_guard_cannot_be_bypassed_by_validation_sweep_or_low_thresh
     assert d3_m["eligible_subset_metrics"]["tn"] >= 1
     # Genuine scan ranks strictly above all benign windows -> eligible AP == 1.0
     assert d3_m["eligible_subset_metrics"]["average_precision"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 6B-2: FPR-Budgeted Calibration, Quantile Fallback, Ties & Scope Integrity
+# ---------------------------------------------------------------------------
+
+def test_select_threshold_on_validation_fpr_budget_quantile_fallback_ties_and_small_sets():
+    """Verify FPR-budgeted threshold selection handles malicious-majority collapse, quantile fallback,
+    tied negative scores, small validation sets, and missing-class splits honestly."""
+    # 1. Malicious-majority validation split: unconstrained F1 collapses to low threshold (51% FPR),
+    #    whereas max_validation_fpr=0.01 rejects 2.0 and selects 8.0 with validation FPR <= 0.01.
+    #    100 benign flows (49 at 1.0, 50 at 2.5, 1 at 7.0) + 200 malicious flows (150 at 2.0, 50 at 8.0)
+    val_imbal = (
+        [(1.0, False)] * 49
+        + [(2.5, False)] * 50
+        + [(7.0, False)]
+        + [(2.0, True)] * 150
+        + [(8.0, True)] * 50
+    )
+    t_uncon, s_uncon, d_uncon = select_threshold_on_validation(
+        val_imbal, default_threshold=3.0, max_validation_fpr=None
+    )
+    assert s_uncon == "SELECTED_ON_VALIDATION"
+    assert t_uncon == pytest.approx(2.0)  # Unconstrained maximizes F1 despite 51% FPR
+    assert d_uncon["validation_fpr"] == pytest.approx(0.51)
+
+    t_bud, s_bud, d_bud = select_threshold_on_validation(
+        val_imbal, default_threshold=3.0, max_validation_fpr=0.01
+    )
+    assert s_bud == "SELECTED_ON_VALIDATION"
+    assert t_bud == pytest.approx(8.0)
+    assert d_bud["validation_fpr"] <= 0.01
+    assert d_bud["fpr_budget_satisfied"] is True
+    assert d_bud["validation_fpr_is_in_sample_only"] is True
+
+    # 1b. Zero-TP within budget when default_threshold ALREADY meets budget -> MUST keep default_threshold
+    #     instead of lowering below default_threshold for zero recall gain.
+    val_zero_tp_default_safe = [(2.0, True)] * 5 + [(2.5, False)] * 50 + [(0.0, False)] * 50
+    t_safe, s_safe, d_safe = select_threshold_on_validation(
+        val_zero_tp_default_safe, default_threshold=3.0, max_validation_fpr=0.01
+    )
+    assert s_safe == "FALLBACK_DEFAULT_ZERO_TP_ON_VALIDATION"
+    assert t_safe == pytest.approx(3.0)
+    assert d_safe["validation_fpr"] == 0.0
+    assert d_safe["fpr_budget_satisfied"] is True
+
+    # 2. Quantile fallback when NO positive-TP candidate satisfies max_validation_fpr:
+    #    All positives sit at 2.0 while 100 negatives sit at [0.0]*98 + [5.0, 5.0] (tied at 5.0!).
+    #    With budget=0.01 (max 1 FP), threshold=5.0 would give 2/100=0.02 > 0.01 -> MUST step strictly above 5.0!
+    val_tied_fallback = [(2.0, True)] * 5 + [(0.0, False)] * 98 + [(5.0, False)] * 2
+    t_q, s_q, d_q = select_threshold_on_validation(
+        val_tied_fallback, default_threshold=3.0, max_validation_fpr=0.01
+    )
+    assert s_q == "FALLBACK_FPR_BUDGET_QUANTILE"
+    assert t_q > 5.0
+    assert d_q["validation_fpr"] == 0.0
+    assert d_q["fpr_budget_satisfied"] is True
+    assert d_q["validation_fpr_is_in_sample_only"] is True
+
+    # 3. Small validation set (5 negatives, 2 positives) with budget=0.01 -> allowed_fp = 0:
+    #    All 5 negatives tied at 4.0, positives at 3.0 -> quantile fallback must exceed 4.0 (0 FP).
+    val_small = [(3.0, True)] * 2 + [(4.0, False)] * 5
+    t_sm, s_sm, d_sm = select_threshold_on_validation(
+        val_small, default_threshold=3.0, max_validation_fpr=0.01
+    )
+    assert s_sm == "FALLBACK_FPR_BUDGET_QUANTILE"
+    assert t_sm > 4.0
+    assert d_sm["validation_fpr"] == 0.0
+
+    # 4. No benign examples (total_neg == 0) -> safe fallback to default_threshold
+    t_noben, s_noben, d_noben = select_threshold_on_validation(
+        [(5.0, True), (6.0, True)], default_threshold=3.0, max_validation_fpr=0.01
+    )
+    assert s_noben == "FALLBACK_DEFAULT_SINGLE_OR_EMPTY_VALIDATION"
+    assert t_noben == pytest.approx(3.0)
+    assert d_noben["validation_fpr"] is None
+
+    # 5. Invalid max_validation_fpr or non-finite scores/default_threshold fail closed
+    for bad in (-0.01, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_validation_fpr"):
+            select_threshold_on_validation(val_imbal, default_threshold=3.0, max_validation_fpr=bad)  # type: ignore[arg-type]
+    for bad_score in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            select_threshold_on_validation([(bad_score, False), (1.0, True)], default_threshold=3.0, max_validation_fpr=0.01)
+        with pytest.raises(ValueError):
+            select_threshold_on_validation(val_imbal, default_threshold=bad_score, max_validation_fpr=0.01)
+
+    # 6. Zero default_threshold with all-zero scores must NEVER return threshold=0.0 with fabricated 0 FP
+    val_all_zero = [(0.0, True)] * 5 + [(0.0, False)] * 95
+    t_zero, s_zero, d_zero = select_threshold_on_validation(
+        val_all_zero, default_threshold=0.0, max_validation_fpr=0.01
+    )
+    assert s_zero == "FALLBACK_FPR_BUDGET_QUANTILE"
+    assert t_zero > 0.0
+    assert d_zero["validation_fpr"] == 0.0
+    assert d_zero["validation_recall"] == 0.0
+    assert d_zero["fpr_budget_satisfied"] is True
+
+
+def test_select_threshold_on_benign_calibration_ties_small_samples_and_zero_test_leakage():
+    """Verify benign-only quantile calibration handles insufficient samples, ties, and zero test leakage."""
+    # 1. Insufficient calibration samples -> fallback to default_threshold
+    t_ins, s_ins, d_ins = select_threshold_on_benign_calibration(
+        [1.0, 2.0, 9.0],
+        default_threshold=3.0,
+        max_calibration_fpr=0.01,
+        min_calibration_samples=20,
+    )
+    assert s_ins == "FALLBACK_DEFAULT_INSUFFICIENT_CALIBRATION_SAMPLES"
+    assert t_ins == pytest.approx(3.0)
+    assert d_ins["calibration_samples"] == 3
+    assert d_ins["validation_fpr_is_in_sample_only"] is True
+
+    # 1b. Quiet benign calibration split where default_threshold ALREADY meets budget ->
+    #     MUST retain default_threshold verbatim and NEVER lower below default_threshold.
+    quiet_ben = [0.2] * 95 + [0.8] * 5
+    t_quiet, s_quiet, d_quiet = select_threshold_on_benign_calibration(
+        quiet_ben, default_threshold=3.5, max_calibration_fpr=0.01, min_calibration_samples=20
+    )
+    assert s_quiet == "KEPT_DEFAULT_WITHIN_CALIBRATION_FPR_BUDGET"
+    assert t_quiet == pytest.approx(3.5)
+    assert d_quiet["calibration_fpr"] == 0.0
+    assert d_quiet["fpr_budget_satisfied"] is True
+
+    # 2. Tied benign scores crossing budget boundary -> strictly respects in-sample calibration budget
+    tied_ben = [0.0] * 98 + [6.5, 6.5]
+    t_cal, s_cal, d_cal = select_threshold_on_benign_calibration(
+        tied_ben, default_threshold=3.0, max_calibration_fpr=0.01, min_calibration_samples=20
+    )
+    assert s_cal == "SELECTED_ON_BENIGN_CALIBRATION_QUANTILE"
+    assert t_cal > 6.5
+    assert d_cal["calibration_fpr"] == 0.0
+    assert d_cal["fpr_budget_satisfied"] is True
+
+    # 2b. Invalid benign_calibration_frac, None budget, non-finite scores, and zero default_threshold fail safely
+    with pytest.raises(ValueError, match="benign_calibration_frac"):
+        plan_chronological_split(
+            [],
+            {},
+            capture_id="bad-cal",
+            protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+            baseline_frac=0.6,
+            benign_calibration_frac=0.4,
+        )
+    with pytest.raises(ValueError, match="max_calibration_fpr"):
+        select_threshold_on_benign_calibration([1.0] * 30, default_threshold=3.0, max_calibration_fpr=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        select_threshold_on_benign_calibration([float("inf")] + [1.0] * 29, default_threshold=3.0, max_calibration_fpr=0.01)
+    t_zcal, s_zcal, d_zcal = select_threshold_on_benign_calibration(
+        [0.0] * 50, default_threshold=0.0, max_calibration_fpr=0.01, min_calibration_samples=20
+    )
+    assert s_zcal == "SELECTED_ON_BENIGN_CALIBRATION_QUANTILE"
+    assert t_zcal > 0.0
+    assert d_zcal["calibration_fp"] == 0
+    assert d_zcal["calibration_fpr"] == 0.0
+
+    # 2c. 2-window BENIGN_ONLY_FPR with benign_calibration_frac > 0 degrades cleanly to 2-way split
+    #     instead of starving baseline to 0 events
+    two_win_lines = [
+        json.dumps(
+            {
+                "ts": f"{(0 if i < 10 else 60) + (i % 10)}.0",
+                "uid": f"TW{i:03d}",
+                "id.orig_h": "10.0.0.1",
+                "id.orig_p": 40000 + i,
+                "id.resp_h": "10.0.1.1",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "duration": "0.1",
+            }
+        )
+        for i in range(20)
+    ]
+    tw_obs = list(iter_zeek_conn_lines(two_win_lines, sensor_id="s1", routing_domain_id="tw"))
+    tw_gt = {
+        o.observation_id: GroundTruthRecord("tw", o.observation_id, "Benign", "BENIGN", None, idx)
+        for idx, o in enumerate(tw_obs, 1)
+    }
+    tw_events, _ = OfflineReplayAdapter().adapt(tw_obs)
+    tw_plan = plan_chronological_split(
+        tw_events,
+        tw_gt,
+        capture_id="tw",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        window_seconds=60,
+        baseline_frac=0.4,
+        benign_calibration_frac=0.25,
+    )
+    assert "INSUFFICIENT_WINDOWS_FOR_BENIGN_CALIBRATION_SPLIT" in tw_plan.limitations
+    assert tw_plan.split_event_counts["baseline"]["total"] == 10
+    assert tw_plan.split_event_counts["test"]["total"] == 10
+
+    # 2d. evaluate_capture fails closed if benign_calibration_frac > 0 with max_validation_fpr=None
+    with pytest.raises(ValueError, match="max_validation_fpr"):
+        evaluate_capture(
+            tw_obs,
+            tw_gt,
+            capture_id="tw-bad",
+            protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+            benign_calibration_frac=0.25,
+            max_validation_fpr=None,
+            measure_memory=False,
+        )
+
+    # 3. End-to-end 3-way chronological BENIGN_ONLY_FPR split (baseline/calibration/test) zero-leakage proof:
+    #    Changing test-period traffic MUST NOT change the threshold selected on the calibration split!
+    def _build_benign_stream(test_extra_dst: str):
+        lines: List[str] = []
+        uid = 0
+        # 15 windows of 60s; 5 flows/window = 75 flows (baseline ~30, calibration ~15..20, test ~25)
+        for w in range(15):
+            for i in range(6):
+                uid += 1
+                dst = f"10.0.1.{(i % 3) + 1}"
+                if w >= 10 and i == 5:
+                    dst = test_extra_dst
+                lines.append(
+                    json.dumps(
+                        {
+                            "ts": f"{w * 60 + 5 + i}.0",
+                            "uid": f"CB3W{uid:05d}",
+                            "id.orig_h": "10.0.0.1",
+                            "id.orig_p": 40000 + uid,
+                            "id.resp_h": dst,
+                            "id.resp_p": 443,
+                            "proto": "tcp",
+                            "duration": "0.1",
+                        }
+                    )
+                )
+        obs = list(iter_zeek_conn_lines(lines, sensor_id="s1", routing_domain_id="ben3w"))
+        gt = {
+            o.observation_id: GroundTruthRecord("ben3w", o.observation_id, "Benign", "BENIGN", None, idx)
+            for idx, o in enumerate(obs, 1)
+        }
+        return obs, gt
+
+    obs_a, gt_a = _build_benign_stream("10.0.1.2")
+    obs_b, gt_b = _build_benign_stream("10.0.99.99")
+
+    rep_a = evaluate_capture(
+        obs_a,
+        gt_a,
+        capture_id="ben3w-a",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60, d2_min_global_history=5, d2_min_source_support=5),
+        baseline_frac=0.4,
+        benign_calibration_frac=0.25,
+        min_benign_calibration_samples=10,
+        max_validation_fpr=0.05,
+        measure_memory=False,
+    )
+    rep_b = evaluate_capture(
+        obs_b,
+        gt_b,
+        capture_id="ben3w-b",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60, d2_min_global_history=5, d2_min_source_support=5),
+        baseline_frac=0.4,
+        benign_calibration_frac=0.25,
+        min_benign_calibration_samples=10,
+        max_validation_fpr=0.05,
+        measure_memory=False,
+    )
+    assert rep_a.split_plan["split_event_counts"]["validation"]["BENIGN"] >= 10
+    assert rep_a.split_plan["split_event_counts"]["test"]["BENIGN"] >= 10
+    for det_id in rep_a.metrics_by_detector:
+        assert (
+            rep_a.metrics_by_detector[det_id]["threshold_used"]
+            == rep_b.metrics_by_detector[det_id]["threshold_used"]
+        )
+
+
+def test_d2_multicast_suppression_preserves_denominators_and_cannot_be_bypassed():
+    """Suppressed multicast flows MUST remain in binary denominators (malicious -> FN) and resist low thresholds."""
+    # 1. Defense-in-depth: tampered high score on NON_UNICAST_SCOPE_SUPPRESSED cannot bypass threshold sweep or AP
+    suppressed_finding = AnomalyFinding(
+        detector_id=RareConnectionDetector.DETECTOR_ID,
+        subject_type="DIRECTED_EDGE",
+        subject_id="dom#10.0.0.1->dom#224.0.0.252",
+        routing_domain_id="dom",
+        sensor_id="s1",
+        window_start=Decimal("0"),
+        window_end=Decimal("300"),
+        observed_value=0.0,
+        historical_reference={"scope_suppressed": True},
+        anomaly_score=11.5,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED,
+        supporting_observation_ids=("obs-mcast",),
+        total_supporting_observations=1,
+        data_quality_limitations=(),
+        config_fingerprint="0" * 64,
+    )
+    assert _is_finding_predicted_anomalous(suppressed_finding, threshold=0.0001) is False
+    true_rare = replace(
+        suppressed_finding,
+        subject_id="dom#10.0.0.1->dom#10.0.9.10",
+        historical_reference={"scope_suppressed": False},
+        anomaly_score=5.0,
+        is_anomalous=True,
+        reason_code=AnomalyReasonCode.RARE_DIRECTED_EDGE,
+    )
+    # Include a suppressed MALICIOUS multicast flow -> MUST count honestly as FN in denominator!
+    m = _score_finding_split(
+        detector_id=RareConnectionDetector.DETECTOR_ID,
+        evaluation_unit=EvaluationUnit.FLOW_EDGE,
+        split_name="test",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        findings_with_labels=[
+            (suppressed_finding, "BENIGN", "Benign", "Multicast"),
+            (suppressed_finding, "MALICIOUS", "Malicious", "MaliciousMulticast"),
+            (true_rare, "MALICIOUS", "Malicious", "RareCallback"),
+        ],
+        threshold=0.0001,
+        threshold_selection_status="TEST_LOW_THRESHOLD",
+        threshold_selection_detail={},
+        missing_timestamp_or_end_count=0,
+    )
+    assert m.tp == 1
+    assert m.fn == 1  # Suppressed malicious multicast MUST count as FN, never dropped!
+    assert m.fp == 0
+    assert m.tn == 1  # Suppressed benign multicast stays in TN denominator!
+    assert m.tp + m.fp + m.tn + m.fn == 3
+    assert m.excluded_counts["scope_suppressed"] == 2
+    assert m.recall == pytest.approx(0.5)
+
+    # 2. End-to-end check: denominator count under SUPPRESS_LINK_LOCAL_MULTICAST == denominator under INCLUDE_ALL
+    obs, gt = build_deterministic_pilot_fixtures()
+    # Replace one test BENIGN flow's dst with 224.0.0.252 via fresh synthetic capture containing labeled multicast
+    lines = []
+    specs = []
+    for i in range(40):
+        is_mcast = i >= 35
+        is_mal = i == 39
+        lines.append(
+            json.dumps(
+                {
+                    "ts": f"{1000 + i * 20}.0",
+                    "uid": f"CMDenom{i:03d}",
+                    "id.orig_h": "10.0.0.1",
+                    "id.orig_p": 40000 + i,
+                    "id.resp_h": "224.0.0.252" if is_mcast else f"10.0.1.{(i % 2) + 1}",
+                    "id.resp_p": 5355 if is_mcast else 443,
+                    "proto": "udp" if is_mcast else "tcp",
+                    "duration": "0.1",
+                }
+            )
+        )
+        specs.append(("Malicious" if is_mal else "Benign", "MALICIOUS" if is_mal else "BENIGN"))
+    m_obs = list(iter_zeek_conn_lines(lines, sensor_id="s1", routing_domain_id="md"))
+    m_gt = {
+        o.observation_id: GroundTruthRecord("md", o.observation_id, raw, norm, None, idx)
+        for idx, (o, (raw, norm)) in enumerate(zip(m_obs, specs), 1)
+    }
+    r_inc = evaluate_capture(
+        m_obs,
+        m_gt,
+        capture_id="md-inc",
+        protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+        config=AnalyticsConfig(d2_address_scope_policy=AddressScopePolicy.INCLUDE_ALL),
+        measure_memory=False,
+    )
+    r_sup = evaluate_capture(
+        m_obs,
+        m_gt,
+        capture_id="md-sup",
+        protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+        config=AnalyticsConfig(d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST),
+        measure_memory=False,
+    )
+    d2_inc = r_inc.metrics_by_detector[RareConnectionDetector.DETECTOR_ID]
+    d2_sup = r_sup.metrics_by_detector[RareConnectionDetector.DETECTOR_ID]
+    assert (d2_inc["tp"] + d2_inc["fp"] + d2_inc["tn"] + d2_inc["fn"]) == (
+        d2_sup["tp"] + d2_sup["fp"] + d2_sup["tn"] + d2_sup["fn"]
+    ) == 40
+    assert d2_sup["excluded_counts"]["scope_suppressed"] == 5
+    assert d2_sup["fn"] >= 1  # The malicious multicast flow is counted as FN, never excluded!

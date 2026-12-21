@@ -31,6 +31,7 @@ from src.anomaly.models import (
     AnalyticsConfig,
     AnomalyFinding,
     AnomalyReasonCode,
+    D2ScoreMode,
     DataQualityLimitation,
     Direction,
     TemporalFlowEvent,
@@ -38,6 +39,7 @@ from src.anomaly.models import (
 from src.anomaly.temporal import (
     build_edge_subject_id,
     compute_window_bounds,
+    is_event_suppressed_by_scope_policy,
     partition_key,
 )
 
@@ -219,9 +221,19 @@ class RareConnectionDetector:
         edge_prior = src_edges.get(edge_id, 0) if src_edges is not None else 0
         distinct_dst_count = len(src_edges) if src_edges is not None else 0
 
+        scope_suppressed, src_scope, dst_scope = is_event_suppressed_by_scope_policy(
+            event, self.config.d2_address_scope_policy
+        )
+
         # 2. Score strictly before state mutation
         p_hat: Optional[float] = None
-        if edge_prior == 0:
+        raw_surprisal: Optional[float] = None
+        excess_surprisal: Optional[float] = None
+        if scope_suppressed:
+            reason_code = AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED
+            anomaly_score = 0.0
+            is_anomalous = False
+        elif edge_prior == 0:
             reason_code = AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1
             anomaly_score = 0.0
             is_anomalous = False
@@ -240,7 +252,19 @@ class RareConnectionDetector:
         else:
             alpha = self.config.d2_laplace_alpha
             p_hat = (edge_prior + alpha) / (src_prior + alpha * distinct_dst_count)
-            anomaly_score = 0.0 if p_hat >= 1.0 else -math.log2(p_hat)
+            raw_surprisal = 0.0 if p_hat >= 1.0 else -math.log2(p_hat)
+            uniform_surprisal = math.log2(distinct_dst_count) if distinct_dst_count > 1 else 0.0
+            # Exact integer check prevents ~2.22e-16 float rounding dust on uniform distributions:
+            # (edge_prior + alpha) / (src_prior + alpha * K) >= 1 / K  <=>  edge_prior * K >= src_prior.
+            excess_surprisal = (
+                0.0
+                if (edge_prior * distinct_dst_count >= src_prior)
+                else max(0.0, raw_surprisal - uniform_surprisal)
+            )
+            if self.config.d2_score_mode == D2ScoreMode.EXCESS_SURPRISAL:
+                anomaly_score = excess_surprisal
+            else:
+                anomaly_score = raw_surprisal
             is_anomalous = anomaly_score >= self.config.d2_surprisal_threshold
             reason_code = (
                 AnomalyReasonCode.RARE_DIRECTED_EDGE
@@ -264,6 +288,13 @@ class RareConnectionDetector:
                 "distinct_dst_count": distinct_dst_count,
                 "laplace_alpha": self.config.d2_laplace_alpha,
                 "smoothed_probability": p_hat,
+                "raw_surprisal": raw_surprisal,
+                "excess_surprisal": excess_surprisal,
+                "score_mode": self.config.d2_score_mode.value,
+                "address_scope_policy": self.config.d2_address_scope_policy.value,
+                "scope_suppressed": scope_suppressed,
+                "src_address_scope": src_scope,
+                "dst_address_scope": dst_scope,
                 "min_global_history": self.config.d2_min_global_history,
                 "min_source_support": self.config.d2_min_source_support,
                 "min_distinct_destinations": self.config.d2_min_distinct_destinations,
@@ -278,13 +309,15 @@ class RareConnectionDetector:
             config_fingerprint=self._config_fingerprint,
         )
 
-        # 3. Update state STRICTLY AFTER scoring
-        state.global_event_count = global_prior + 1
-        state.src_event_counts[event.src_scoped_id] = src_prior + 1
-        if src_edges is None:
-            src_edges = {}
-            state.src_edge_counts[event.src_scoped_id] = src_edges
-        src_edges[edge_id] = edge_prior + 1
+        # 3. Update state STRICTLY AFTER scoring (suppressed non-unicast chatter does not
+        #    pollute unicast edge frequencies while monotonic availability_time is preserved)
+        if not scope_suppressed:
+            state.global_event_count = global_prior + 1
+            state.src_event_counts[event.src_scoped_id] = src_prior + 1
+            if src_edges is None:
+                src_edges = {}
+                state.src_edge_counts[event.src_scoped_id] = src_edges
+            src_edges[edge_id] = edge_prior + 1
         state.last_availability_time = event.availability_time
 
         return finding
