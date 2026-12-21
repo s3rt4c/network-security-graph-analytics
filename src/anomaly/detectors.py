@@ -24,8 +24,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal
+import heapq
 import math
-from typing import Deque, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from src.anomaly.models import (
     AnalyticsConfig,
@@ -34,6 +35,8 @@ from src.anomaly.models import (
     D2ScoreMode,
     DataQualityLimitation,
     Direction,
+    EvidenceCountSemantics,
+    StreamingRunStats,
     TemporalFlowEvent,
 )
 from src.anomaly.temporal import (
@@ -54,20 +57,122 @@ def _median(values: List[float]) -> float:
     return (float(ordered[mid - 1]) + float(ordered[mid])) / 2.0
 
 
-def _bound_evidence_ids(
-    raw_obs_ids: Iterable[str],
-    max_evidence_ids: int,
-    limitations: Set[str],
-) -> Tuple[Tuple[str, ...], int, Tuple[str, ...]]:
-    unique_sorted = sorted(set(raw_obs_ids))
-    total = len(unique_sorted)
-    lim_set = set(limitations)
-    if total > max_evidence_ids:
-        bounded = tuple(unique_sorted[:max_evidence_ids])
-        lim_set.add(DataQualityLimitation.EVIDENCE_TRUNCATED.value)
-    else:
-        bounded = tuple(unique_sorted)
-    return bounded, total, tuple(sorted(lim_set))
+_COLD_START_REASON_CODES = frozenset(
+    {
+        AnomalyReasonCode.COLD_START_GLOBAL_HISTORY,
+        AnomalyReasonCode.COLD_START_SOURCE_HISTORY,
+        AnomalyReasonCode.INSUFFICIENT_SOURCE_SUPPORT,
+        AnomalyReasonCode.INSUFFICIENT_DISTINCT_DESTINATIONS,
+        AnomalyReasonCode.COLD_START_NODE_WINDOW_HISTORY,
+    }
+)
+_SUPPRESSED_REASON_CODES = frozenset({AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED})
+
+
+class _ReverseStr:
+    """Wrapper reversing string ordering so ``heapq`` maintains a max-heap of smallest K strings."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __lt__(self, other: "_ReverseStr") -> bool:
+        return self.value > other.value
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _ReverseStr):
+            return NotImplemented
+        return self.value == other.value
+
+
+class _BoundedEvidenceAccumulator:
+    """Strict O(K) memory accumulator retaining the lexicographically smallest K distinct IDs.
+
+    Mathematical honesty on distinct-element counting under O(K) space:
+    - ``supporting_observation_ids`` is ALWAYS exact: identical to
+      ``tuple(sorted(set(stream))[:K])`` even in the presence of arbitrary duplicate IDs.
+    - ``total_supporting_observations`` is an exact unique count whenever either:
+      (a) no overflow occurred (``distinct_count <= K``, where ``_top_set`` deduplicates
+          every ID exactly), OR
+      (b) input ``observation_id``s are unique per V2 ingestion / Neo4j uniqueness contract.
+    - When overflow occurs (``> K`` distinct IDs), exact deduplication of arbitrary repeated
+      IDs outside the retained top-K set is information-theoretically impossible in O(K) space
+      (requires Omega(N) bits in general). In that overflowed case, duplicates inside the kept
+      top-K set are still ignored while non-kept arrivals increment ``_overflow_count``, so
+      ``total_supporting_observations`` is an upper bound on unique IDs (bounded above by total
+      arrivals) with ``EVIDENCE_TRUNCATED`` explicitly set.
+    """
+
+    __slots__ = (
+        "max_evidence_ids",
+        "_top_set",
+        "_max_heap",
+        "_max_kept",
+        "_overflow_count",
+        "_overflowed",
+    )
+
+    def __init__(self, max_evidence_ids: int) -> None:
+        self.max_evidence_ids = max_evidence_ids
+        self._top_set: Set[str] = set()
+        self._max_heap: List[_ReverseStr] = []
+        self._max_kept: Optional[str] = None
+        self._overflow_count: int = 0
+        self._overflowed: bool = False
+
+    def add(self, obs_id: str) -> None:
+        if obs_id in self._top_set:
+            return
+        if len(self._top_set) < self.max_evidence_ids:
+            self._top_set.add(obs_id)
+            heapq.heappush(self._max_heap, _ReverseStr(obs_id))
+            self._max_kept = self._max_heap[0].value
+            return
+        self._overflowed = True
+        self._overflow_count += 1
+        if self._max_kept is not None and obs_id < self._max_kept:
+            evicted = heapq.heapreplace(self._max_heap, _ReverseStr(obs_id)).value
+            self._top_set.remove(evicted)
+            self._top_set.add(obs_id)
+            self._max_kept = self._max_heap[0].value
+
+    def finalize(
+        self, limitations: Set[str]
+    ) -> Tuple[Tuple[str, ...], int, Tuple[str, ...], EvidenceCountSemantics]:
+        bounded = tuple(sorted(self._top_set))
+        total = len(self._top_set) + self._overflow_count
+        lim_set = set(limitations)
+        if self._overflowed:
+            lim_set.add(DataQualityLimitation.EVIDENCE_TRUNCATED.value)
+            count_semantics = EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+        else:
+            count_semantics = EvidenceCountSemantics.EXACT_UNIQUE
+        return bounded, total, tuple(sorted(lim_set)), count_semantics
+
+
+def _record_stats(
+    stats: Optional[StreamingRunStats],
+    det_id: str,
+    reason_code: AnomalyReasonCode,
+    is_anomalous: bool,
+) -> None:
+    """Record per-detector evaluation/cold-start/suppression/anomaly counts.
+
+    ``findings_emitted`` and emitted-finding ``data_quality_limitations`` are recorded
+    exclusively at ``yield`` time inside ``AnomalyDetectionPipeline.stream`` so early
+    generator closure never over-counts unyielded findings from a flushed window batch.
+    """
+    if stats is None:
+        return
+    stats.findings_evaluated += 1
+    stats.evaluated_by_detector[det_id] = stats.evaluated_by_detector.get(det_id, 0) + 1
+    if reason_code in _COLD_START_REASON_CODES:
+        stats.cold_start_by_detector[det_id] = stats.cold_start_by_detector.get(det_id, 0) + 1
+    if reason_code in _SUPPRESSED_REASON_CODES:
+        stats.suppressed_by_detector[det_id] = stats.suppressed_by_detector.get(det_id, 0) + 1
+    if is_anomalous:
+        stats.anomalies_by_detector[det_id] = stats.anomalies_by_detector.get(det_id, 0) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -92,8 +197,17 @@ class NewConnectionDetector:
         self._config_fingerprint = self.config.config_fingerprint()
         self._partitions: Dict[Tuple[str, str], _D1PartitionState] = {}
 
-    def score_and_update(self, event: TemporalFlowEvent) -> AnomalyFinding:
-        """Score ``event`` strictly against prior partition history, then update state."""
+    def score_and_update_optional(
+        self,
+        event: TemporalFlowEvent,
+        *,
+        anomalous_only: bool = False,
+    ) -> Tuple[Optional[AnomalyFinding], AnomalyReasonCode, bool]:
+        """Score ``event`` strictly against prior partition history, then update state.
+
+        When ``anomalous_only=True`` and the event is non-anomalous, skips ``AnomalyFinding``
+        and ``historical_reference`` allocation while executing the exact same state update.
+        """
         part = partition_key(event, per_sensor=self.config.per_sensor_isolation)
         state = self._partitions.get(part)
         if state is None:
@@ -107,9 +221,6 @@ class NewConnectionDetector:
             )
 
         edge_id = build_edge_subject_id(event, mode=self.config.edge_identity_mode)
-        window_start, window_end = compute_window_bounds(
-            event.availability_time, self.config.window_seconds
-        )
 
         # 1. Read STRICTLY PRIOR state
         global_prior = state.global_event_count
@@ -134,31 +245,36 @@ class NewConnectionDetector:
             anomaly_score = 1.0 - (1.0 / (1.0 + math.log1p(src_prior)))
             is_anomalous = anomaly_score >= self.config.d1_score_threshold
 
-        finding = AnomalyFinding(
-            detector_id=self.DETECTOR_ID,
-            subject_type="DIRECTED_EDGE",
-            subject_id=edge_id,
-            routing_domain_id=event.routing_domain_id,
-            sensor_id=event.sensor_id,
-            window_start=window_start,
-            window_end=window_end,
-            observed_value=1.0 if edge_prior == 0 else 0.0,
-            historical_reference={
-                "global_prior_events": global_prior,
-                "src_prior_events": src_prior,
-                "edge_prior_count": edge_prior,
-                "min_global_history": self.config.d1_min_global_history,
-                "min_source_history": self.config.d1_min_source_history,
-                "score_threshold": self.config.d1_score_threshold,
-            },
-            anomaly_score=anomaly_score,
-            is_anomalous=is_anomalous,
-            reason_code=reason_code,
-            supporting_observation_ids=(event.observation_id,),
-            total_supporting_observations=1,
-            data_quality_limitations=tuple(sorted(set(event.limitations))),
-            config_fingerprint=self._config_fingerprint,
-        )
+        finding: Optional[AnomalyFinding] = None
+        if not anomalous_only or is_anomalous:
+            window_start, window_end = compute_window_bounds(
+                event.availability_time, self.config.window_seconds
+            )
+            finding = AnomalyFinding(
+                detector_id=self.DETECTOR_ID,
+                subject_type="DIRECTED_EDGE",
+                subject_id=edge_id,
+                routing_domain_id=event.routing_domain_id,
+                sensor_id=event.sensor_id,
+                window_start=window_start,
+                window_end=window_end,
+                observed_value=1.0 if edge_prior == 0 else 0.0,
+                historical_reference={
+                    "global_prior_events": global_prior,
+                    "src_prior_events": src_prior,
+                    "edge_prior_count": edge_prior,
+                    "min_global_history": self.config.d1_min_global_history,
+                    "min_source_history": self.config.d1_min_source_history,
+                    "score_threshold": self.config.d1_score_threshold,
+                },
+                anomaly_score=anomaly_score,
+                is_anomalous=is_anomalous,
+                reason_code=reason_code,
+                supporting_observation_ids=(event.observation_id,),
+                total_supporting_observations=1,
+                data_quality_limitations=tuple(sorted(set(event.limitations))),
+                config_fingerprint=self._config_fingerprint,
+            )
 
         # 3. Update state STRICTLY AFTER scoring
         state.global_event_count = global_prior + 1
@@ -166,6 +282,12 @@ class NewConnectionDetector:
         state.seen_edges[edge_id] = edge_prior + 1
         state.last_availability_time = event.availability_time
 
+        return finding, reason_code, is_anomalous
+
+    def score_and_update(self, event: TemporalFlowEvent) -> AnomalyFinding:
+        """Score ``event`` strictly against prior partition history, then update state."""
+        finding, _, _ = self.score_and_update_optional(event, anomalous_only=False)
+        assert finding is not None
         return finding
 
 
@@ -195,8 +317,17 @@ class RareConnectionDetector:
         self._config_fingerprint = self.config.config_fingerprint()
         self._partitions: Dict[Tuple[str, str], _D2PartitionState] = {}
 
-    def score_and_update(self, event: TemporalFlowEvent) -> AnomalyFinding:
-        """Score ``event`` strictly against prior partition history, then update state."""
+    def score_and_update_optional(
+        self,
+        event: TemporalFlowEvent,
+        *,
+        anomalous_only: bool = False,
+    ) -> Tuple[Optional[AnomalyFinding], AnomalyReasonCode, bool]:
+        """Score ``event`` strictly against prior partition history, then update state.
+
+        When ``anomalous_only=True`` and the event is non-anomalous, skips ``AnomalyFinding``
+        and ``historical_reference`` allocation while executing the exact same state update.
+        """
         part = partition_key(event, per_sensor=self.config.per_sensor_isolation)
         state = self._partitions.get(part)
         if state is None:
@@ -210,9 +341,6 @@ class RareConnectionDetector:
             )
 
         edge_id = build_edge_subject_id(event, mode=self.config.edge_identity_mode)
-        window_start, window_end = compute_window_bounds(
-            event.availability_time, self.config.window_seconds
-        )
 
         # 1. Read STRICTLY PRIOR state
         global_prior = state.global_event_count
@@ -272,42 +400,47 @@ class RareConnectionDetector:
                 else AnomalyReasonCode.COMMON_DIRECTED_EDGE
             )
 
-        finding = AnomalyFinding(
-            detector_id=self.DETECTOR_ID,
-            subject_type="DIRECTED_EDGE",
-            subject_id=edge_id,
-            routing_domain_id=event.routing_domain_id,
-            sensor_id=event.sensor_id,
-            window_start=window_start,
-            window_end=window_end,
-            observed_value=float(p_hat) if p_hat is not None else 0.0,
-            historical_reference={
-                "global_prior_events": global_prior,
-                "src_prior_events": src_prior,
-                "edge_prior_count": edge_prior,
-                "distinct_dst_count": distinct_dst_count,
-                "laplace_alpha": self.config.d2_laplace_alpha,
-                "smoothed_probability": p_hat,
-                "raw_surprisal": raw_surprisal,
-                "excess_surprisal": excess_surprisal,
-                "score_mode": self.config.d2_score_mode.value,
-                "address_scope_policy": self.config.d2_address_scope_policy.value,
-                "scope_suppressed": scope_suppressed,
-                "src_address_scope": src_scope,
-                "dst_address_scope": dst_scope,
-                "min_global_history": self.config.d2_min_global_history,
-                "min_source_support": self.config.d2_min_source_support,
-                "min_distinct_destinations": self.config.d2_min_distinct_destinations,
-                "surprisal_threshold": self.config.d2_surprisal_threshold,
-            },
-            anomaly_score=anomaly_score,
-            is_anomalous=is_anomalous,
-            reason_code=reason_code,
-            supporting_observation_ids=(event.observation_id,),
-            total_supporting_observations=1,
-            data_quality_limitations=tuple(sorted(set(event.limitations))),
-            config_fingerprint=self._config_fingerprint,
-        )
+        finding: Optional[AnomalyFinding] = None
+        if not anomalous_only or is_anomalous:
+            window_start, window_end = compute_window_bounds(
+                event.availability_time, self.config.window_seconds
+            )
+            finding = AnomalyFinding(
+                detector_id=self.DETECTOR_ID,
+                subject_type="DIRECTED_EDGE",
+                subject_id=edge_id,
+                routing_domain_id=event.routing_domain_id,
+                sensor_id=event.sensor_id,
+                window_start=window_start,
+                window_end=window_end,
+                observed_value=float(p_hat) if p_hat is not None else 0.0,
+                historical_reference={
+                    "global_prior_events": global_prior,
+                    "src_prior_events": src_prior,
+                    "edge_prior_count": edge_prior,
+                    "distinct_dst_count": distinct_dst_count,
+                    "laplace_alpha": self.config.d2_laplace_alpha,
+                    "smoothed_probability": p_hat,
+                    "raw_surprisal": raw_surprisal,
+                    "excess_surprisal": excess_surprisal,
+                    "score_mode": self.config.d2_score_mode.value,
+                    "address_scope_policy": self.config.d2_address_scope_policy.value,
+                    "scope_suppressed": scope_suppressed,
+                    "src_address_scope": src_scope,
+                    "dst_address_scope": dst_scope,
+                    "min_global_history": self.config.d2_min_global_history,
+                    "min_source_support": self.config.d2_min_source_support,
+                    "min_distinct_destinations": self.config.d2_min_distinct_destinations,
+                    "surprisal_threshold": self.config.d2_surprisal_threshold,
+                },
+                anomaly_score=anomaly_score,
+                is_anomalous=is_anomalous,
+                reason_code=reason_code,
+                supporting_observation_ids=(event.observation_id,),
+                total_supporting_observations=1,
+                data_quality_limitations=tuple(sorted(set(event.limitations))),
+                config_fingerprint=self._config_fingerprint,
+            )
 
         # 3. Update state STRICTLY AFTER scoring (suppressed non-unicast chatter does not
         #    pollute unicast edge frequencies while monotonic availability_time is preserved)
@@ -320,6 +453,12 @@ class RareConnectionDetector:
             src_edges[edge_id] = edge_prior + 1
         state.last_availability_time = event.availability_time
 
+        return finding, reason_code, is_anomalous
+
+    def score_and_update(self, event: TemporalFlowEvent) -> AnomalyFinding:
+        """Score ``event`` strictly against prior partition history, then update state."""
+        finding, _, _ = self.score_and_update_optional(event, anomalous_only=False)
+        assert finding is not None
         return finding
 
 
@@ -335,7 +474,7 @@ class _D3PartitionState:
     last_availability_time: Optional[Decimal] = None
     # Active window accumulators keyed by (node_scoped_id, Direction)
     active_neighbors: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
-    active_obs_ids: Dict[Tuple[str, Direction], List[str]] = field(default_factory=dict)
+    active_obs_ids: Dict[Tuple[str, Direction], _BoundedEvidenceAccumulator] = field(default_factory=dict)
     active_limitations: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
     # Bounded historical prior degrees per (node_scoped_id, Direction)
     history: Dict[Tuple[str, Direction], Deque[int]] = field(default_factory=dict)
@@ -365,6 +504,9 @@ class NodeDegreeAnomalyDetector:
         self,
         part: Tuple[str, str],
         state: _D3PartitionState,
+        *,
+        anomalous_only: bool = False,
+        stats: Optional[StreamingRunStats] = None,
     ) -> List[AnomalyFinding]:
         if state.current_window_start is None or state.current_window_end is None:
             return []
@@ -402,29 +544,31 @@ class NodeDegreeAnomalyDetector:
 
             prior_values = [float(v) for v in hist_deque]
             limitations = set(state.active_limitations.get(key, set()))
+            hist_ref: Optional[Dict[str, Any]] = None
 
             if len(prior_values) < self.config.d3_min_history_windows:
                 reason_code = AnomalyReasonCode.COLD_START_NODE_WINDOW_HISTORY
                 anomaly_score = 0.0
                 is_anomalous = False
-                hist_ref: Dict[str, Any] = {
-                    "direction": direction.value,
-                    "history_window_count": len(prior_values),
-                    "min_history_windows": self.config.d3_min_history_windows,
-                    "median": _median(prior_values) if prior_values else None,
-                    "mad": None,
-                    "mean_ad": None,
-                    "delta": None,
-                    "raw_scale": None,
-                    "effective_scale": None,
-                    "scale": None,
-                    "scale_floor": None,
-                    "scale_method": "cold_start",
-                    "below_min_delta_floor": False,
-                    "unclamped_floored_z": None,
-                    "robust_z_threshold": self.config.d3_robust_z_threshold,
-                    "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
-                }
+                if not anomalous_only:
+                    hist_ref = {
+                        "direction": direction.value,
+                        "history_window_count": len(prior_values),
+                        "min_history_windows": self.config.d3_min_history_windows,
+                        "median": _median(prior_values) if prior_values else None,
+                        "mad": None,
+                        "mean_ad": None,
+                        "delta": None,
+                        "raw_scale": None,
+                        "effective_scale": None,
+                        "scale": None,
+                        "scale_floor": None,
+                        "scale_method": "cold_start",
+                        "below_min_delta_floor": False,
+                        "unclamped_floored_z": None,
+                        "robust_z_threshold": self.config.d3_robust_z_threshold,
+                        "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
+                    }
             else:
                 med = _median(prior_values)
                 delta = float(observed_degree) - med
@@ -498,33 +642,40 @@ class NodeDegreeAnomalyDetector:
                         is_anomalous = anomaly_score >= z_thresh
                         reason_code = exceeded_reason if is_anomalous else AnomalyReasonCode.DEGREE_WITHIN_BASELINE
 
-                hist_ref = {
-                    "direction": direction.value,
-                    "history_window_count": len(prior_values),
-                    "min_history_windows": self.config.d3_min_history_windows,
-                    "median": med,
-                    "mad": mad,
-                    "mean_ad": mean_ad,
-                    "delta": delta,
-                    "raw_scale": raw_scale,
-                    "effective_scale": effective_scale,
-                    "scale": effective_scale,
-                    "scale_floor": scale_floor,
-                    "scale_method": scale_method,
-                    "below_min_delta_floor": below_min_delta_floor,
-                    "unclamped_floored_z": unclamped_floored_z,
-                    "robust_z_threshold": z_thresh,
-                    "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
-                }
+                if not anomalous_only or is_anomalous:
+                    hist_ref = {
+                        "direction": direction.value,
+                        "history_window_count": len(prior_values),
+                        "min_history_windows": self.config.d3_min_history_windows,
+                        "median": med,
+                        "mad": mad,
+                        "mean_ad": mean_ad,
+                        "delta": delta,
+                        "raw_scale": raw_scale,
+                        "effective_scale": effective_scale,
+                        "scale": effective_scale,
+                        "scale_floor": scale_floor,
+                        "scale_method": scale_method,
+                        "below_min_delta_floor": below_min_delta_floor,
+                        "unclamped_floored_z": unclamped_floored_z,
+                        "robust_z_threshold": z_thresh,
+                        "zero_mad_min_delta": self.config.d3_zero_mad_min_delta,
+                    }
 
-            evidence_ids, total_obs, final_limitations = _bound_evidence_ids(
-                state.active_obs_ids.get(key, ()),
-                self.config.max_evidence_ids,
-                limitations,
-            )
+            emitted_finding: Optional[AnomalyFinding] = None
+            if not anomalous_only or is_anomalous:
+                acc = state.active_obs_ids.get(key)
+                if acc is not None:
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(limitations)
+                else:
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(limitations)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
 
-            findings.append(
-                AnomalyFinding(
+                emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
                     subject_type=f"NODE_{direction.value}_DEGREE",
                     subject_id=node_scoped_id,
@@ -533,16 +684,19 @@ class NodeDegreeAnomalyDetector:
                     window_start=w_start,
                     window_end=w_end,
                     observed_value=float(observed_degree),
-                    historical_reference=hist_ref,
+                    historical_reference=hist_ref if hist_ref is not None else {},
                     anomaly_score=anomaly_score,
                     is_anomalous=is_anomalous,
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
-            )
+                findings.append(emitted_finding)
+
+            _record_stats(stats, self.DETECTOR_ID, reason_code, is_anomalous)
             to_commit.append((key, observed_degree))
 
         # Commit window degrees to history STRICTLY AFTER scoring every node in this window
@@ -560,7 +714,13 @@ class NodeDegreeAnomalyDetector:
 
         return findings
 
-    def process_event(self, event: TemporalFlowEvent) -> List[AnomalyFinding]:
+    def process_event(
+        self,
+        event: TemporalFlowEvent,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         """Ingest one event into the current tumbling window, flushing completed windows."""
         part = partition_key(event, per_sensor=self.config.per_sensor_isolation)
         state = self._partitions.get(part)
@@ -589,29 +749,49 @@ class NodeDegreeAnomalyDetector:
                     f"{self.DETECTOR_ID} received out-of-order window {w_start} < {state.current_window_start}"
                 )
             if w_start > state.current_window_start:
-                emitted = self._flush_partition_window(part, state)
+                emitted = self._flush_partition_window(
+                    part, state, anomalous_only=anomalous_only, stats=_stats
+                )
 
         state.current_window_start = w_start
         state.current_window_end = w_end
         state.last_availability_time = event.availability_time
 
+        max_ev = self.config.max_evidence_ids
         out_key = (event.src_scoped_id, Direction.OUTBOUND)
         state.active_neighbors.setdefault(out_key, set()).add(event.dst_scoped_id)
-        state.active_obs_ids.setdefault(out_key, []).append(event.observation_id)
+        out_acc = state.active_obs_ids.get(out_key)
+        if out_acc is None:
+            out_acc = _BoundedEvidenceAccumulator(max_ev)
+            state.active_obs_ids[out_key] = out_acc
+        out_acc.add(event.observation_id)
         state.active_limitations.setdefault(out_key, set()).update(event.limitations)
 
         in_key = (event.dst_scoped_id, Direction.INBOUND)
         state.active_neighbors.setdefault(in_key, set()).add(event.src_scoped_id)
-        state.active_obs_ids.setdefault(in_key, []).append(event.observation_id)
+        in_acc = state.active_obs_ids.get(in_key)
+        if in_acc is None:
+            in_acc = _BoundedEvidenceAccumulator(max_ev)
+            state.active_obs_ids[in_key] = in_acc
+        in_acc.add(event.observation_id)
         state.active_limitations.setdefault(in_key, set()).update(event.limitations)
 
         return emitted
 
-    def finalize(self) -> List[AnomalyFinding]:
+    def finalize(
+        self,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         """Flush and score all remaining open tumbling windows across all partitions."""
         emitted: List[AnomalyFinding] = []
         for part in sorted(self._partitions.keys()):
-            emitted.extend(self._flush_partition_window(part, self._partitions[part]))
+            emitted.extend(
+                self._flush_partition_window(
+                    part, self._partitions[part], anomalous_only=anomalous_only, stats=_stats
+                )
+            )
         return emitted
 
     flush = finalize
@@ -628,7 +808,7 @@ class _B0FlowRatePartitionState:
     last_flushed_window_start: Optional[Decimal] = None
     last_availability_time: Optional[Decimal] = None
     src_counts: Dict[str, int] = field(default_factory=dict)
-    src_obs_ids: Dict[str, List[str]] = field(default_factory=dict)
+    src_obs_ids: Dict[str, _BoundedEvidenceAccumulator] = field(default_factory=dict)
     src_limitations: Dict[str, Set[str]] = field(default_factory=dict)
 
 
@@ -646,6 +826,9 @@ class StaticFlowRateBaseline:
         self,
         part: Tuple[str, str],
         state: _B0FlowRatePartitionState,
+        *,
+        anomalous_only: bool = False,
+        stats: Optional[StreamingRunStats] = None,
     ) -> List[AnomalyFinding]:
         if state.current_window_start is None or state.current_window_end is None:
             return []
@@ -665,13 +848,20 @@ class StaticFlowRateBaseline:
                 if is_anomalous
                 else AnomalyReasonCode.STATIC_FLOW_RATE_WITHIN_THRESHOLD
             )
-            evidence_ids, total_obs, final_limitations = _bound_evidence_ids(
-                state.src_obs_ids.get(src_scoped_id, ()),
-                self.config.max_evidence_ids,
-                state.src_limitations.get(src_scoped_id, set()),
-            )
-            findings.append(
-                AnomalyFinding(
+            emitted_finding: Optional[AnomalyFinding] = None
+            if not anomalous_only or is_anomalous:
+                acc = state.src_obs_ids.get(src_scoped_id)
+                lims = state.src_limitations.get(src_scoped_id, set())
+                if acc is not None:
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(lims)
+                else:
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(lims)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
+                emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
                     subject_type="SOURCE_FLOW_RATE",
                     subject_id=src_scoped_id,
@@ -689,10 +879,12 @@ class StaticFlowRateBaseline:
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
-            )
+                findings.append(emitted_finding)
+            _record_stats(stats, self.DETECTOR_ID, reason_code, is_anomalous)
 
         state.src_counts.clear()
         state.src_obs_ids.clear()
@@ -702,7 +894,13 @@ class StaticFlowRateBaseline:
         state.current_window_end = None
         return findings
 
-    def process_event(self, event: TemporalFlowEvent) -> List[AnomalyFinding]:
+    def process_event(
+        self,
+        event: TemporalFlowEvent,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         part = partition_key(event, per_sensor=self.config.per_sensor_isolation)
         state = self._partitions.get(part)
         if state is None:
@@ -724,21 +922,36 @@ class StaticFlowRateBaseline:
 
         emitted: List[AnomalyFinding] = []
         if state.current_window_start is not None and w_start > state.current_window_start:
-            emitted = self._flush_partition_window(part, state)
+            emitted = self._flush_partition_window(
+                part, state, anomalous_only=anomalous_only, stats=_stats
+            )
 
         state.current_window_start = w_start
         state.current_window_end = w_end
         state.last_availability_time = event.availability_time
 
         state.src_counts[event.src_scoped_id] = state.src_counts.get(event.src_scoped_id, 0) + 1
-        state.src_obs_ids.setdefault(event.src_scoped_id, []).append(event.observation_id)
+        acc = state.src_obs_ids.get(event.src_scoped_id)
+        if acc is None:
+            acc = _BoundedEvidenceAccumulator(self.config.max_evidence_ids)
+            state.src_obs_ids[event.src_scoped_id] = acc
+        acc.add(event.observation_id)
         state.src_limitations.setdefault(event.src_scoped_id, set()).update(event.limitations)
         return emitted
 
-    def finalize(self) -> List[AnomalyFinding]:
+    def finalize(
+        self,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         emitted: List[AnomalyFinding] = []
         for part in sorted(self._partitions.keys()):
-            emitted.extend(self._flush_partition_window(part, self._partitions[part]))
+            emitted.extend(
+                self._flush_partition_window(
+                    part, self._partitions[part], anomalous_only=anomalous_only, stats=_stats
+                )
+            )
         return emitted
 
     flush = finalize
@@ -751,7 +964,7 @@ class _B0NodeDegreePartitionState:
     last_flushed_window_start: Optional[Decimal] = None
     last_availability_time: Optional[Decimal] = None
     active_neighbors: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
-    active_obs_ids: Dict[Tuple[str, Direction], List[str]] = field(default_factory=dict)
+    active_obs_ids: Dict[Tuple[str, Direction], _BoundedEvidenceAccumulator] = field(default_factory=dict)
     active_limitations: Dict[Tuple[str, Direction], Set[str]] = field(default_factory=dict)
 
 
@@ -769,6 +982,9 @@ class StaticNodeDegreeBaseline:
         self,
         part: Tuple[str, str],
         state: _B0NodeDegreePartitionState,
+        *,
+        anomalous_only: bool = False,
+        stats: Optional[StreamingRunStats] = None,
     ) -> List[AnomalyFinding]:
         if state.current_window_start is None or state.current_window_end is None:
             return []
@@ -793,13 +1009,20 @@ class StaticNodeDegreeBaseline:
                 if is_anomalous
                 else AnomalyReasonCode.STATIC_NODE_DEGREE_WITHIN_THRESHOLD
             )
-            evidence_ids, total_obs, final_limitations = _bound_evidence_ids(
-                state.active_obs_ids.get(key, ()),
-                self.config.max_evidence_ids,
-                state.active_limitations.get(key, set()),
-            )
-            findings.append(
-                AnomalyFinding(
+            emitted_finding: Optional[AnomalyFinding] = None
+            if not anomalous_only or is_anomalous:
+                acc = state.active_obs_ids.get(key)
+                lims = state.active_limitations.get(key, set())
+                if acc is not None:
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(lims)
+                else:
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(lims)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
+                emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
                     subject_type=f"NODE_{direction.value}_DEGREE",
                     subject_id=node_scoped_id,
@@ -818,10 +1041,12 @@ class StaticNodeDegreeBaseline:
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
-            )
+                findings.append(emitted_finding)
+            _record_stats(stats, self.DETECTOR_ID, reason_code, is_anomalous)
 
         state.active_neighbors.clear()
         state.active_obs_ids.clear()
@@ -831,7 +1056,13 @@ class StaticNodeDegreeBaseline:
         state.current_window_end = None
         return findings
 
-    def process_event(self, event: TemporalFlowEvent) -> List[AnomalyFinding]:
+    def process_event(
+        self,
+        event: TemporalFlowEvent,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         part = partition_key(event, per_sensor=self.config.per_sensor_isolation)
         state = self._partitions.get(part)
         if state is None:
@@ -853,27 +1084,47 @@ class StaticNodeDegreeBaseline:
 
         emitted: List[AnomalyFinding] = []
         if state.current_window_start is not None and w_start > state.current_window_start:
-            emitted = self._flush_partition_window(part, state)
+            emitted = self._flush_partition_window(
+                part, state, anomalous_only=anomalous_only, stats=_stats
+            )
 
         state.current_window_start = w_start
         state.current_window_end = w_end
         state.last_availability_time = event.availability_time
 
+        max_ev = self.config.max_evidence_ids
         out_key = (event.src_scoped_id, Direction.OUTBOUND)
         state.active_neighbors.setdefault(out_key, set()).add(event.dst_scoped_id)
-        state.active_obs_ids.setdefault(out_key, []).append(event.observation_id)
+        out_acc = state.active_obs_ids.get(out_key)
+        if out_acc is None:
+            out_acc = _BoundedEvidenceAccumulator(max_ev)
+            state.active_obs_ids[out_key] = out_acc
+        out_acc.add(event.observation_id)
         state.active_limitations.setdefault(out_key, set()).update(event.limitations)
 
         in_key = (event.dst_scoped_id, Direction.INBOUND)
         state.active_neighbors.setdefault(in_key, set()).add(event.src_scoped_id)
-        state.active_obs_ids.setdefault(in_key, []).append(event.observation_id)
+        in_acc = state.active_obs_ids.get(in_key)
+        if in_acc is None:
+            in_acc = _BoundedEvidenceAccumulator(max_ev)
+            state.active_obs_ids[in_key] = in_acc
+        in_acc.add(event.observation_id)
         state.active_limitations.setdefault(in_key, set()).update(event.limitations)
         return emitted
 
-    def finalize(self) -> List[AnomalyFinding]:
+    def finalize(
+        self,
+        *,
+        anomalous_only: bool = False,
+        _stats: Optional[StreamingRunStats] = None,
+    ) -> List[AnomalyFinding]:
         emitted: List[AnomalyFinding] = []
         for part in sorted(self._partitions.keys()):
-            emitted.extend(self._flush_partition_window(part, self._partitions[part]))
+            emitted.extend(
+                self._flush_partition_window(
+                    part, self._partitions[part], anomalous_only=anomalous_only, stats=_stats
+                )
+            )
         return emitted
 
     flush = finalize
@@ -906,46 +1157,190 @@ class AnomalyDetectionPipeline:
         self.include_baselines = bool(include_baselines)
         self._config_fingerprint = self.config.config_fingerprint()
 
-    def run(self, events: Iterable[TemporalFlowEvent]) -> PipelineResult:
+    def stream(
+        self,
+        events: Iterable[TemporalFlowEvent],
+        *,
+        anomalous_only: bool = True,
+        max_events: Optional[int] = None,
+        stats: Optional[StreamingRunStats] = None,
+    ) -> Iterator[AnomalyFinding]:
+        """Stream findings incrementally via a true Python generator without retaining outputs.
+
+        Guarantees:
+        - Every detector updates its prequential state identically regardless of ``anomalous_only``.
+        - When ``anomalous_only=True`` (default), non-anomalous ``AnomalyFinding`` objects are
+          never allocated and only anomalous findings are yielded.
+        - Per-detector output sequence is bit-for-bit identical (including ``finding_id``) to
+          ``run(events, anomalous_only=anomalous_only).findings_by_detector[det_id]``.
+        - ``stats`` (when supplied) is updated incrementally and finalized accurately under
+          normal completion (``COMPLETED``), ``max_events`` truncation (``TRUNCATED_MAX_EVENTS``),
+          early generator closure (``CLOSED_EARLY``), and exceptions (``ERROR``).
+        """
+        if not isinstance(anomalous_only, bool):
+            raise ValueError(f"anomalous_only must be a bool, got {anomalous_only!r}")
+        if max_events is not None:
+            if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events <= 0:
+                raise ValueError(f"max_events must be a positive integer or None, got {max_events!r}")
+        if stats is not None:
+            if not isinstance(stats, StreamingRunStats):
+                raise ValueError(f"stats must be StreamingRunStats or None, got {type(stats).__name__}")
+            if stats.termination_reason != "NOT_STARTED":
+                raise ValueError(
+                    f"StreamingRunStats instance has already been used (termination_reason={stats.termination_reason!r}); "
+                    "pass a fresh StreamingRunStats()"
+                )
+            # Claim stats eagerly so two unstarted stream() calls cannot share one StreamingRunStats
+            stats.config_fingerprint = self._config_fingerprint
+            stats.d2_score_mode = self.config.d2_score_mode.value
+            stats.d2_address_scope_policy = self.config.d2_address_scope_policy.value
+            stats.anomalous_only = anomalous_only
+            stats.include_baselines = self.include_baselines
+            stats.completed = False
+            stats.terminated_early = False
+            stats.truncated_by_max_events = False
+            stats.termination_reason = "INITIALIZED"
+            stats.error_type = None
+            stats.error_message = None
+
+        def _mark_emitted(finding: AnomalyFinding) -> AnomalyFinding:
+            if stats is not None:
+                stats.findings_emitted += 1
+                stats.data_quality_limitations.update(finding.data_quality_limitations)
+            return finding
+
+        def _generator() -> Iterator[AnomalyFinding]:
+            d1 = NewConnectionDetector(self.config)
+            d2 = RareConnectionDetector(self.config)
+            d3 = NodeDegreeAnomalyDetector(self.config)
+            b0_flow: Optional[StaticFlowRateBaseline] = (
+                StaticFlowRateBaseline(self.config) if self.include_baselines else None
+            )
+            b0_deg: Optional[StaticNodeDegreeBaseline] = (
+                StaticNodeDegreeBaseline(self.config) if self.include_baselines else None
+            )
+
+            if stats is not None:
+                stats.termination_reason = "IN_PROGRESS"
+
+            events_processed = 0
+            truncated_by_max_events = False
+            finished_cleanly = False
+            closed_early = False
+            caught_error: Optional[BaseException] = None
+
+            try:
+                for event in events:
+                    if max_events is not None and events_processed >= max_events:
+                        truncated_by_max_events = True
+                        break
+
+                    events_processed += 1
+                    if stats is not None:
+                        stats.events_processed = events_processed
+                        stats.routing_domains.add(event.routing_domain_id)
+                        stats.sensor_ids.add(event.sensor_id)
+                        stats.data_quality_limitations.update(event.limitations)
+
+                    f_d1, r_d1, a_d1 = d1.score_and_update_optional(event, anomalous_only=anomalous_only)
+                    _record_stats(stats, NewConnectionDetector.DETECTOR_ID, r_d1, a_d1)
+                    if f_d1 is not None:
+                        yield _mark_emitted(f_d1)
+
+                    f_d2, r_d2, a_d2 = d2.score_and_update_optional(event, anomalous_only=anomalous_only)
+                    _record_stats(stats, RareConnectionDetector.DETECTOR_ID, r_d2, a_d2)
+                    if f_d2 is not None:
+                        yield _mark_emitted(f_d2)
+
+                    for f_d3 in d3.process_event(event, anomalous_only=anomalous_only, _stats=stats):
+                        yield _mark_emitted(f_d3)
+
+                    if b0_flow is not None:
+                        for f_bf in b0_flow.process_event(event, anomalous_only=anomalous_only, _stats=stats):
+                            yield _mark_emitted(f_bf)
+
+                    if b0_deg is not None:
+                        for f_bd in b0_deg.process_event(event, anomalous_only=anomalous_only, _stats=stats):
+                            yield _mark_emitted(f_bd)
+
+                for f_d3 in d3.finalize(anomalous_only=anomalous_only, _stats=stats):
+                    yield _mark_emitted(f_d3)
+                if b0_flow is not None:
+                    for f_bf in b0_flow.finalize(anomalous_only=anomalous_only, _stats=stats):
+                        yield _mark_emitted(f_bf)
+                if b0_deg is not None:
+                    for f_bd in b0_deg.finalize(anomalous_only=anomalous_only, _stats=stats):
+                        yield _mark_emitted(f_bd)
+
+                finished_cleanly = True
+            except GeneratorExit:
+                closed_early = True
+                raise
+            except BaseException as exc:
+                caught_error = exc
+                raise
+            finally:
+                try:
+                    close_fn = getattr(events, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                except BaseException as close_exc:
+                    if caught_error is None:
+                        caught_error = close_exc
+                    raise
+                finally:
+                    if stats is not None:
+                        if truncated_by_max_events:
+                            stats.truncated_by_max_events = True
+                            stats.data_quality_limitations.add(
+                                DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value
+                            )
+                        if caught_error is not None:
+                            stats.completed = False
+                            stats.terminated_early = True
+                            stats.termination_reason = "ERROR"
+                            stats.error_type = type(caught_error).__name__
+                            stats.error_message = str(caught_error)
+                        elif closed_early:
+                            stats.completed = False
+                            stats.terminated_early = True
+                            stats.termination_reason = "CLOSED_EARLY"
+                        elif truncated_by_max_events:
+                            stats.completed = False
+                            stats.terminated_early = True
+                            stats.termination_reason = "TRUNCATED_MAX_EVENTS"
+                        elif finished_cleanly:
+                            stats.completed = True
+                            stats.terminated_early = False
+                            stats.termination_reason = "COMPLETED"
+                        stats.refresh_coverage_flags()
+
+        return _generator()
+
+    def run(
+        self,
+        events: Iterable[TemporalFlowEvent],
+        *,
+        anomalous_only: bool = False,
+    ) -> PipelineResult:
         """Execute all configured detectors over an ordered ``TemporalFlowEvent`` stream.
 
         Creates fresh detector state on each invocation so repeated runs over identical
-        inputs are strictly idempotent and deterministic.
+        inputs are strictly idempotent and deterministic. Default ``anomalous_only=False``
+        preserves full backward compatibility.
         """
-        d1 = NewConnectionDetector(self.config)
-        d2 = RareConnectionDetector(self.config)
-        d3 = NodeDegreeAnomalyDetector(self.config)
-
         by_detector: Dict[str, List[AnomalyFinding]] = {
             NewConnectionDetector.DETECTOR_ID: [],
             RareConnectionDetector.DETECTOR_ID: [],
             NodeDegreeAnomalyDetector.DETECTOR_ID: [],
         }
-
-        b0_flow: Optional[StaticFlowRateBaseline] = None
-        b0_deg: Optional[StaticNodeDegreeBaseline] = None
         if self.include_baselines:
-            b0_flow = StaticFlowRateBaseline(self.config)
-            b0_deg = StaticNodeDegreeBaseline(self.config)
             by_detector[StaticFlowRateBaseline.DETECTOR_ID] = []
             by_detector[StaticNodeDegreeBaseline.DETECTOR_ID] = []
 
-        events_processed = 0
-        for event in events:
-            events_processed += 1
-            by_detector[NewConnectionDetector.DETECTOR_ID].append(d1.score_and_update(event))
-            by_detector[RareConnectionDetector.DETECTOR_ID].append(d2.score_and_update(event))
-            by_detector[NodeDegreeAnomalyDetector.DETECTOR_ID].extend(d3.process_event(event))
-            if b0_flow is not None:
-                by_detector[StaticFlowRateBaseline.DETECTOR_ID].extend(b0_flow.process_event(event))
-            if b0_deg is not None:
-                by_detector[StaticNodeDegreeBaseline.DETECTOR_ID].extend(b0_deg.process_event(event))
-
-        by_detector[NodeDegreeAnomalyDetector.DETECTOR_ID].extend(d3.finalize())
-        if b0_flow is not None:
-            by_detector[StaticFlowRateBaseline.DETECTOR_ID].extend(b0_flow.finalize())
-        if b0_deg is not None:
-            by_detector[StaticNodeDegreeBaseline.DETECTOR_ID].extend(b0_deg.finalize())
+        run_stats = StreamingRunStats()
+        for finding in self.stream(events, anomalous_only=anomalous_only, stats=run_stats):
+            by_detector[finding.detector_id].append(finding)
 
         all_findings: List[AnomalyFinding] = []
         frozen_by_detector: Dict[str, Tuple[AnomalyFinding, ...]] = {}
@@ -957,6 +1352,6 @@ class AnomalyDetectionPipeline:
         return PipelineResult(
             findings=tuple(all_findings),
             findings_by_detector=frozen_by_detector,
-            events_processed=events_processed,
+            events_processed=run_stats.events_processed,
             config_fingerprint=self._config_fingerprint,
         )

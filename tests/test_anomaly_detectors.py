@@ -5,10 +5,12 @@ universal static baselines (B0), partition isolation, and zero-lookahead invaria
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal, localcontext
 import json
 import math
-from typing import List
+import types
+from typing import Iterator, List
 
 import pytest
 
@@ -19,16 +21,24 @@ from src.anomaly.detectors import (
     RareConnectionDetector,
     StaticFlowRateBaseline,
     StaticNodeDegreeBaseline,
+    _BoundedEvidenceAccumulator,
 )
 from src.anomaly.models import (
+    ANOMALY_FINDING_SCHEMA_VERSION,
+    STREAMING_RUN_STATS_SCHEMA_VERSION,
     AddressScopePolicy,
     AnalyticsConfig,
+    AnomalyFinding,
     AnomalyReasonCode,
     D2ScoreMode,
     DataQualityLimitation,
     EdgeIdentityMode,
+    EvidenceCountSemantics,
+    IngestionQualityReport,
+    StreamingRunStats,
     TemporalFlowEvent,
     TimestampAvailabilityPolicy,
+    compute_finding_id,
 )
 from src.anomaly.replay_adapter import OfflineReplayAdapter
 from src.anomaly.temporal import extract_temporal_event
@@ -875,16 +885,26 @@ def test_d2_address_scope_policy_suppression_isolation_and_monotonic_guard():
     res_all = AnomalyDetectionPipeline(cfg_all, include_baselines=True).run(events)
     res_mcast = AnomalyDetectionPipeline(cfg_mcast, include_baselines=True).run(events)
 
-    # D1, D3, B0 MUST be 100% invariant to d2_address_scope_policy (ignoring config_fingerprint)
+    # D1, D3, B0 MUST be 100% invariant to d2_address_scope_policy (ignoring config_fingerprint and
+    # config-bound finding_id), while finding_id MUST reflect the config_fingerprint change.
     for det_id in (
         NewConnectionDetector.DETECTOR_ID,
         NodeDegreeAnomalyDetector.DETECTOR_ID,
         StaticFlowRateBaseline.DETECTOR_ID,
         StaticNodeDegreeBaseline.DETECTOR_ID,
     ):
-        a = [{k: v for k, v in f.to_dict().items() if k != "config_fingerprint"} for f in res_all.findings_by_detector[det_id]]
-        b = [{k: v for k, v in f.to_dict().items() if k != "config_fingerprint"} for f in res_mcast.findings_by_detector[det_id]]
+        a = [
+            {k: v for k, v in f.to_dict().items() if k not in ("config_fingerprint", "finding_id")}
+            for f in res_all.findings_by_detector[det_id]
+        ]
+        b = [
+            {k: v for k, v in f.to_dict().items() if k not in ("config_fingerprint", "finding_id")}
+            for f in res_mcast.findings_by_detector[det_id]
+        ]
         assert a == b
+        assert [f.finding_id for f in res_all.findings_by_detector[det_id]] != [
+            f.finding_id for f in res_mcast.findings_by_detector[det_id]
+        ]
 
     # D2 under INCLUDE_ALL scores M1 (224.0.0.252); under SUPPRESS_LINK_LOCAL_MULTICAST suppresses M0 & M1
     d2_all = res_all.findings_by_detector[RareConnectionDetector.DETECTOR_ID]
@@ -905,3 +925,582 @@ def test_d2_address_scope_policy_suppression_isolation_and_monotonic_guard():
     det_ooo.score_and_update(_make_event("M_OK", "200", src_ip="10.0.0.1", dst_ip="224.0.0.252", proto="udp"))
     with pytest.raises(ValueError, match="out-of-order"):
         det_ooo.score_and_update(_make_event("M_OLD", "150", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+
+
+# ---------------------------------------------------------------------------
+# Phase 6B-3: Anomalous-Only Streaming, Bounded Evidence & Phase 7 Contracts
+# ---------------------------------------------------------------------------
+
+def _build_multi_detector_stream_events() -> List[TemporalFlowEvent]:
+    """Build an ordered multi-domain/multi-sensor stream triggering D1, D2, D3, and B0 anomalies."""
+    events: List[TemporalFlowEvent] = []
+    # Windows 0..4 (60s windows): steady traffic for 10.0.0.1 -> 10.0.0.2 + 1 rare edge 10.0.0.9
+    ts = 0
+    for w in range(5):
+        base = w * 60 + 5
+        for i in range(6):
+            ts = base + i
+            events.append(
+                _make_event(
+                    f"S_W{w}_{i}",
+                    str(ts),
+                    src_ip="10.0.0.1",
+                    dst_ip="10.0.0.2",
+                    domain="dom-a",
+                    sensor="s1",
+                )
+            )
+        if w == 0:
+            events.append(
+                _make_event(
+                    "S_RARE_SEED",
+                    str(base + 20),
+                    src_ip="10.0.0.1",
+                    dst_ip="10.0.0.9",
+                    domain="dom-a",
+                    sensor="s1",
+                )
+            )
+        # Parallel second domain with identical RFC1918 IP to test strict isolation
+        events.append(
+            _make_event(
+                f"S_DOMB_W{w}",
+                str(base + 30),
+                src_ip="10.0.0.1",
+                dst_ip="10.0.0.2",
+                domain="dom-b",
+                sensor="s2",
+            )
+        )
+    # Window 5 (300..360): triggers D2 rare callback, D1 unseen edges, D3 degree spike, and B0 flow/degree
+    w5 = 5 * 60 + 5
+    events.append(
+        _make_event("S_RARE_HIT", str(w5), src_ip="10.0.0.1", dst_ip="10.0.0.9", domain="dom-a", sensor="s1")
+    )
+    for k in range(12):
+        events.append(
+            _make_event(
+                f"S_SCAN_{k}",
+                str(w5 + 1 + k),
+                src_ip="10.0.0.1",
+                dst_ip=f"10.0.9.{k + 1}",
+                domain="dom-a",
+                sensor="s1",
+            )
+        )
+    events.sort(key=lambda ev: (ev.availability_time, ev.event_time, ev.observation_id))
+    return events
+
+
+def test_pipeline_stream_true_generator_and_detector_equivalence():
+    """Verify pipeline.stream() is a real lazy generator with bit-for-bit per-detector parity to run()."""
+    cfg = AnalyticsConfig(
+        window_seconds=60,
+        d1_min_global_history=5,
+        d1_min_source_history=5,
+        d2_min_global_history=5,
+        d2_min_source_support=10,
+        d2_min_distinct_destinations=2,
+        d2_surprisal_threshold=2.0,
+        d3_min_history_windows=4,
+        d3_zero_mad_min_delta=3,
+        b0_flow_rate_threshold=8,
+        b0_node_degree_threshold=6,
+    )
+    events = _build_multi_detector_stream_events()
+    pipeline = AnomalyDetectionPipeline(cfg, include_baselines=True)
+
+    # 1. Verify true lazy generator behavior (consumer pulls 1 finding without exhausting upstream)
+    consumed = 0
+
+    def _tracking_source() -> Iterator[TemporalFlowEvent]:
+        nonlocal consumed
+        for ev in events:
+            consumed += 1
+            yield ev
+
+    gen_lazy = pipeline.stream(_tracking_source(), anomalous_only=True)
+    assert isinstance(gen_lazy, types.GeneratorType)
+    assert consumed == 0  # Nothing pulled before first next()
+    first_anomaly = next(gen_lazy)
+    assert first_anomaly.is_anomalous is True
+    assert 0 < consumed < len(events)  # Stopped strictly before exhausting upstream!
+    gen_lazy.close()
+
+    # 2. Exact per-detector parity: stream(anomalous_only=True) == filtered run(anomalous_only=False)
+    res_full = pipeline.run(events, anomalous_only=False)
+    res_anom_run = pipeline.run(events, anomalous_only=True)
+    streamed_anom = list(pipeline.stream(events, anomalous_only=True))
+    streamed_all = list(pipeline.stream(events, anomalous_only=False))
+
+    assert len(streamed_anom) > 0
+    assert all(f.is_anomalous for f in streamed_anom)
+    # Verify all 5 configured detectors actually produced >=1 anomaly in this fixture
+    emitted_det_ids = {f.detector_id for f in streamed_anom}
+    assert emitted_det_ids == {
+        NewConnectionDetector.DETECTOR_ID,
+        RareConnectionDetector.DETECTOR_ID,
+        NodeDegreeAnomalyDetector.DETECTOR_ID,
+        StaticFlowRateBaseline.DETECTOR_ID,
+        StaticNodeDegreeBaseline.DETECTOR_ID,
+    }
+
+    for det_id, full_det_findings in res_full.findings_by_detector.items():
+        expected_anom = [f.to_dict() for f in full_det_findings if f.is_anomalous]
+        actual_stream_anom = [f.to_dict() for f in streamed_anom if f.detector_id == det_id]
+        actual_run_anom = [f.to_dict() for f in res_anom_run.findings_by_detector[det_id]]
+        actual_stream_all = [f.to_dict() for f in streamed_all if f.detector_id == det_id]
+
+        assert actual_stream_anom == expected_anom
+        assert actual_run_anom == expected_anom
+        assert actual_stream_all == [f.to_dict() for f in full_det_findings]
+
+    # 3. Strict zero-lookahead invariance in streaming mode (prefix truncation)
+    cutoff = Decimal("240")
+    prefix_events = [ev for ev in events if ev.availability_time < cutoff]
+    stream_prefix = list(pipeline.stream(prefix_events, anomalous_only=True))
+    for det_id in (
+        NewConnectionDetector.DETECTOR_ID,
+        RareConnectionDetector.DETECTOR_ID,
+        NodeDegreeAnomalyDetector.DETECTOR_ID,
+    ):
+        full_before_cutoff = [
+            f.to_dict() for f in streamed_anom if f.detector_id == det_id and f.window_end <= cutoff
+        ]
+        prefix_det = [f.to_dict() for f in stream_prefix if f.detector_id == det_id]
+        assert prefix_det == full_before_cutoff
+
+
+def test_streaming_run_stats_lifecycle_completed_early_close_error_and_max_events():
+    """Verify StreamingRunStats accurately reports COMPLETED, CLOSED_EARLY, ERROR, and TRUNCATED_MAX_EVENTS."""
+    cfg = AnalyticsConfig(
+        window_seconds=60,
+        d1_min_global_history=5,
+        d1_min_source_history=5,
+        d2_min_global_history=5,
+        d2_min_source_support=10,
+        d2_min_distinct_destinations=2,
+        d2_surprisal_threshold=2.0,
+        d3_min_history_windows=4,
+        d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST,
+    )
+    events = _build_multi_detector_stream_events()
+    # Add a link-local multicast event at the end to verify suppressed_by_detector tracking
+    events.append(
+        _make_event(
+            "S_MCAST_END",
+            "350",
+            src_ip="10.0.0.1",
+            dst_ip="224.0.0.252",
+            proto="udp",
+            dst_port=5355,
+            domain="dom-a",
+            sensor="s1",
+        )
+    )
+    pipeline = AnomalyDetectionPipeline(cfg, include_baselines=True)
+
+    # 1. Normal completion
+    stats_ok = StreamingRunStats()
+    emitted_ok = list(pipeline.stream(events, anomalous_only=True, stats=stats_ok))
+    assert stats_ok.schema_version == STREAMING_RUN_STATS_SCHEMA_VERSION
+    assert stats_ok.completed is True
+    assert stats_ok.terminated_early is False
+    assert stats_ok.truncated_by_max_events is False
+    assert stats_ok.upstream_truncated is False
+    assert stats_ok.is_complete_coverage is True
+    assert stats_ok.termination_reason == "COMPLETED"
+    assert stats_ok.error_type is None
+    assert stats_ok.error_message is None
+    assert stats_ok.events_processed == len(events)
+    assert stats_ok.findings_emitted == len(emitted_ok)
+    assert stats_ok.findings_evaluated > stats_ok.findings_emitted
+    assert stats_ok.suppressed_by_detector[RareConnectionDetector.DETECTOR_ID] == 1
+    assert stats_ok.cold_start_by_detector[NewConnectionDetector.DETECTOR_ID] >= 5
+    assert stats_ok.routing_domains == {"dom-a", "dom-b"}
+    assert stats_ok.sensor_ids == {"s1", "s2"}
+    assert stats_ok.config_fingerprint == cfg.config_fingerprint()
+    # Strictly JSON-serializable without NaN/Inf
+    serialized = json.dumps(stats_ok.to_dict(), allow_nan=False)
+    assert '"termination_reason": "COMPLETED"' in serialized
+
+    # Reusing a StreamingRunStats fails closed immediately — even before starting the first generator!
+    with pytest.raises(ValueError, match="already been used"):
+        pipeline.stream(events, stats=stats_ok)
+    stats_double = StreamingRunStats()
+    g_first = pipeline.stream(events, stats=stats_double)
+    assert stats_double.termination_reason == "INITIALIZED"
+    with pytest.raises(ValueError, match="already been used"):
+        pipeline.stream(events, stats=stats_double)
+    g_first.close()
+
+    # Early close inside a multi-finding D3/B0 finalize batch must NOT over-count findings_emitted!
+    stats_batch_close = StreamingRunStats()
+    g_batch = pipeline.stream(events, anomalous_only=False, stats=stats_batch_close)
+    yielded_before_close = 0
+    for f in g_batch:
+        yielded_before_close += 1
+        if f.detector_id == NodeDegreeAnomalyDetector.DETECTOR_ID:
+            g_batch.close()
+            break
+    assert stats_batch_close.termination_reason == "CLOSED_EARLY"
+    assert stats_batch_close.findings_emitted == yielded_before_close
+
+    # Upstream close() raising inside finally must still finalize stats with ERROR!
+    class _FailingCloseSource:
+        def __iter__(self):
+            return iter(events[:3])
+
+        def close(self):
+            raise IOError("upstream close failure")
+
+    stats_close_err = StreamingRunStats()
+    with pytest.raises(IOError, match="upstream close failure"):
+        list(pipeline.stream(_FailingCloseSource(), anomalous_only=True, stats=stats_close_err))
+    assert stats_close_err.completed is False
+    assert stats_close_err.terminated_early is True
+    assert stats_close_err.termination_reason == "ERROR"
+    assert stats_close_err.error_type == "OSError"
+
+    # 2. Early generator close (CLOSED_EARLY) closes upstream source cleanly
+    upstream_closed = False
+
+    def _closable_source() -> Iterator[TemporalFlowEvent]:
+        nonlocal upstream_closed
+        try:
+            for ev in events:
+                yield ev
+        finally:
+            upstream_closed = True
+
+    stats_early = StreamingRunStats()
+    gen_early = pipeline.stream(_closable_source(), anomalous_only=True, stats=stats_early)
+    _ = next(gen_early)
+    assert stats_early.completed is False
+    assert stats_early.termination_reason == "IN_PROGRESS"
+    gen_early.close()
+    assert upstream_closed is True
+    assert stats_early.completed is False
+    assert stats_early.terminated_early is True
+    assert stats_early.truncated_by_max_events is False
+    assert stats_early.termination_reason == "CLOSED_EARLY"
+    assert stats_early.events_processed < len(events)
+
+    # 3. Mid-stream exception (ERROR) records error_type and error_message accurately
+    err_source_closed = False
+
+    def _failing_source() -> Iterator[TemporalFlowEvent]:
+        nonlocal err_source_closed
+        try:
+            for idx, ev in enumerate(events):
+                if idx == 3:
+                    raise RuntimeError("simulated telemetry read failure")
+                yield ev
+        finally:
+            err_source_closed = True
+
+    stats_err = StreamingRunStats()
+    with pytest.raises(RuntimeError, match="simulated telemetry read failure"):
+        list(pipeline.stream(_failing_source(), anomalous_only=True, stats=stats_err))
+    assert err_source_closed is True
+    assert stats_err.completed is False
+    assert stats_err.terminated_early is True
+    assert stats_err.termination_reason == "ERROR"
+    assert stats_err.error_type == "RuntimeError"
+    assert "simulated telemetry read failure" in (stats_err.error_message or "")
+    assert stats_err.events_processed == 3
+
+    # 4. max_events truncation (< len(events)) vs exact length (== len(events))
+    stats_trunc = StreamingRunStats()
+    _ = list(pipeline.stream(events, anomalous_only=True, max_events=10, stats=stats_trunc))
+    assert stats_trunc.completed is False
+    assert stats_trunc.terminated_early is True
+    assert stats_trunc.truncated_by_max_events is True
+    assert stats_trunc.upstream_truncated is False
+    assert stats_trunc.is_complete_coverage is False
+    assert stats_trunc.termination_reason == "TRUNCATED_MAX_EVENTS"
+    assert stats_trunc.events_processed == 10
+    assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_trunc.data_quality_limitations
+
+    stats_exact = StreamingRunStats()
+    _ = list(pipeline.stream(events, anomalous_only=True, max_events=len(events), stats=stats_exact))
+    assert stats_exact.completed is True
+    assert stats_exact.terminated_early is False
+    assert stats_exact.truncated_by_max_events is False
+    assert stats_exact.is_complete_coverage is True
+    assert stats_exact.termination_reason == "COMPLETED"
+
+    # 4b. Upstream truncation (e.g., Neo4jFlowObservationReader or OfflineReplayAdapter max_events):
+    #     pipeline finishes its delivered slice (completed=True), MUST mark upstream_truncated=True
+    #     and is_complete_coverage=False so callers never mistake partial coverage for a full run.
+    upstream_trunc_report = IngestionQualityReport(
+        total_input=10,
+        accepted=10,
+        excluded_missing_start_ts=0,
+        excluded_missing_end_ts=0,
+        excluded_invalid_timestamp=0,
+        fallback_to_start_ts_count=0,
+        routing_domains=("dom-a",),
+        sensor_ids=("s1",),
+        truncated_by_max_events=True,
+    )
+    stats_up_pre = StreamingRunStats(ingestion_quality=upstream_trunc_report)
+    _ = list(pipeline.stream(events[:10], anomalous_only=True, stats=stats_up_pre))
+    assert stats_up_pre.completed is True
+    assert stats_up_pre.terminated_early is False
+    assert stats_up_pre.truncated_by_max_events is False
+    assert stats_up_pre.upstream_truncated is True
+    assert stats_up_pre.is_complete_coverage is False
+    assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_up_pre.data_quality_limitations
+    assert stats_up_pre.to_dict()["is_complete_coverage"] is False
+    assert stats_up_pre.to_dict()["upstream_truncated"] is True
+
+    # Also verify live callback wiring via OfflineReplayAdapter.iter_ordered_events(..., on_quality_report=...)
+    raw_lines = [
+        json.dumps(
+            {
+                "ts": f"{1000 + i}.0",
+                "uid": f"UPTR{i:03d}",
+                "id.orig_h": "10.0.0.1",
+                "id.orig_p": 40000 + i,
+                "id.resp_h": "10.0.0.2",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "duration": "0.1",
+            }
+        )
+        for i in range(15)
+    ]
+    raw_obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="dom-uptr"))
+    trunc_adapter = OfflineReplayAdapter(max_events=5)
+    stats_up_cb = StreamingRunStats()
+    ordered_stream = trunc_adapter.iter_ordered_events(
+        raw_obs, on_quality_report=stats_up_cb.attach_ingestion_quality
+    )
+    _ = list(pipeline.stream(ordered_stream, anomalous_only=True, stats=stats_up_cb))
+    assert stats_up_cb.events_processed == 5
+    assert stats_up_cb.completed is True
+    assert stats_up_cb.upstream_truncated is True
+    assert stats_up_cb.is_complete_coverage is False
+    assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_up_cb.data_quality_limitations
+
+    # 5. Eager argument validation before generator execution
+    with pytest.raises(ValueError, match="max_events"):
+        pipeline.stream(events, max_events=0)
+    with pytest.raises(ValueError, match="max_events"):
+        pipeline.stream(events, max_events=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="anomalous_only"):
+        pipeline.stream(events, anomalous_only="yes")  # type: ignore[arg-type]
+
+
+def test_bounded_evidence_accumulator_exactness_and_duplicate_honesty():
+    """Verify O(K) bounded accumulator matches full sort on unique IDs and behaves honestly on duplicates."""
+    # 1. 1,000 unique IDs with K=50 -> exact match to sorted(ids)[:50] & total==1000 in O(K) space
+    acc_unique = _BoundedEvidenceAccumulator(50)
+    raw_ids = [f"obs-{((i * 7919) % 1000):04d}" for i in range(1000)]
+    for oid in raw_ids:
+        acc_unique.add(oid)
+    assert len(acc_unique._top_set) == 50
+    assert len(acc_unique._max_heap) == 50
+    ev_ids, total, lims, sem1 = acc_unique.finalize({"APPROXIMATE_AVAILABILITY_TIME_END_EPOCH"})
+    assert ev_ids == tuple(sorted(set(raw_ids))[:50])
+    assert total == 1000
+    assert DataQualityLimitation.EVIDENCE_TRUNCATED.value in lims
+    assert sem1 == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+
+    # 2. Duplicates when distinct_count <= K (no overflow) -> 100% exact unique count
+    acc_no_ov = _BoundedEvidenceAccumulator(10)
+    for oid in ["b", "a", "b", "c", "a", "c", "a"]:
+        acc_no_ov.add(oid)
+    ev2, tot2, lims2, sem2 = acc_no_ov.finalize(set())
+    assert ev2 == ("a", "b", "c")
+    assert tot2 == 3
+    assert DataQualityLimitation.EVIDENCE_TRUNCATED.value not in lims2
+    assert sem2 == EvidenceCountSemantics.EXACT_UNIQUE
+
+    # 3. Duplicates after overflow:
+    #    - Kept top-K IDs are ALWAYS exact sorted(unique)[:K] and duplicates in top-K are ignored.
+    #    - Duplicates outside top-K after overflow cannot be deduplicated in O(K) space ->
+    #      total_supporting_observations is an upper bound with UPPER_BOUND_TRUNCATED + EVIDENCE_TRUNCATED.
+    acc_ov_dup = _BoundedEvidenceAccumulator(3)
+    for oid in ["id-01", "id-02", "id-03", "id-04", "id-05", "id-01", "id-05"]:
+        acc_ov_dup.add(oid)
+    assert len(acc_ov_dup._top_set) == 3  # Strict O(K) bound maintained
+    ev3, tot3, lims3, sem3 = acc_ov_dup.finalize(set())
+    assert ev3 == ("id-01", "id-02", "id-03")  # Exact smallest K unique IDs
+    assert tot3 == 6  # 5 unique + 1 post-overflow outside-top-K duplicate (id-01 inside top-K was ignored)
+    assert DataQualityLimitation.EVIDENCE_TRUNCATED.value in lims3
+    assert sem3 == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+
+    # 4. End-to-end detector contract: D3 sets EXACT_UNIQUE when <= K and UPPER_BOUND_TRUNCATED when > K
+    det_k2 = NodeDegreeAnomalyDetector(AnalyticsConfig(window_seconds=60, d3_min_history_windows=1, max_evidence_ids=2))
+    det_k2.process_event(_make_event("E1", "10", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    det_k2.process_event(_make_event("E2", "11", src_ip="10.0.0.1", dst_ip="10.0.0.3"))
+    w0_findings = det_k2.process_event(_make_event("E3", "70", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    det_k2.process_event(_make_event("E4", "71", src_ip="10.0.0.1", dst_ip="10.0.0.3"))
+    det_k2.process_event(_make_event("E5", "72", src_ip="10.0.0.1", dst_ip="10.0.0.4"))
+    w1_findings = det_k2.finalize()
+    out_w0 = [f for f in w0_findings if f.subject_type == "NODE_OUTBOUND_DEGREE"][0]
+    out_w1 = [f for f in w1_findings if f.subject_type == "NODE_OUTBOUND_DEGREE"][0]
+    assert out_w0.evidence_count_semantics == EvidenceCountSemantics.EXACT_UNIQUE
+    assert out_w0.to_dict()["evidence_count_semantics"] == "EXACT_UNIQUE"
+    assert out_w1.evidence_count_semantics == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+    assert out_w1.to_dict()["evidence_count_semantics"] == "UPPER_BOUND_TRUNCATED"
+
+
+def test_phase7_finding_contract_validation_and_deterministic_finding_id():
+    """Verify AnomalyFinding schema_version, deterministic finding_id binding, and strict contract validation."""
+    cfg = AnalyticsConfig()
+    fp = cfg.config_fingerprint()
+    base = AnomalyFinding(
+        detector_id=RareConnectionDetector.DETECTOR_ID,
+        subject_type="DIRECTED_EDGE",
+        subject_id="corp-a#10.0.0.1->corp-a#10.0.0.9",
+        routing_domain_id="corp-a",
+        sensor_id="s1",
+        window_start=Decimal("300"),
+        window_end=Decimal("600"),
+        observed_value=0.05,
+        historical_reference={"raw_surprisal": 4.32, "nested": [1, 2.5]},
+        anomaly_score=4.32,
+        is_anomalous=True,
+        reason_code=AnomalyReasonCode.RARE_DIRECTED_EDGE,
+        supporting_observation_ids=("obs-001",),
+        total_supporting_observations=1,
+        data_quality_limitations=(DataQualityLimitation.APPROXIMATE_AVAILABILITY_TIME_END_EPOCH.value,),
+        config_fingerprint=fp,
+    )
+
+    assert base.schema_version == ANOMALY_FINDING_SCHEMA_VERSION == "anomaly.finding.v1"
+    assert len(base.finding_id) == 64
+    assert all(ch in "0123456789abcdef" for ch in base.finding_id)
+    assert base.finding_id == compute_finding_id(
+        schema_version=base.schema_version,
+        detector_id=base.detector_id,
+        subject_type=base.subject_type,
+        subject_id=base.subject_id,
+        routing_domain_id=base.routing_domain_id,
+        sensor_id=base.sensor_id,
+        window_start=base.window_start,
+        window_end=base.window_end,
+        observed_value=base.observed_value,
+        historical_reference=base.historical_reference,
+        anomaly_score=base.anomaly_score,
+        is_anomalous=base.is_anomalous,
+        reason_code=base.reason_code,
+        supporting_observation_ids=base.supporting_observation_ids,
+        total_supporting_observations=base.total_supporting_observations,
+        evidence_count_semantics=base.evidence_count_semantics,
+        data_quality_limitations=base.data_quality_limitations,
+        config_fingerprint=base.config_fingerprint,
+        finding_classification=base.finding_classification,
+    )
+    # Strictly JSON-serializable (no NaN/Infinity)
+    d = base.to_dict()
+    assert d["schema_version"] == "anomaly.finding.v1"
+    assert d["finding_id"] == base.finding_id
+    assert d["evidence_count_semantics"] == "EXACT_UNIQUE"
+    assert json.dumps(d, allow_nan=False)
+
+    # Identical reconstruction yields identical finding_id; any canonical field (including explanatory
+    # historical_reference and evidence_count_semantics) change yields distinct finding_id
+    assert replace(base).finding_id == base.finding_id
+    mutations = [
+        {"detector_id": NewConnectionDetector.DETECTOR_ID},
+        {"subject_id": "corp-a#10.0.0.1->corp-a#10.0.0.10"},
+        {"routing_domain_id": "corp-b"},
+        {"sensor_id": "s2"},
+        {"window_start": Decimal("301")},
+        {"historical_reference": {"raw_surprisal": 9.99, "nested": [1, 2.5]}},
+        {"anomaly_score": 4.33},
+        {"is_anomalous": False},
+        {"reason_code": AnomalyReasonCode.COMMON_DIRECTED_EDGE},
+        {"supporting_observation_ids": ("obs-002",)},
+        {"evidence_count_semantics": EvidenceCountSemantics.UPPER_BOUND_TRUNCATED},
+        {"data_quality_limitations": ()},
+        {"config_fingerprint": AnalyticsConfig(window_seconds=600).config_fingerprint()},
+    ]
+    for kwargs in mutations:
+        mutated = replace(base, **kwargs)
+        assert mutated.finding_id != base.finding_id
+
+    # Negative zero canonicalization produces identical finding_id
+    assert replace(base, anomaly_score=-0.0).finding_id == replace(base, anomaly_score=0.0).finding_id
+
+    # Invalid contract values fail closed
+    with pytest.raises(ValueError, match="schema_version"):
+        replace(base, schema_version="anomaly.finding.v99")
+    with pytest.raises(ValueError, match="config_fingerprint"):
+        replace(base, config_fingerprint="not-a-sha256")
+    with pytest.raises(ValueError, match="anomaly_score"):
+        replace(base, anomaly_score=float("nan"))
+    with pytest.raises(ValueError, match="observed_value"):
+        replace(base, observed_value=float("inf"))
+    with pytest.raises(ValueError, match="historical_reference"):
+        replace(base, historical_reference={"bad": float("nan")})
+    with pytest.raises(ValueError, match="window_end"):
+        replace(base, window_start=Decimal("600"), window_end=Decimal("300"))
+    with pytest.raises(ValueError, match="total_supporting_observations"):
+        replace(base, total_supporting_observations=0)
+
+    # Decimal & Enum values inside historical_reference are canonicalized to strict JSON primitives,
+    # frozen recursively (MappingProxyType + tuple) so direct in-place mutation raises TypeError,
+    # and post-construction caller/to_dict() mutations CANNOT corrupt frozen finding state.
+    caller_hr = {
+        "dec": Decimal("12.3400"),
+        "enum": AnomalyReasonCode.RARE_DIRECTED_EDGE,
+        "nested": [1.0, {"inner": 2}],
+    }
+    f_hr = replace(base, historical_reference=caller_hr)
+    caller_hr["nested"].append(float("nan"))  # Mutating caller dict must have zero effect
+    with pytest.raises(TypeError):
+        f_hr.historical_reference["tampered"] = True  # type: ignore[index]
+    with pytest.raises(TypeError):
+        f_hr.historical_reference["nested"][1]["inner"] = 999  # type: ignore[index]
+    assert isinstance(f_hr.historical_reference["nested"], tuple)
+    exported = f_hr.to_dict()
+    exported["historical_reference"]["nested"].append(float("inf"))  # Mutating exported dict must have zero effect
+    assert f_hr.to_dict()["historical_reference"] == {
+        "dec": "12.34",
+        "enum": "RARE_DIRECTED_EDGE",
+        "nested": [1.0, {"inner": 2}],
+    }
+    assert json.dumps(f_hr.to_dict(), allow_nan=False)
+
+    # Direct compute_finding_id() validates non-float inputs strictly (no silent string splitting or bool coercion)
+    with pytest.raises(ValueError, match="supporting_observation_ids"):
+        compute_finding_id(
+            detector_id=base.detector_id,
+            subject_type=base.subject_type,
+            subject_id=base.subject_id,
+            routing_domain_id=base.routing_domain_id,
+            sensor_id=base.sensor_id,
+            window_start=base.window_start,
+            window_end=base.window_end,
+            observed_value=1.0,
+            anomaly_score=1.0,
+            is_anomalous=True,
+            reason_code=base.reason_code,
+            supporting_observation_ids="obs-1",  # type: ignore[arg-type]
+            total_supporting_observations=1,
+            data_quality_limitations=(),
+            config_fingerprint=fp,
+        )
+    with pytest.raises(ValueError, match="is_anomalous"):
+        compute_finding_id(
+            detector_id=base.detector_id,
+            subject_type=base.subject_type,
+            subject_id=base.subject_id,
+            routing_domain_id=base.routing_domain_id,
+            sensor_id=base.sensor_id,
+            window_start=base.window_start,
+            window_end=base.window_end,
+            observed_value=1.0,
+            anomaly_score=1.0,
+            is_anomalous="false",  # type: ignore[arg-type]
+            reason_code=base.reason_code,
+            supporting_observation_ids=("obs-1",),
+            total_supporting_observations=1,
+            data_quality_limitations=(),
+            config_fingerprint=fp,
+        )

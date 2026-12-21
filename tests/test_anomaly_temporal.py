@@ -11,7 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 import stat
-from typing import Any, Dict, List
+import types
+from typing import Any, Dict, Iterator, List
 import zipfile
 
 import pytest
@@ -731,3 +732,84 @@ def test_classify_address_scope_and_scope_policies():
         classify_address_scope("")
     with pytest.raises(ValueError):
         classify_address_scope("not-an-ip")
+
+
+def test_offline_replay_adapter_iter_ordered_events_streaming_and_fail_closed():
+    """Verify iter_ordered_events streams in O(1) adapter memory, enforces ordering, and closes cleanly."""
+    o1 = _make_obs("IO1", "100", duration="1")
+    o2 = _make_obs("IO2", "101", duration=None)  # missing end_epoch -> excluded under END_TIME_REQUIRED
+    o3 = _make_obs("IO3", "102", duration="1")
+    o4 = _make_obs("IO4", "105", duration="1")
+
+    # 1. Exact parity with adapt() on ordered stream + quality callback populated
+    adapter = OfflineReplayAdapter(policy=TimestampAvailabilityPolicy.END_TIME_REQUIRED)
+    expected_events, expected_report = adapter.adapt([o1, o2, o3, o4])
+
+    captured_reports: List[Any] = []
+    gen = adapter.iter_ordered_events([o1, o2, o3, o4], on_quality_report=captured_reports.append)
+    assert isinstance(gen, types.GeneratorType)
+    streamed = list(gen)
+    assert streamed == expected_events
+    assert len(captured_reports) == 1
+    assert captured_reports[0] == expected_report
+    assert adapter.last_quality_report == expected_report
+
+    # 2. Out-of-order observation fails closed immediately and closes upstream iterator
+    ooo_closed = False
+
+    def _ooo_source() -> Iterator[Any]:
+        nonlocal ooo_closed
+        try:
+            yield o4
+            yield o1  # availability_time 101 < 106 -> out-of-order!
+        finally:
+            ooo_closed = True
+
+    with pytest.raises(ValueError, match="out-of-order"):
+        list(adapter.iter_ordered_events(_ooo_source()))
+    assert ooo_closed is True
+    assert adapter.last_quality_report is not None
+    assert adapter.last_quality_report.accepted == 1
+
+    # 3. max_events cap + early close both close upstream source and record quality report
+    cap_adapter = OfflineReplayAdapter(policy=TimestampAvailabilityPolicy.END_TIME_REQUIRED, max_events=2)
+    cap_events = list(cap_adapter.iter_ordered_events([o1, o3, o4]))
+    assert len(cap_events) == 2
+    assert cap_adapter.last_quality_report is not None
+    assert cap_adapter.last_quality_report.truncated_by_max_events is True
+
+    early_closed = False
+
+    def _early_source() -> Iterator[Any]:
+        nonlocal early_closed
+        try:
+            for item in (o1, o3, o4):
+                yield item
+        finally:
+            early_closed = True
+
+    g_early = adapter.iter_ordered_events(_early_source())
+    first_ev = next(g_early)
+    assert first_ev == expected_events[0]
+    g_early.close()
+    assert early_closed is True
+    assert adapter.last_quality_report is not None
+    assert adapter.last_quality_report.accepted == 1
+
+    # 4. Eager validation of on_quality_report + quality report still recorded if upstream close() raises
+    with pytest.raises(ValueError, match="on_quality_report"):
+        adapter.iter_ordered_events([], on_quality_report="not-callable")  # type: ignore[arg-type]
+
+    class _FailingCloseObs:
+        def __iter__(self):
+            return iter([o1, o3])
+
+        def close(self):
+            raise IOError("obs stream close failed")
+
+    cb_reports: List[Any] = []
+    with pytest.raises(IOError, match="obs stream close failed"):
+        list(adapter.iter_ordered_events(_FailingCloseObs(), on_quality_report=cb_reports.append))
+    assert len(cb_reports) == 1
+    assert cb_reports[0].accepted == 2
+    assert adapter.last_quality_report == cb_reports[0]
