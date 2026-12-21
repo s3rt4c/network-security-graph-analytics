@@ -33,6 +33,8 @@ from src.anomaly.models import (
     D2ScoreMode,
     DataQualityLimitation,
     EdgeIdentityMode,
+    EvidenceCountSemantics,
+    IngestionQualityReport,
     StreamingRunStats,
     TemporalFlowEvent,
     TimestampAvailabilityPolicy,
@@ -1105,6 +1107,8 @@ def test_streaming_run_stats_lifecycle_completed_early_close_error_and_max_event
     assert stats_ok.completed is True
     assert stats_ok.terminated_early is False
     assert stats_ok.truncated_by_max_events is False
+    assert stats_ok.upstream_truncated is False
+    assert stats_ok.is_complete_coverage is True
     assert stats_ok.termination_reason == "COMPLETED"
     assert stats_ok.error_type is None
     assert stats_ok.error_message is None
@@ -1212,6 +1216,8 @@ def test_streaming_run_stats_lifecycle_completed_early_close_error_and_max_event
     assert stats_trunc.completed is False
     assert stats_trunc.terminated_early is True
     assert stats_trunc.truncated_by_max_events is True
+    assert stats_trunc.upstream_truncated is False
+    assert stats_trunc.is_complete_coverage is False
     assert stats_trunc.termination_reason == "TRUNCATED_MAX_EVENTS"
     assert stats_trunc.events_processed == 10
     assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_trunc.data_quality_limitations
@@ -1221,7 +1227,62 @@ def test_streaming_run_stats_lifecycle_completed_early_close_error_and_max_event
     assert stats_exact.completed is True
     assert stats_exact.terminated_early is False
     assert stats_exact.truncated_by_max_events is False
+    assert stats_exact.is_complete_coverage is True
     assert stats_exact.termination_reason == "COMPLETED"
+
+    # 4b. Upstream truncation (e.g., Neo4jFlowObservationReader or OfflineReplayAdapter max_events):
+    #     pipeline finishes its delivered slice (completed=True), MUST mark upstream_truncated=True
+    #     and is_complete_coverage=False so callers never mistake partial coverage for a full run.
+    upstream_trunc_report = IngestionQualityReport(
+        total_input=10,
+        accepted=10,
+        excluded_missing_start_ts=0,
+        excluded_missing_end_ts=0,
+        excluded_invalid_timestamp=0,
+        fallback_to_start_ts_count=0,
+        routing_domains=("dom-a",),
+        sensor_ids=("s1",),
+        truncated_by_max_events=True,
+    )
+    stats_up_pre = StreamingRunStats(ingestion_quality=upstream_trunc_report)
+    _ = list(pipeline.stream(events[:10], anomalous_only=True, stats=stats_up_pre))
+    assert stats_up_pre.completed is True
+    assert stats_up_pre.terminated_early is False
+    assert stats_up_pre.truncated_by_max_events is False
+    assert stats_up_pre.upstream_truncated is True
+    assert stats_up_pre.is_complete_coverage is False
+    assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_up_pre.data_quality_limitations
+    assert stats_up_pre.to_dict()["is_complete_coverage"] is False
+    assert stats_up_pre.to_dict()["upstream_truncated"] is True
+
+    # Also verify live callback wiring via OfflineReplayAdapter.iter_ordered_events(..., on_quality_report=...)
+    raw_lines = [
+        json.dumps(
+            {
+                "ts": f"{1000 + i}.0",
+                "uid": f"UPTR{i:03d}",
+                "id.orig_h": "10.0.0.1",
+                "id.orig_p": 40000 + i,
+                "id.resp_h": "10.0.0.2",
+                "id.resp_p": 443,
+                "proto": "tcp",
+                "duration": "0.1",
+            }
+        )
+        for i in range(15)
+    ]
+    raw_obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="dom-uptr"))
+    trunc_adapter = OfflineReplayAdapter(max_events=5)
+    stats_up_cb = StreamingRunStats()
+    ordered_stream = trunc_adapter.iter_ordered_events(
+        raw_obs, on_quality_report=stats_up_cb.attach_ingestion_quality
+    )
+    _ = list(pipeline.stream(ordered_stream, anomalous_only=True, stats=stats_up_cb))
+    assert stats_up_cb.events_processed == 5
+    assert stats_up_cb.completed is True
+    assert stats_up_cb.upstream_truncated is True
+    assert stats_up_cb.is_complete_coverage is False
+    assert DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value in stats_up_cb.data_quality_limitations
 
     # 5. Eager argument validation before generator execution
     with pytest.raises(ValueError, match="max_events"):
@@ -1241,32 +1302,50 @@ def test_bounded_evidence_accumulator_exactness_and_duplicate_honesty():
         acc_unique.add(oid)
     assert len(acc_unique._top_set) == 50
     assert len(acc_unique._max_heap) == 50
-    ev_ids, total, lims = acc_unique.finalize({"APPROXIMATE_AVAILABILITY_TIME_END_EPOCH"})
+    ev_ids, total, lims, sem1 = acc_unique.finalize({"APPROXIMATE_AVAILABILITY_TIME_END_EPOCH"})
     assert ev_ids == tuple(sorted(set(raw_ids))[:50])
     assert total == 1000
     assert DataQualityLimitation.EVIDENCE_TRUNCATED.value in lims
+    assert sem1 == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
 
     # 2. Duplicates when distinct_count <= K (no overflow) -> 100% exact unique count
     acc_no_ov = _BoundedEvidenceAccumulator(10)
     for oid in ["b", "a", "b", "c", "a", "c", "a"]:
         acc_no_ov.add(oid)
-    ev2, tot2, lims2 = acc_no_ov.finalize(set())
+    ev2, tot2, lims2, sem2 = acc_no_ov.finalize(set())
     assert ev2 == ("a", "b", "c")
     assert tot2 == 3
     assert DataQualityLimitation.EVIDENCE_TRUNCATED.value not in lims2
+    assert sem2 == EvidenceCountSemantics.EXACT_UNIQUE
 
     # 3. Duplicates after overflow:
     #    - Kept top-K IDs are ALWAYS exact sorted(unique)[:K] and duplicates in top-K are ignored.
     #    - Duplicates outside top-K after overflow cannot be deduplicated in O(K) space ->
-    #      total_supporting_observations is an exact event-support upper bound with EVIDENCE_TRUNCATED.
+    #      total_supporting_observations is an upper bound with UPPER_BOUND_TRUNCATED + EVIDENCE_TRUNCATED.
     acc_ov_dup = _BoundedEvidenceAccumulator(3)
     for oid in ["id-01", "id-02", "id-03", "id-04", "id-05", "id-01", "id-05"]:
         acc_ov_dup.add(oid)
     assert len(acc_ov_dup._top_set) == 3  # Strict O(K) bound maintained
-    ev3, tot3, lims3 = acc_ov_dup.finalize(set())
+    ev3, tot3, lims3, sem3 = acc_ov_dup.finalize(set())
     assert ev3 == ("id-01", "id-02", "id-03")  # Exact smallest K unique IDs
     assert tot3 == 6  # 5 unique + 1 post-overflow outside-top-K duplicate (id-01 inside top-K was ignored)
     assert DataQualityLimitation.EVIDENCE_TRUNCATED.value in lims3
+    assert sem3 == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+
+    # 4. End-to-end detector contract: D3 sets EXACT_UNIQUE when <= K and UPPER_BOUND_TRUNCATED when > K
+    det_k2 = NodeDegreeAnomalyDetector(AnalyticsConfig(window_seconds=60, d3_min_history_windows=1, max_evidence_ids=2))
+    det_k2.process_event(_make_event("E1", "10", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    det_k2.process_event(_make_event("E2", "11", src_ip="10.0.0.1", dst_ip="10.0.0.3"))
+    w0_findings = det_k2.process_event(_make_event("E3", "70", src_ip="10.0.0.1", dst_ip="10.0.0.2"))
+    det_k2.process_event(_make_event("E4", "71", src_ip="10.0.0.1", dst_ip="10.0.0.3"))
+    det_k2.process_event(_make_event("E5", "72", src_ip="10.0.0.1", dst_ip="10.0.0.4"))
+    w1_findings = det_k2.finalize()
+    out_w0 = [f for f in w0_findings if f.subject_type == "NODE_OUTBOUND_DEGREE"][0]
+    out_w1 = [f for f in w1_findings if f.subject_type == "NODE_OUTBOUND_DEGREE"][0]
+    assert out_w0.evidence_count_semantics == EvidenceCountSemantics.EXACT_UNIQUE
+    assert out_w0.to_dict()["evidence_count_semantics"] == "EXACT_UNIQUE"
+    assert out_w1.evidence_count_semantics == EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+    assert out_w1.to_dict()["evidence_count_semantics"] == "UPPER_BOUND_TRUNCATED"
 
 
 def test_phase7_finding_contract_validation_and_deterministic_finding_id():
@@ -1305,11 +1384,13 @@ def test_phase7_finding_contract_validation_and_deterministic_finding_id():
         window_start=base.window_start,
         window_end=base.window_end,
         observed_value=base.observed_value,
+        historical_reference=base.historical_reference,
         anomaly_score=base.anomaly_score,
         is_anomalous=base.is_anomalous,
         reason_code=base.reason_code,
         supporting_observation_ids=base.supporting_observation_ids,
         total_supporting_observations=base.total_supporting_observations,
+        evidence_count_semantics=base.evidence_count_semantics,
         data_quality_limitations=base.data_quality_limitations,
         config_fingerprint=base.config_fingerprint,
         finding_classification=base.finding_classification,
@@ -1318,9 +1399,11 @@ def test_phase7_finding_contract_validation_and_deterministic_finding_id():
     d = base.to_dict()
     assert d["schema_version"] == "anomaly.finding.v1"
     assert d["finding_id"] == base.finding_id
+    assert d["evidence_count_semantics"] == "EXACT_UNIQUE"
     assert json.dumps(d, allow_nan=False)
 
-    # Identical reconstruction yields identical finding_id; any canonical field change yields distinct finding_id
+    # Identical reconstruction yields identical finding_id; any canonical field (including explanatory
+    # historical_reference and evidence_count_semantics) change yields distinct finding_id
     assert replace(base).finding_id == base.finding_id
     mutations = [
         {"detector_id": NewConnectionDetector.DETECTOR_ID},
@@ -1328,10 +1411,12 @@ def test_phase7_finding_contract_validation_and_deterministic_finding_id():
         {"routing_domain_id": "corp-b"},
         {"sensor_id": "s2"},
         {"window_start": Decimal("301")},
+        {"historical_reference": {"raw_surprisal": 9.99, "nested": [1, 2.5]}},
         {"anomaly_score": 4.33},
         {"is_anomalous": False},
         {"reason_code": AnomalyReasonCode.COMMON_DIRECTED_EDGE},
         {"supporting_observation_ids": ("obs-002",)},
+        {"evidence_count_semantics": EvidenceCountSemantics.UPPER_BOUND_TRUNCATED},
         {"data_quality_limitations": ()},
         {"config_fingerprint": AnalyticsConfig(window_seconds=600).config_fingerprint()},
     ]
@@ -1359,13 +1444,27 @@ def test_phase7_finding_contract_validation_and_deterministic_finding_id():
         replace(base, total_supporting_observations=0)
 
     # Decimal & Enum values inside historical_reference are canonicalized to strict JSON primitives,
+    # frozen recursively (MappingProxyType + tuple) so direct in-place mutation raises TypeError,
     # and post-construction caller/to_dict() mutations CANNOT corrupt frozen finding state.
-    caller_hr = {"dec": Decimal("12.3400"), "enum": AnomalyReasonCode.RARE_DIRECTED_EDGE, "nested": [1.0]}
+    caller_hr = {
+        "dec": Decimal("12.3400"),
+        "enum": AnomalyReasonCode.RARE_DIRECTED_EDGE,
+        "nested": [1.0, {"inner": 2}],
+    }
     f_hr = replace(base, historical_reference=caller_hr)
     caller_hr["nested"].append(float("nan"))  # Mutating caller dict must have zero effect
+    with pytest.raises(TypeError):
+        f_hr.historical_reference["tampered"] = True  # type: ignore[index]
+    with pytest.raises(TypeError):
+        f_hr.historical_reference["nested"][1]["inner"] = 999  # type: ignore[index]
+    assert isinstance(f_hr.historical_reference["nested"], tuple)
     exported = f_hr.to_dict()
     exported["historical_reference"]["nested"].append(float("inf"))  # Mutating exported dict must have zero effect
-    assert f_hr.historical_reference == {"dec": "12.34", "enum": "RARE_DIRECTED_EDGE", "nested": [1.0]}
+    assert f_hr.to_dict()["historical_reference"] == {
+        "dec": "12.34",
+        "enum": "RARE_DIRECTED_EDGE",
+        "nested": [1.0, {"inner": 2}],
+    }
     assert json.dumps(f_hr.to_dict(), allow_nan=False)
 
     # Direct compute_finding_id() validates non-float inputs strictly (no silent string splitting or bool coercion)

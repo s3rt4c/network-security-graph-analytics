@@ -35,6 +35,7 @@ from src.anomaly.models import (
     D2ScoreMode,
     DataQualityLimitation,
     Direction,
+    EvidenceCountSemantics,
     StreamingRunStats,
     TemporalFlowEvent,
 )
@@ -136,13 +137,18 @@ class _BoundedEvidenceAccumulator:
             self._top_set.add(obs_id)
             self._max_kept = self._max_heap[0].value
 
-    def finalize(self, limitations: Set[str]) -> Tuple[Tuple[str, ...], int, Tuple[str, ...]]:
+    def finalize(
+        self, limitations: Set[str]
+    ) -> Tuple[Tuple[str, ...], int, Tuple[str, ...], EvidenceCountSemantics]:
         bounded = tuple(sorted(self._top_set))
         total = len(self._top_set) + self._overflow_count
         lim_set = set(limitations)
         if self._overflowed:
             lim_set.add(DataQualityLimitation.EVIDENCE_TRUNCATED.value)
-        return bounded, total, tuple(sorted(lim_set))
+            count_semantics = EvidenceCountSemantics.UPPER_BOUND_TRUNCATED
+        else:
+            count_semantics = EvidenceCountSemantics.EXACT_UNIQUE
+        return bounded, total, tuple(sorted(lim_set)), count_semantics
 
 
 def _record_stats(
@@ -660,9 +666,14 @@ class NodeDegreeAnomalyDetector:
             if not anomalous_only or is_anomalous:
                 acc = state.active_obs_ids.get(key)
                 if acc is not None:
-                    evidence_ids, total_obs, final_limitations = acc.finalize(limitations)
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(limitations)
                 else:
-                    evidence_ids, total_obs, final_limitations = (), 0, tuple(sorted(limitations))
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(limitations)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
 
                 emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
@@ -679,6 +690,7 @@ class NodeDegreeAnomalyDetector:
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
@@ -841,9 +853,14 @@ class StaticFlowRateBaseline:
                 acc = state.src_obs_ids.get(src_scoped_id)
                 lims = state.src_limitations.get(src_scoped_id, set())
                 if acc is not None:
-                    evidence_ids, total_obs, final_limitations = acc.finalize(lims)
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(lims)
                 else:
-                    evidence_ids, total_obs, final_limitations = (), 0, tuple(sorted(lims))
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(lims)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
                 emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
                     subject_type="SOURCE_FLOW_RATE",
@@ -862,6 +879,7 @@ class StaticFlowRateBaseline:
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
@@ -996,9 +1014,14 @@ class StaticNodeDegreeBaseline:
                 acc = state.active_obs_ids.get(key)
                 lims = state.active_limitations.get(key, set())
                 if acc is not None:
-                    evidence_ids, total_obs, final_limitations = acc.finalize(lims)
+                    evidence_ids, total_obs, final_limitations, count_semantics = acc.finalize(lims)
                 else:
-                    evidence_ids, total_obs, final_limitations = (), 0, tuple(sorted(lims))
+                    evidence_ids, total_obs, final_limitations, count_semantics = (
+                        (),
+                        0,
+                        tuple(sorted(lims)),
+                        EvidenceCountSemantics.EXACT_UNIQUE,
+                    )
                 emitted_finding = AnomalyFinding(
                     detector_id=self.DETECTOR_ID,
                     subject_type=f"NODE_{direction.value}_DEGREE",
@@ -1018,6 +1041,7 @@ class StaticNodeDegreeBaseline:
                     reason_code=reason_code,
                     supporting_observation_ids=evidence_ids,
                     total_supporting_observations=total_obs,
+                    evidence_count_semantics=count_semantics,
                     data_quality_limitations=final_limitations,
                     config_fingerprint=self._config_fingerprint,
                 )
@@ -1289,6 +1313,7 @@ class AnomalyDetectionPipeline:
                             stats.completed = True
                             stats.terminated_early = False
                             stats.termination_reason = "COMPLETED"
+                        stats.refresh_coverage_flags()
 
         return _generator()
 

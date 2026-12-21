@@ -13,13 +13,14 @@ strictly on observable network telemetry.
 
 from __future__ import annotations
 
-import copy
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 import hashlib
 import json
 import math
+import types
 from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from src.ingestion.v2_models import format_canonical_decimal
@@ -110,6 +111,21 @@ class Direction(str, Enum):
 
     INBOUND = "INBOUND"
     OUTBOUND = "OUTBOUND"
+
+
+class EvidenceCountSemantics(str, Enum):
+    """Machine-readable contract describing ``total_supporting_observations`` exactness.
+
+    - ``EXACT_UNIQUE``: exact count of distinct ``observation_id``s (always holds for
+      single-observation findings and non-overflowed ``<= max_evidence_ids`` windows).
+    - ``UPPER_BOUND_TRUNCATED``: emitted when the O(K) bounded window accumulator overflows
+      (``EVIDENCE_TRUNCATED``); exact when input ``observation_id``s are unique per the V2
+      uniqueness contract, and an upper bound on distinct count (bounded above by total
+      arrivals) if duplicate ``observation_id``s occur outside the retained top-K set.
+    """
+
+    EXACT_UNIQUE = "EXACT_UNIQUE"
+    UPPER_BOUND_TRUNCATED = "UPPER_BOUND_TRUNCATED"
 
 
 def _validate_positive_int(value: Any, name: str, *, minimum: int = 1) -> int:
@@ -396,7 +412,7 @@ def _canonicalize_json_value(value: Any, path: str) -> Any:
         return format_canonical_decimal(value)
     if isinstance(value, Enum):
         return _canonicalize_json_value(value.value, path)
-    if isinstance(value, dict):
+    if isinstance(value, Mapping):
         result: Dict[str, Any] = {}
         for k, v in value.items():
             if not isinstance(k, str):
@@ -406,6 +422,24 @@ def _canonicalize_json_value(value: Any, path: str) -> Any:
     if isinstance(value, (list, tuple)):
         return [_canonicalize_json_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
     raise ValueError(f"{path} contains non-JSON-serializable type {type(value).__name__}")
+
+
+def _freeze_json_value(value: Any) -> Any:
+    """Recursively freeze canonical JSON values (MappingProxyType + tuple) against in-place mutation."""
+    if isinstance(value, Mapping):
+        return types.MappingProxyType({k: _freeze_json_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json_value(item) for item in value)
+    return value
+
+
+def _thaw_json_value(value: Any) -> Any:
+    """Recursively convert frozen canonical JSON values back into plain mutable dict/list copies."""
+    if isinstance(value, Mapping):
+        return {k: _thaw_json_value(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json_value(item) for item in value]
+    return value
 
 
 def _validate_sha256_hex(value: Any, name: str) -> str:
@@ -459,14 +493,15 @@ def compute_finding_id(
     data_quality_limitations: Sequence[str],
     config_fingerprint: str,
     finding_classification: str = "INVESTIGATIVE_FINDING",
+    historical_reference: Optional[Mapping[str, Any]] = None,
+    evidence_count_semantics: EvidenceCountSemantics = EvidenceCountSemantics.EXACT_UNIQUE,
 ) -> str:
     """Compute a deterministic, collision-resistant 64-char SHA-256 finding identifier.
 
-    Binds every canonical contract field (schema version, detector, domain/sensor scope,
-    subject, exact Decimal window bounds, finite numeric outputs, reason code, evidence
-    references, data quality limitations, and config fingerprint) into one canonical JSON
-    payload so identical findings always produce the same ID and any contract mutation
-    produces a distinct ID.
+    Binds every canonical contract field — including explanatory ``historical_reference``
+    evidence and ``evidence_count_semantics`` — into one canonical JSON payload so identical
+    findings always produce the same ID and any contract or evidence mutation produces a
+    distinct ID.
     """
     _validate_non_empty_str(schema_version, "schema_version")
     _validate_non_empty_str(detector_id, "detector_id")
@@ -491,6 +526,16 @@ def compute_finding_id(
             f"len(supporting_observation_ids) ({len(ev_ids)})"
         )
     lims = _validate_non_empty_str_sequence(data_quality_limitations, "data_quality_limitations")
+    if not isinstance(evidence_count_semantics, EvidenceCountSemantics):
+        raise ValueError(
+            f"evidence_count_semantics must be EvidenceCountSemantics, got {evidence_count_semantics!r}"
+        )
+    if historical_reference is None:
+        canonical_hr: Dict[str, Any] = {}
+    elif isinstance(historical_reference, Mapping):
+        canonical_hr = _canonicalize_json_value(historical_reference, "historical_reference")
+    else:
+        raise ValueError(f"historical_reference must be a mapping or None, got {type(historical_reference).__name__}")
 
     payload = {
         "schema_version": schema_version,
@@ -502,11 +547,13 @@ def compute_finding_id(
         "window_start": format_canonical_decimal(w_start),
         "window_end": format_canonical_decimal(w_end),
         "observed_value": obs_val,
+        "historical_reference": canonical_hr,
         "anomaly_score": score_val,
         "is_anomalous": is_anomalous,
         "reason_code": reason_str,
         "supporting_observation_ids": list(ev_ids),
         "total_supporting_observations": total_obs,
+        "evidence_count_semantics": evidence_count_semantics.value,
         "data_quality_limitations": list(lims),
         "config_fingerprint": config_fingerprint,
         "finding_classification": finding_classification,
@@ -533,7 +580,7 @@ class AnomalyFinding:
     window_start: Decimal
     window_end: Decimal
     observed_value: float
-    historical_reference: Dict[str, Any]
+    historical_reference: Mapping[str, Any]
     anomaly_score: float
     is_anomalous: bool
     reason_code: Any
@@ -543,6 +590,7 @@ class AnomalyFinding:
     config_fingerprint: str
     finding_classification: str = "INVESTIGATIVE_FINDING"
     schema_version: str = ANOMALY_FINDING_SCHEMA_VERSION
+    evidence_count_semantics: EvidenceCountSemantics = EvidenceCountSemantics.EXACT_UNIQUE
     finding_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -564,15 +612,7 @@ class AnomalyFinding:
                 raise ValueError(f"AnomalyFinding.{field_name} must be a non-empty string")
 
         _validate_sha256_hex(self.config_fingerprint, "AnomalyFinding.config_fingerprint")
-
-        for ts_name in ("window_start", "window_end"):
-            ts_val = getattr(self, ts_name)
-            if isinstance(ts_val, bool) or not isinstance(ts_val, Decimal):
-                raise ValueError(f"AnomalyFinding.{ts_name} must be a Decimal, got {type(ts_val).__name__}")
-            if not ts_val.is_finite() or ts_val < 0:
-                raise ValueError(f"AnomalyFinding.{ts_name} must be a finite non-negative Decimal")
-        if self.window_end < self.window_start:
-            raise ValueError("AnomalyFinding.window_end cannot precede window_start")
+        _validate_window_bounds(self.window_start, self.window_end, "AnomalyFinding")
 
         obs_val = _normalize_canonical_float(self.observed_value, "AnomalyFinding.observed_value")
         score_val = _normalize_canonical_float(self.anomaly_score, "AnomalyFinding.anomaly_score")
@@ -586,10 +626,10 @@ class AnomalyFinding:
         if not isinstance(reason_val, str) or not reason_val.strip():
             raise ValueError(f"AnomalyFinding.reason_code must be a non-empty string or Enum, got {self.reason_code!r}")
 
-        if not isinstance(self.historical_reference, dict):
-            raise ValueError("AnomalyFinding.historical_reference must be a dict")
+        if not isinstance(self.historical_reference, Mapping):
+            raise ValueError("AnomalyFinding.historical_reference must be a mapping")
         canonical_hr = _canonicalize_json_value(self.historical_reference, "AnomalyFinding.historical_reference")
-        object.__setattr__(self, "historical_reference", canonical_hr)
+        object.__setattr__(self, "historical_reference", _freeze_json_value(canonical_hr))
 
         if (
             not isinstance(self.supporting_observation_ids, tuple)
@@ -605,6 +645,12 @@ class AnomalyFinding:
             raise ValueError(
                 f"AnomalyFinding.total_supporting_observations ({self.total_supporting_observations}) "
                 f"cannot be less than len(supporting_observation_ids) ({len(self.supporting_observation_ids)})"
+            )
+
+        if not isinstance(self.evidence_count_semantics, EvidenceCountSemantics):
+            raise ValueError(
+                "AnomalyFinding.evidence_count_semantics must be EvidenceCountSemantics, "
+                f"got {self.evidence_count_semantics!r}"
             )
 
         if (
@@ -623,11 +669,13 @@ class AnomalyFinding:
             window_start=self.window_start,
             window_end=self.window_end,
             observed_value=obs_val,
+            historical_reference=canonical_hr,
             anomaly_score=score_val,
             is_anomalous=self.is_anomalous,
             reason_code=self.reason_code,
             supporting_observation_ids=self.supporting_observation_ids,
             total_supporting_observations=self.total_supporting_observations,
+            evidence_count_semantics=self.evidence_count_semantics,
             data_quality_limitations=self.data_quality_limitations,
             config_fingerprint=self.config_fingerprint,
             finding_classification=self.finding_classification,
@@ -647,12 +695,13 @@ class AnomalyFinding:
             "window_start": format_canonical_decimal(self.window_start),
             "window_end": format_canonical_decimal(self.window_end),
             "observed_value": self.observed_value,
-            "historical_reference": copy.deepcopy(self.historical_reference),
+            "historical_reference": _thaw_json_value(self.historical_reference),
             "anomaly_score": self.anomaly_score,
             "is_anomalous": self.is_anomalous,
             "reason_code": self.reason_code.value if isinstance(self.reason_code, Enum) else str(self.reason_code),
             "supporting_observation_ids": list(self.supporting_observation_ids),
             "total_supporting_observations": self.total_supporting_observations,
+            "evidence_count_semantics": self.evidence_count_semantics.value,
             "data_quality_limitations": list(self.data_quality_limitations),
             "config_fingerprint": self.config_fingerprint,
             "finding_classification": self.finding_classification,
@@ -720,13 +769,48 @@ class StreamingRunStats:
     completed: bool = False
     terminated_early: bool = False
     truncated_by_max_events: bool = False
+    upstream_truncated: bool = False
+    is_complete_coverage: bool = False
     termination_reason: str = "NOT_STARTED"
     error_type: Optional[str] = None
     error_message: Optional[str] = None
     ingestion_quality: Optional[IngestionQualityReport] = None
 
+    def __post_init__(self) -> None:
+        if self.ingestion_quality is not None:
+            self.attach_ingestion_quality(self.ingestion_quality)
+
+    def attach_ingestion_quality(self, report: IngestionQualityReport) -> None:
+        """Attach an upstream ``IngestionQualityReport`` and reconcile coverage completeness.
+
+        Separates pipeline execution completion (``completed``) from input-dataset coverage
+        completeness (``is_complete_coverage``) so upstream ``max_events`` truncation from
+        ``Neo4jFlowObservationReader`` or ``OfflineReplayAdapter`` is never mistaken for
+        full-coverage analysis.
+        """
+        if not isinstance(report, IngestionQualityReport):
+            raise ValueError(f"report must be IngestionQualityReport, got {type(report).__name__}")
+        self.ingestion_quality = report
+        if report.truncated_by_max_events:
+            self.upstream_truncated = True
+            self.data_quality_limitations.add(DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value)
+        self.refresh_coverage_flags()
+
+    def refresh_coverage_flags(self) -> None:
+        """Recompute ``upstream_truncated`` and ``is_complete_coverage`` from current state."""
+        if self.ingestion_quality is not None and self.ingestion_quality.truncated_by_max_events:
+            self.upstream_truncated = True
+            self.data_quality_limitations.add(DataQualityLimitation.STREAM_TRUNCATED_MAX_EVENTS.value)
+        self.is_complete_coverage = bool(
+            self.completed
+            and not self.terminated_early
+            and not self.truncated_by_max_events
+            and not self.upstream_truncated
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         """Serialize streaming run statistics to a deterministic JSON-compatible dict."""
+        self.refresh_coverage_flags()
         return {
             "schema_version": self.schema_version,
             "config_fingerprint": self.config_fingerprint,
@@ -747,6 +831,8 @@ class StreamingRunStats:
             "completed": self.completed,
             "terminated_early": self.terminated_early,
             "truncated_by_max_events": self.truncated_by_max_events,
+            "upstream_truncated": self.upstream_truncated,
+            "is_complete_coverage": self.is_complete_coverage,
             "termination_reason": self.termination_reason,
             "error_type": self.error_type,
             "error_message": self.error_message,
