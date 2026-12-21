@@ -2,7 +2,7 @@
 
 # Application Architecture & System Design
 
-This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics + V2 Zeek–Suricata correlation and investigation).
+This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics, V2 Zeek–Suricata correlation and investigation, and Phase 6/6B read-only prequential anomaly analytics).
 
 ---
 
@@ -131,6 +131,19 @@ frontend/src/
       └── network/
           ├── CommunicationEdgePanel.tsx (Edge inspector drawer for directional aggregate metrics)
           └── IPDetailPanel.tsx          (IP context drawer with topology and volume metrics)
+
+--------------------------------------------------------------------------------
+[ Parallel Decoupled Read-Only Analytics — src/anomaly/ & scripts/run_anomaly_pilot.py ]
+(Queries Neo4j directly via session.execute_read OR offline Zeek files; zero FastAPI/UI coupling)
+  - Neo4jFlowObservationReader (keyset-paginated V2 :FlowObservation reads; never :COMMUNICATED_TO)
+  - OfflineReplayAdapter (adapt() + O(1) iter_ordered_events() fail-closed stream)
+  - AnomalyDetectionPipeline (run() + true generator stream(anomalous_only=True))
+    ├── D1_NEW_CONNECTION       (unseen directed edges after warm-up)
+    ├── D2_RARE_CONNECTION      (Laplace-smoothed surprisal, opt-in EXCESS_SURPRISAL & scope policy)
+    ├── D3_NODE_DEGREE          (tumbling-window degree spikes, unified zero-MAD scale floor & min-delta)
+    └── B0_STATIC_* baselines   (causal flow-burst, node-degree, flow-rate comparators)
+  - Phase 7 Contracts: AnomalyFinding (schema_version="anomaly.finding.v1", frozen historical_reference,
+    SHA-256 finding_id, EvidenceCountSemantics) + StreamingRunStats (completion vs coverage flags)
 ```
 
 ---
@@ -224,6 +237,15 @@ frontend/src/
 - **`scripts/v2_demo.py` & `src/services/v2_demo_helpers.py`:** Phase 5A interactive V2 demo lifecycle CLI (`seed`, `status`, `cleanup`) enforcing loopback-only URI checks, default `neo4j` database checks (`db.info()`), disposable confirmation, OS advisory locking, fixture-bundle verification, and owned-only cleanup.
 - **`scripts/v2_browser_smoke.py`:** Fail-closed real-stack E2E smoke test exercising Neo4j + FastAPI + React + headless Playwright Chromium against an empty disposable database.
 
+### 7. Read-Only Prequential Anomaly Analytics (`src/anomaly/`)
+- **Strict Read-Only & Label-Free Boundaries:** Every detector operates purely in Python on label-free `TemporalFlowEvent` records ordered by `(availability_time, event_time, observation_id)` with partition isolation per `(routing_domain_id, sensor_id)` (or `(routing_domain_id, "*")` when `per_sensor_isolation=False`). No detector mutates Neo4j, inspects ground-truth labels, or reads V1 `:COMMUNICATED_TO` aggregates.
+- **`src/anomaly/models.py`:** Immutable `TemporalFlowEvent`, fingerprintable `AnalyticsConfig`, `AddressScopePolicy` (`INCLUDE_ALL` default + opt-in multicast/link-local policies), `D2ScoreMode` (`RAW_SURPRISAL` default + `EXCESS_SURPRISAL`), `EvidenceCountSemantics` (`EXACT_UNIQUE` vs `UPPER_BOUND_TRUNCATED`), `AnomalyFinding` (`schema_version="anomaly.finding.v1"`, recursively frozen `historical_reference` bound into deterministic SHA-256 `finding_id`), `IngestionQualityReport`, and `StreamingRunStats` (separating pipeline `completed` from `upstream_truncated` / `is_complete_coverage`).
+- **`src/anomaly/temporal.py`:** Exact `Decimal` availability-time extraction (`END_TIME_WITH_START_FALLBACK` / `END_TIME_REQUIRED`), context-independent tumbling window bounds, ephemeral-port-free directed edge identity, and RFC IPv4/IPv6 address-scope classification (including `::ffff:0:0/96` IPv4-mapped IPv6 unwrapping and RFC 4291 transient link-local multicast scope).
+- **`src/anomaly/dataset.py`:** Integrity-verified `CTU-IDSEVAL-6` provenance specs, bounded `safe_extract_zip()`, and `O(1)` streaming Zeek ASCII TSV/JSONL parser (`stream_zeek_labeled_conn_file`) stripping `label`/`detailedlabel` before observation construction.
+- **`src/anomaly/replay_adapter.py` & `neo4j_adapter.py`:** `OfflineReplayAdapter` (`adapt()` for unsorted batches and `O(1)` `iter_ordered_events()` fail-closed generator for pre-ordered streams) and strictly read-only `Neo4jFlowObservationReader` (`session.execute_read`, keyset pagination on `observation_id`, mandatory `routing_domain_id` filter).
+- **`src/anomaly/detectors.py`:** Prequential `NewConnectionDetector` (`D1`), `RareConnectionDetector` (`D2`), `NodeDegreeAnomalyDetector` (`D3` with unified zero-MAD scale floor `max(custom_floor, min_delta / z_thresh)` and hard `DEGREE_BELOW_MIN_DELTA_FLOOR` guard), `StaticFlowRateBaseline` / `StaticNodeDegreeBaseline` (`B0`), `O(K)` `_BoundedEvidenceAccumulator`, and `AnomalyDetectionPipeline` (`run(..., anomalous_only=False)` + true generator `stream(..., anomalous_only=True)`).
+- **`src/anomaly/evaluation.py` & `scripts/run_anomaly_pilot.py`:** Window-aligned zero-leakage chronological splitting (`CHRONOLOGICAL_SPLIT`, `ACTIVE_PHASE_PLUS_BENIGN_TAIL`, 2-way/3-way `BENIGN_ONLY_FPR`, `SINGLE_CLASS_STRESS_PROBE`), in-sample FPR-budgeted validation threshold selection (`max_validation_fpr=0.01`, tie-safe quantile fallback, strictly positive fallback thresholds), lossless post-hoc window ground-truth aggregation, and reproducible CLI modes (`--mode fixtures|ctu-idseval-6|benchmark-streaming|all`). Note that offline validation-tuned thresholds are distinct from live streaming `AnalyticsConfig` thresholds. See [ANOMALY_DETECTION_MVP.md](ANOMALY_DETECTION_MVP.md).
+
 ---
 
 ## Codebase Directory Layout
@@ -240,6 +262,7 @@ network-security-graph-analytics/
 │       └── sample_alerts.json     # Synthetic IDS alert array (V1)
 ├── docs/
 │   ├── ARCHITECTURE.md            # System architecture & component design (this file)
+│   ├── ANOMALY_DETECTION_MVP.md   # Phase 6/6B prequential anomaly evaluation, streaming benchmarks & Phase 7 contracts
 │   ├── V2_END_TO_END_DEMO.md      # Disposable Zeek–Suricata V2 workflow, CLI & browser smoke guide
 │   ├── CORRELATION_MODEL.md       # Phase 4A–4C 7-gate engine, reconciliation & API contracts
 │   ├── ZEEK_INGESTION.md          # Phase 3A streaming Zeek conn.log ingestion & Neo4j storage
@@ -254,6 +277,7 @@ network-security-graph-analytics/
 ├── scripts/
 │   ├── benchmark_neo4j_v2.py      # Phase 5D.4 reproducible 10k/50k/100k Neo4j V2 benchmark harness
 │   ├── profile_neo4j_queries.py   # Phase 5D.2 Neo4j EXPLAIN/PROFILE index validation profiler
+│   ├── run_anomaly_pilot.py       # Phase 6/6B reproducible pilot evaluation & streaming benchmark CLI
 │   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)
 │   └── v2_browser_smoke.py        # Real Neo4j + FastAPI + React + Chromium E2E smoke script
 ├── frontend/                      # React 19 + TypeScript + Cytoscape.js SPA
@@ -268,6 +292,15 @@ network-security-graph-analytics/
 ├── src/
 │   ├── config.py                  # Environment-based configuration with lazy loading
 │   ├── main.py                    # Legacy V1 CLI entry point (--migrate support)
+│   ├── anomaly/                   # Phase 6/6B strictly read-only prequential anomaly analytics
+│   │   ├── __init__.py            # Public package exports
+│   │   ├── models.py              # AnalyticsConfig, AnomalyFinding (anomaly.finding.v1), StreamingRunStats
+│   │   ├── temporal.py            # Decimal availability-time, windowing, edge IDs & IP address-scope policy
+│   │   ├── dataset.py             # CTU-IDSEVAL-6 checksums, safe ZIP extraction & label-stripped TSV/JSONL parser
+│   │   ├── replay_adapter.py      # OfflineReplayAdapter (adapt() + O(1) iter_ordered_events())
+│   │   ├── neo4j_adapter.py       # Read-only keyset-paginated Neo4jFlowObservationReader
+│   │   ├── detectors.py           # D1/D2/D3/B0 detectors, O(K) bounded evidence & streaming pipeline
+│   │   └── evaluation.py          # Zero-leakage chronological splits, FPR-budgeted calibration & metrics
 │   ├── api/                       # FastAPI REST API backend
 │   │   ├── app.py                 # FastAPI application factory and error handlers
 │   │   ├── dependencies.py        # Lifespan driver lifecycle, validators & DI providers
@@ -300,12 +333,16 @@ network-security-graph-analytics/
     │   └── demo_v2/               # Deterministic RFC 5737 synthetic Zeek & Suricata demo fixtures
     ├── conftest.py                # Pytest fixtures and mock factories
     ├── test_alert_parser.py       # V1 alert parsing tests
+    ├── test_anomaly_*.py          # Phase 6/6B temporal, detector, evaluation & live Neo4j streaming parity tests
     ├── test_api_*.py              # API endpoint unit & live Neo4j tests
+    ├── test_benchmark_v2.py       # Phase 5D.4 Neo4j benchmark harness unit tests
     ├── test_community_id.py       # Community ID adapter unit tests
     ├── test_correlation_*.py      # Phase 4A–4C correlation engine & Neo4j tests
     ├── test_graph_*.py            # Graph schema, repository, and migration unit tests
     ├── test_neo4j_integration.py  # Live Neo4j integration tests
+    ├── test_operational_hardening.py # Phase 5D operational timeout, security & API hardening tests
     ├── test_read_ambiguity.py     # Ambiguity handling and 409 Conflict tests
+    ├── test_schema_performance.py # Phase 5D.2 schema index & query plan contract tests
     ├── test_suricata_*.py         # Suricata EVE parser & Neo4j persistence tests
     ├── test_traffic_parser.py     # Traffic TSV parsing unit tests
     ├── test_v2_*.py               # V2 identities, demo CLI & E2E safety integration tests

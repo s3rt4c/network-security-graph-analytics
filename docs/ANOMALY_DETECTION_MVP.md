@@ -1,6 +1,8 @@
-# Phase 6 Anomaly Detection MVP — Offline Validation & Pilot Evaluation Report
+# Phase 6 & 6B Anomaly Detection — Offline Validation, Hardening & Streaming Benchmark Report
 
-> **Scope & Status:** This document reports the offline dataset validation, algorithm design, real observed evaluation results, false-positive analysis, runtime profiling, and UI-integration recommendation for the Phase 6 Anomaly Detection MVP (`src/anomaly/`). Every metric, checksum, finding example, and performance measurement below was produced directly by `scripts/run_anomaly_pilot.py` on deterministic synthetic fixtures and the external CTU-IDSEVAL-6 dataset (kept outside Git under gitignored `data/external/`). No Neo4j schema modifications (`src/graph/schema.py`), external ML dependencies (`requirements.txt`), or frontend UI changes were introduced.
+> **Scope & Status:** This document reports the Phase 6 MVP baseline (PR #39) and **Phase 6B Hardening** re-evaluation (PR #40–#42 and Phase 6B-4) for `src/anomaly/`: offline dataset validation, D3 zero-MAD hardening, D2 FPR-budgeted calibration and opt-in scope policies, true generator anomalous-only streaming benchmarks, and Phase 7-ready immutable finding contracts. Every metric, checksum, finding example, and performance measurement below was produced directly by `scripts/run_anomaly_pilot.py` on deterministic synthetic fixtures and the external `CTU-IDSEVAL-6` dataset (kept outside Git under gitignored `data/external/`). No Neo4j schema modifications (`src/graph/schema.py`), external ML dependencies (`requirements.txt`), FastAPI endpoints, frontend UI changes, or AI/MCP agent code were introduced.
+>
+> **Evaluation Integrity Notice:** Because `CTU-IDSEVAL-6` results were inspected during Phase 6B design, all Phase 6B `CTU-IDSEVAL-6` numbers are reported strictly as **exploratory / development benchmark** results — **not** independent unseen-test proof. Independent validation on unseen telemetry remains a prerequisite before operational deployment. Furthermore, any `max_validation_fpr` / `max_calibration_fpr` budget is an **in-sample calibration constraint only** and never guarantees test or production FPR under distribution shift.
 
 ---
 
@@ -311,30 +313,172 @@ Throughput holds steady at **1,200–3,600 flows/sec** across 6 concurrent detec
 
 ---
 
-## 7. Evidence-Based Recommendation on Anomaly Explorer UI Integration
+## 7. Phase 6B Hardening Re-Evaluation, Streaming Benchmarks & Phase 7 Readiness
 
-**Recommendation: DEFER full Anomaly Explorer UI integration until targeted Phase 6B hardening is completed.**
+Phase 6B delivered four incremental PRs on top of the PR #39 baseline:
+- **PR #40 (Phase 6B-1):** D3 unified zero-MAD scale floor (`effective_d3_zero_mad_scale_floor() = max(custom_floor, d3_zero_mad_min_delta / d3_robust_z_threshold)`), hard `DEGREE_BELOW_MIN_DELTA_FLOOR` minimum-delta guard (`anomaly_score = 0.0`, non-bypassable by threshold sweep or AP ranking), and `ctu-idseval-6-` double-prefix hygiene (`src/anomaly/dataset.py`, preserving explicit `routing_domain_id` overrides).
+- **PR #41 (Phase 6B-2):** In-sample FPR-budgeted validation calibration (`max_validation_fpr = 0.01`, tie-safe benign quantile fallback `FALLBACK_FPR_BUDGET_QUANTILE`, strictly positive fallback threshold guarantee), 3-way chronological `BENIGN_ONLY_FPR` calibration (`baseline / calibration / test`, never lowering thresholds below `default_threshold` without malicious labels), opt-in `D2ScoreMode.EXCESS_SURPRISAL` (`RAW_SURPRISAL` default), and opt-in non-destructive `AddressScopePolicy` (`INCLUDE_ALL` default; `SUPPRESS_LINK_LOCAL_MULTICAST` / `SUPPRESS_MULTICAST_AND_LINK_LOCAL` never drop records from binary evaluation denominators).
+- **PR #42 (Phase 6B-3):** True generator anomalous-only streaming (`AnomalyDetectionPipeline.stream(..., anomalous_only=True)`), `O(1)` adapter `OfflineReplayAdapter.iter_ordered_events()`, strict `O(K)` `_BoundedEvidenceAccumulator` with machine-readable `EvidenceCountSemantics` (`EXACT_UNIQUE` vs `UPPER_BOUND_TRUNCATED`), and Phase 7-ready immutable `AnomalyFinding` (`schema_version = "anomaly.finding.v1"`, recursively frozen `historical_reference` bound into deterministic SHA-256 `finding_id`) plus `StreamingRunStats` (separating pipeline `completed` from `upstream_truncated` / `is_complete_coverage`).
+- **PR 6B-4 (this update):** Reproducible `--mode benchmark-streaming` CLI, full exploratory `CTU-IDSEVAL-6` re-evaluation (preserving legacy unconstrained comparability), pre-PR-42 vs streaming benchmark comparison, and documentation sync.
 
-Specifically, the pilot evidence supports **not** wiring all three detectors directly into a user-facing Anomaly Explorer tab today:
+> **Important Operational Distinction — Offline Calibration vs. Live Streaming Thresholds:**
+> During offline `evaluate_capture()` runs, thresholds are selected per capture on the chronological `validation` (or `calibration`) split and applied unchanged to `test` / `benign_tail`. By contrast, live or library calls to `AnomalyDetectionPipeline.stream()` / `run()` evaluate findings against the static thresholds configured on `AnalyticsConfig` (`d1_score_threshold=0.5`, `d2_surprisal_threshold=3.0`, `d3_robust_z_threshold=3.5`, etc.) unless the caller explicitly constructs an `AnalyticsConfig` with calibrated thresholds.
 
-1. **D3 (`D3_NODE_DEGREE`) requires a targeted calibration fix first:** The `ZERO_MAD_MEAN_AD_FALLBACK` zero-streak amplification caused `20.07%` benign FPR (`z > 200` on `observed_degree = 1`) on `benign-user-traffic-1`. Enforcing `observed_degree - median >= d3_zero_mad_min_delta` on the `mean_ad` fallback path is a prerequisite before showing degree alerts to analysts.
-2. **D2 (`D2_RARE_CONNECTION`) produces excessive benign alert fatigue under default settings (`23.06%` FPR, `184 FF/IP-day`):** It should remain an offline/experimental signal until multicast/broadcast filtering and higher surprisal thresholds (or FPR-constrained calibration) reduce benign burden by >10x.
-3. **D1 (`D1_NEW_CONNECTION`) is the strongest candidate for an incremental, opt-in triage badge** (`1.26%` benign FPR on `benign-user-traffic-1`, `0.08%` / `0.40 FF/IP-day` on `malware-1`'s 4.9-day benign tail, `0.94 F1` on clean-baseline fixtures), **provided** that:
-   - Findings are explicitly labeled `INVESTIGATIVE_FINDING` (never "malicious") alongside `reason_code`, `historical_reference`, and `data_quality_limitations` (including cold-start and baseline-contamination warnings).
-   - It is surfaced as contextual enrichment on existing V2 `:FlowObservation` / Suricata correlation views (`v2/correlation-api`) rather than as an autonomous alerting queue.
-   - Anomalous-only streaming emission is used so backend endpoints do not retain hundreds of megabytes of non-anomalous findings per request.
+### 7.1 PR #39 Baseline vs. Phase 6B Exploratory Re-Evaluation (All Detectors & Modes)
+
+All primary results use **`AddressScopePolicy.INCLUDE_ALL`** and **`D2ScoreMode.RAW_SURPRISAL`** with **zero records excluded from binary denominators** (only `UNKNOWN`/`Background` is excluded as in §1.3). Both **FPR-budgeted (`max_validation_fpr=0.01`)** and **legacy unconstrained (`max_validation_fpr=None`)** results are reported side-by-side to preserve direct comparability with PR #39 (`data/external/ctu-idseval-6/pilot_report_phase6b.json`).
+
+#### 7.1.1 Synthetic Fixtures (`pilot-synthetic-1`, `config_fingerprint: e2031462aacd...`)
+
+| Detector | Unit | Mode | Threshold | TP / FP / TN / FN | Precision | Recall | F1 | AP | FPR | FF / IP-day |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 1% Val FPR & Legacy | `0.5000` | 16 / 1 / 135 / 1 | 0.9412 | 0.9412 | 0.9412 | 0.9477 | 0.0074 | 16.00 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 1% Val FPR & Legacy | `3.0000` | 1 / 0 / 136 / 16 | 1.0000 | 0.0588 | 0.1111 | 0.1634 | 0.0000 | 0.00 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | 1% Val FPR & Legacy | `0.2000` | 12 / 1 / 135 / 5 | 0.9231 | 0.7059 | 0.8000 | 0.8310 | 0.0074 | 16.00 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | 1% Val FPR & Legacy | `3.5000` | 1 / 0 / 35 / 18 | 1.0000 | 0.0526 | 0.1000 | 0.3860 | 0.0000 | 0.00 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | **1% Val FPR** | `0.4000` | 2 / 1 / 34 / 17 | **0.6667** | 0.1053 | 0.1818 | 0.4025 | **0.0286** | **2.00** |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | Legacy Unconstrained | `0.1000` | 19 / 35 / 0 / 0 | 0.3519 | 1.0000 | 0.5205 | 0.4025 | 1.0000 | 70.00 |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | 1% Val FPR & Legacy | `0.2000` | 1 / 1 / 15 / 1 | 0.5000 | 0.5000 | 0.5000 | 0.5909 | 0.0625 | 16.00 |
+
+*Note:* D3 retains the genuine horizontal scan (`TP=1`, `0 FP`), while removing the PR #39 `delta=1` zero-MAD artifact (`TP: 2 -> 1`).
+
+#### 7.1.2 `ctu-idseval-6-benign-user-traffic-1` (`BENIGN_ONLY_FPR`)
+
+| Detector | Unit | Mode (`INCLUDE_ALL` Primary / Opt-In Ablation) | Threshold (Status) | FP / TN | FPR | FF / IP-day | Suppressed |
+|---|---|---|---:|---|---:|---:|---:|
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`) | `0.5000` (`DEFAULT`) | 26 / 2,038 | 0.0126 | 10.05 | 0 |
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 3-way 1% Cal (`INCLUDE_ALL`) | `0.5000` (`KEPT_DEFAULT`) | 26 / 1,590 | 0.0161 | 17.21 | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`, PR #39 baseline) | `3.0000` (`DEFAULT`) | 476 / 1,588 | 0.2306 | 184.01 | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | **3-way 1% Cal (`INCLUDE_ALL`)** | `8.2506` (`BENIGN_CAL_QUANTILE`) | **26** / 1,590 | **0.0161** | **17.21** | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | `3.0000` (`DEFAULT`) | 386 / 1,678 | 0.1870 | 149.22 | 19,076 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 3-way 1% Cal Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | `3.0000` (`KEPT_DEFAULT`) | 386 / 1,230 | 0.2389* | 255.56 | 12,346 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 147 / 1,917 (3w: 147 / 1,469) | 0.0712 (3w: 0.0910) | 56.83 (3w: 97.32) | 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | **2-way Default (`INCLUDE_ALL`)** *(PR #39: 166 FP, 20.07%)* | `3.5000` (`DEFAULT`) | **16** / 811 | **0.0193** | **0.51** | 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | 3-way 1% Cal (`INCLUDE_ALL`) | `3.5000` (`KEPT_DEFAULT`) | 15 / 555 | 0.0263 | 0.81 | 0 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 3 / 824 (3w: 3 / 567) | 0.0036 (3w: 0.0053) | 0.10 (3w: 0.16) | 0 |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 5 / 185 (3w: 5 / 121) | 0.0263 (3w: 0.0397) | 1.93 (3w: 3.31) | 0 |
+
+*\*Non-stationarity demonstration:* Under 3-way `SUPPRESS_LINK_LOCAL_MULTICAST`, D2 had `cal_fpr <= 0.01` at `default_threshold = 3.0` during the quiet calibration slice (`KEPT_DEFAULT_WITHIN_CALIBRATION_FPR_BUDGET`), then experienced benign unicast destination drift in the later test slice (`23.89%` test FPR). Under `INCLUDE_ALL`, 3-way 1% calibration reduced D2 FPR **14×** (`23.06% -> 1.61%`, `476 -> 26 FP`), while D3 hardening reduced D3 FPR **10.4×** (`20.07% -> 1.93%`, `166 -> 16 FP`).
+
+#### 7.1.3 `ctu-idseval-6-malicious-malware-1` (`ACTIVE_PHASE_PLUS_BENIGN_TAIL`)
+
+| Detector | Unit | Mode | Val Threshold | Active Test TP / FP / TN / FN | Prec | Rec | F1 | AP | Test FPR | Benign Tail FP / TN | Tail FPR | Tail FF/IP-d | Suppressed (Test / Tail) |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---|
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 1% FPR & Legacy | `0.5000` | 4 / 0 / 4,839 / 5,828 | 1.0000 | 0.0007 | 0.0014 | 0.5468 | 0.0000 | 48 / 63,159 | 0.0008 | 0.40 | 0 / 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | Legacy Unconstrained (PR #39) | `0.0008` | 2,926 / 4,739 / 100 / 2,906 | 0.3817 | 0.5017 | 0.4336 | 0.3883 | 0.9793 | 61,898 / 1,309 | 0.9793 | 521.98 | 0 / 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | **1% Val FPR (`INCLUDE_ALL`)** | `6.8017` | 201 / **18** / 4,821 / 5,631 | **0.9178** | 0.0345 | 0.0664 | 0.3883 | **0.0037** | **1,004** / 62,203 | **0.0159** | **8.47** | 0 / 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | Opt-In `SUPPRESS_LL` (1% FPR, same denom) | `6.8006` | 201 / **4** / 4,835 / 5,631 | 0.9805 | 0.0345 | 0.0666 | 0.7219 | 0.0008 | **0** / 63,207 | 0.0000 | 0.00 | 4,670 / 63,383 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | Legacy Unconstrained | `0.1400` | 4,494 / 1,062 / 3,777 / 1,338 | 0.8089 | 0.7706 | 0.7893 | 0.8948 | 0.2195 | 12,161 / 51,046 | 0.1924 | 102.55 | 0 / 0 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | **1% Val FPR (`INCLUDE_ALL`)** | `0.2600` | 3,155 / **39** / 4,800 / 2,677 | **0.9878** | 0.5410 | 0.6991 | 0.8948 | **0.0081** | **435** / 62,772 | **0.0069** | **3.67** | 0 / 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | PR #39 Baseline (pre-6B-1) | `1.8352` | 18 / 194 / 2,627 / 444 | 0.0849 | 0.0390 | 0.0534 | 0.1408 | 0.0688 | 1,447 / 36,030 | 0.0386 | 5.32 | 0 / 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | **Phase 6B (1% FPR & Legacy)** | `3.5000` | 0 / **5** / 2,816 / 462 | 0.0000 | 0.0000 | 0.0000 | 0.1407 | **0.0018** | **135** / 37,342 | **0.0036** | **0.50** | 0 / 0 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | Legacy Unconstrained | `0.1000` | 462 / 2,821 / 0 / 0 | 0.1407 | 1.0000 | 0.2467 | 0.1378 | 1.0000 | 37,477 / 0 | 1.0000 | 137.91 | 0 / 0 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | **1% Val FPR (`INCLUDE_ALL`)** | `1.0000` | 0 / **0** / 2,821 / 462 | 0.0000 | 0.0000 | 0.0000 | 0.1378 | **0.0000** | **1** / 37,476 | **0.0000** | **0.00** | 0 / 0 |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | 1% FPR & Legacy | `0.4800` | 220 / 0 / 766 / 6 | 1.0000 | 0.9735 | 0.9865 | 0.9927 | 0.0000 | 0 / 10,521 | 0.0000 | 0.00 | 0 / 0 |
+
+*Key `malware-1` observations:*
+- D2 benign-tail FPR drops **61×** (`97.93% -> 1.59%`, `61,898 -> 1,004 FP`) under `INCLUDE_ALL` with active-test precision jumping `38.17% -> 91.78%` (`FPR 97.93% -> 0.37%`), at an explicit recall trade-off (`50.17% -> 3.45%`, `AP = 0.3883` unchanged) because repeated C2 traffic overlaps the multicast surprisal band. Notice `tail FPR = 1.59% > 1.0%`, confirming that 1% validation FPR is not a tail/test guarantee.
+- D3 benign-tail FP drops **10.7×** (`1,447 -> 135 FP`, `3.86% -> 0.36%`).
+- Under the shared 1% FPR budget, `B0_STATIC_NODE_DEGREE` stops collapsing to `100%` FPR (`37,477 -> 1` tail FP), honestly reporting `0 TP` because its ranking (`AP = 0.1378`) cannot separate classes within a 1% FPR budget.
+
+#### 7.1.4 `ctu-idseval-6-malicious-malware-2` (`CHRONOLOGICAL_SPLIT` + `END_TIME_REQUIRED`)
+
+| Detector | Unit | Mode / Policy | Val Threshold (Status) | TP / FP / TN / FN | Prec | Rec | F1 | AP | FPR | FF / IP-d |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 1% FPR & Legacy | `0.5000` (`FALLBACK_ZERO_TP`) | 0 / 0 / 174 / 11,134 | 0.0000 | 0.0000 | 0.0000 | 0.9846* | 0.0000 | 0.00 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 1% FPR & Legacy | `3.0000` (`SELECTED`) | 11,134 / 0 / 174 / 0 | 1.0000† | 1.0000† | 1.0000† | 1.0000† | 0.0000† | 0.00 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | Legacy Unconstrained | `0.0200` (`SELECTED`) | 11,134 / 174 / 0 / 0 | 0.9846 | 1.0000 | 0.9922 | 0.9991 | 1.0000 | 41.08 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | **1% Val FPR** | `0.2400` (`SELECTED`) | 4,435 / **0** / 174 / 6,699 | **1.0000** | 0.3983 | 0.5697 | 0.9991 | **0.0000** | **0.00** |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | PR #39 Baseline (pre-6B-1) | `3.3725` (`SELECTED`) | 2,236‡ / 0 / 314 / 583 | 1.0000 | 0.7932 | 0.8847 | 0.9779 | 0.0000 | 0.00 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | **Phase 6B (1% FPR & Legacy)** | `0.6745` (`SELECTED`) | **44** / 0 / 314 / 2,775 | 1.0000 | 0.0156 | 0.0307 | 0.9013 | 0.0000 | 0.00 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | Phase 6B (`END_TIME_REQUIRED`, 1%) | `3.5000` (`SELECTED`) | **29** / 0 / 322 / 2,850 | 1.0000 | 0.0101 | 0.0199 | 0.9004 | 0.0000 | 0.00 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | Legacy Unconstrained | `0.1000` (`SELECTED`) | 2,819 / 314 / 0 / 0 | 0.8998 | 1.0000 | 0.9472 | 0.9214 | 1.0000 | 4.78 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | **1% Val FPR** | `0.3000` (`SELECTED`) | 609 / **0** / 314 / 2,210 | **1.0000** | 0.2160 | 0.3553 | 0.9214 | **0.0000** | **0.00** |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | Legacy Unconstrained | `0.2800` (`SELECTED`) | 609 / 0 / 157 / 0 | 1.0000 | 1.0000 | 1.0000 | 1.0000 | 0.0000 | 0.00 |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | **1% Val FPR** | `20.0200` (`FALLBACK_QUANTILE`) | 0§ / 0 / 157 / 609 | 0.0000 | 0.0000 | 0.0000 | 1.0000 | 0.0000 | 0.00 |
+
+*‡Honest D3 re-interpretation on `malware-2`:* In PR #39, 2,210 of D3's 2,236 TPs were `delta=1` zero-MAD score-explosion artifacts on single-peer windows rather than genuine fan-out spikes. Under Phase 6B-1's unified zero-MAD scale floor and `d3_zero_mad_min_delta = 3` guard, all genuine `delta >= 3` degree jumps (`44` windows at validation-selected `0.6745`; `29` windows under `END_TIME_REQUIRED` at `3.5000`; `25` windows at fixed `3.5000` under default fallback) are retained as findings consistent with D3's intended degree-spike semantics (never standalone proof of attack).
+*§Shared FPR-budget sensitivity on `B0_STATIC_FLOW_RATE`:* `malware-2`'s validation split contains only `78` benign source-windows (`< 100`; `72` under `END_TIME_REQUIRED`), so a 1% FPR budget enforces `allowed_fp = 0`. A single benign validation source-window (`192.168.1.149` at window `210900`) with score `20.02` (`1/78 = 1.28% > 1.0%`) triggered `FALLBACK_FPR_BUDGET_QUANTILE` (`threshold > 20.02`), eliminating all 609 test TPs despite `AP = 1.0000`. Legacy unconstrained evaluation (`max_validation_fpr=None`) is preserved alongside 1% FPR-budgeted evaluation so this small-validation-set trade-off remains transparent.
+
+#### 7.1.5 `ctu-idseval-6-malicious-portscan-1/2/3` (`SINGLE_CLASS_STRESS_PROBE`)
+
+All 6 detector/baseline recall numbers on `portscan-1` (`2,001`), `portscan-2` (`202`), and `portscan-3` (`131,150`) under both `DIRECTED_IP_PAIR` and `DIRECTED_IP_PAIR_PROTO_DST_PORT` are **100% unchanged** from §4.5 (zero regression: `D1` `49.43% / 44.55% / 49.96%`, `D2` `49.58% / 45.54% / 50.02%`, `B0_STATIC_FLOW_BURST` `97.55% / 75.74% / 99.93%`, `B0_STATIC_FLOW_RATE` `100%`).
 
 ---
 
-## 8. Reproducing This Evaluation
+### 7.2 Reproducible Streaming Benchmark (`--mode benchmark-streaming`)
+
+Measured on Python `3.13.17` (Windows, single-threaded pure Python) with **strict separation** between:
+1. **End-to-End Ingestion & Ordering** (`stream_zeek_labeled_conn_file` + `OfflineReplayAdapter.adapt()`, which materializes and sorts unsorted inputs; note `OfflineReplayAdapter.iter_ordered_events()` streams pre-ordered inputs in `O(1)` adapter memory), and
+2. **Pipeline-Only Detector Pass** (`D1`, `D2`, `D3`, `B0_STATIC_FLOW_RATE`, `B0_STATIC_NODE_DEGREE`): memory measured with `tracemalloc` ON (`run(all)` vs `run(anom)` vs `stream(anom)`), pure wall-clock throughput measured separately with `tracemalloc` OFF, and 100% output equivalence verified via streaming per-detector SHA-256 over `finding_id` (zero finding re-buffering).
+
+For full transparency, Phase 6B-3 streaming (`e7eaed7`) is compared against **both** Phase 6B-3 `run(all)` **and** the **pre-PR-42 non-streaming baseline** (`6012bdf`, PR #41 merged before PR #42 added `compute_finding_id` SHA-256 hashing and recursively frozen `historical_reference`):
+
+| Workload (`CTU-IDSEVAL-6`) | Events | Evaluated / Anomalous | End-to-End Ingestion & Ordering *(Separate)* | Pre-PR-42 `6012bdf` `run()` *(RAM / Time)* | Phase 6B-3 `run(all)` *(RAM / Time)* | Phase 6B-3 `run(anom)` *(State + Finding RAM)* | **Phase 6B-3 `stream(anom)` *(State-Only RAM / Time)*** | RAM Reduction *(vs `run(all)` / vs `6012bdf`)* | Speedup *(vs `run(all)` / vs `6012bdf`)* | SHA-256 Eq |
+|---|---:|---:|---|---|---|---|---|---|---|:---:|
+| `benign-user-traffic-1` | 35,064 | 111,195 / 3,224 | 36.22 MiB / 28.54s* | 117.06 MiB / 1.884s (18,615 ev/s) | 133.74 MiB / 7.209s (4,864 ev/s) | 5.51 MiB / 1.347s | **0.97 MiB / 1.224s (28,644 ev/s)** | **-99.27%** / **-99.17%** | **5.89×** / **1.54×** | `True` |
+| `malicious-malware-1` | 90,060 | 285,514 / 6,643 | 92.60 MiB / 69.54s* | 304.05 MiB / 5.144s (17,509 ev/s) | 347.40 MiB / 19.403s (4,641 ev/s) | 10.32 MiB / 3.871s | **0.51 MiB / 4.040s (22,291 ev/s)** | **-99.85%** / **-99.83%** | **4.80×** / **1.27×** | `True` |
+| `portscan-3` (`IP_PAIR`) | 131,150 | 262,310 / 2 | 130.57 MiB / 65.62s* | 317.23 MiB / 4.293s (30,551 ev/s) | 356.37 MiB / 14.695s (8,925 ev/s) | 0.06 MiB / 1.887s | **0.06 MiB / 1.827s (71,802 ev/s)** | **-99.98%** / **-99.98%** | **8.05×** / **2.35×** | `True` |
+| `portscan-3` (`PROTO_DST_PORT`) | 131,150 | 262,310 / 131,132 | 130.57 MiB / 59.45s* | 324.86 MiB / 4.437s (29,560 ev/s) | 360.33 MiB / 15.953s (8,221 ev/s) | 192.97 MiB / 9.825s | **22.21 MiB / 8.206s (15,982 ev/s)** | **-93.84%** / **-93.16%** | **1.94×** / 0.54×† | `True` |
+
+*\*Ingestion time above includes `tracemalloc` allocation-tracing overhead during `adapt()`.*
+*†Honest CPU-cost explanation on 99.98% anomaly-density stress test (`portscan-3 PROTO_DST_PORT`):* On normal/mixed workloads (`benign-user-traffic-1`, `malware-1`, `portscan-3 IP_PAIR`), `stream(anom)` is **1.27×–2.35× faster** than even the pre-PR-42 baseline (`6012bdf`) and **4.80×–8.05× faster** than Phase 6B-3 `run(all)`. On the extreme `portscan-3 PROTO_DST_PORT` stress test where `131,130 / 131,150` flows (`99.98%`) emit D1/D2 anomalies (`131,132` total anomalous findings including `2` `B0_STATIC_FLOW_RATE` window findings), `stream(anom)` eliminates `~170.76 MiB` of retained finding RAM (`192.97 -> 22.21 MiB`) and runs `1.94×` faster than Phase 6B-3 `run(all)`, while running `0.54×` vs pre-PR-42 `6012bdf` specifically because each of the `131,132` emitted findings computes a canonical SHA-256 `finding_id` and recursively frozen `historical_reference`.
+
+---
+
+### 7.3 Known Limitations & Architectural Trade-Offs
+
+1. **High-Cardinality Detector State Growth:** Streaming eliminates finding-retention memory, leaving only live detector state (`0.06–0.97 MiB` on IP-pair captures), but `D1`/`D2` edge dictionaries (`seen_edges`, `src_edge_counts`) still scale linearly with unique directed edges — reaching **`22.21 MiB`** for `131K` unique `(src, dst, proto, dst_port)` keys in `portscan-3 PROTO_DST_PORT`. Multi-day high-cardinality deployments will eventually require bounded LRU/TTL state eviction in a future phase.
+2. **Bounded Evidence Counting Semantics (`EvidenceCountSemantics`):** `_BoundedEvidenceAccumulator` enforces strict `O(K)` memory (`K = max_evidence_ids`) and always yields exact `supporting_observation_ids == sorted(unique)[:K]`. When `distinct <= K`, `evidence_count_semantics = EXACT_UNIQUE`. When `> K` distinct IDs arrive in one window (`EVIDENCE_TRUNCATED`), exact distinct counting under arbitrary duplicate IDs is information-theoretically impossible in `O(K)` space; findings therefore emit `evidence_count_semantics = UPPER_BOUND_TRUNCATED` (exact under V2's unique `observation_id` contract, and an upper bound bounded by total arrivals if duplicates occur outside the retained top-`K` set).
+3. **Pipeline Completion vs. Dataset Coverage (`StreamingRunStats`):** `completed = True` means the pipeline finished the stream delivered to it without error, early close, or pipeline `max_events` cap. When an upstream reader (`Neo4jFlowObservationReader` or `OfflineReplayAdapter`) truncates inputs via `max_events`, `StreamingRunStats` sets `upstream_truncated = True`, `is_complete_coverage = False`, and attaches `STREAM_TRUNCATED_MAX_EVENTS`. Downstream consumers must check `is_complete_coverage` (not `completed` alone) before treating a run as full coverage.
+4. **Offline Validation Thresholds vs. Live Streaming Thresholds:** `evaluate_capture()` tunes thresholds on `validation` splits; live `AnomalyDetectionPipeline.stream()` uses `AnalyticsConfig` thresholds directly unless calibrated thresholds are explicitly supplied.
+5. **Exploratory Benchmark & Contaminated Baselines:** `CTU-IDSEVAL-6` `malware-1` and `malware-2` start with malware already active in the baseline split, and `CTU-IDSEVAL-6` results were inspected during Phase 6B design. Independent unseen-test evaluation on clean-baseline multi-host telemetry is still required before production reliance.
+6. **Non-Stationarity:** In-sample validation/calibration FPR budgets (`<= 1%`) do not guarantee test or production FPR under distribution shift (as observed on `malware-1` tail `1.59%` and `benign-user-traffic-1` 3-way `1.61%` / multicast-suppressed `23.89%`).
+
+---
+
+### 7.4 Phase 7 (Read-Only AI Investigation Agent) Readiness & Remaining Prerequisites
+
+No MCP server, LLM client, prompt template, FastAPI route, or React UI code was implemented in Phase 6B. Instead, Phase 6B establishes the verified read-only data contracts Phase 7 will consume:
+
+**Ready Data Contracts (Implemented & Tested in Phase 6B):**
+- **`AnomalyFinding` (`schema_version = "anomaly.finding.v1"`):** Strictly finite RFC 8259 JSON-serializable, recursively frozen `historical_reference` (`MappingProxyType`/`tuple` in memory, deep-thawed dict/list in `to_dict()`), deterministic 64-char SHA-256 `finding_id` binding all canonical fields + explanatory `historical_reference` + `evidence_count_semantics`, explicit `finding_classification = "INVESTIGATIVE_FINDING"`, `config_fingerprint`, and `data_quality_limitations`.
+- **`StreamingRunStats` (`schema_version = "anomaly.streaming_stats.v1"`):** Live-updated run lifecycle (`COMPLETED`, `TRUNCATED_MAX_EVENTS`, `CLOSED_EARLY`, `ERROR`), explicit `completed` vs `upstream_truncated` / `is_complete_coverage` separation, and per-detector `evaluated` / `anomalies` / `cold_start` / `suppressed` counts.
+- **Strictly Read-Only Neo4j Streaming Path:** `Neo4jFlowObservationReader` (`session.execute_read`, mandatory `routing_domain_id`, bounded keyset pagination, zero V1 `:COMMUNICATED_TO` reads) + `AnomalyDetectionPipeline.stream(..., anomalous_only=True)` verified by live Neo4j integration test with **0 node / 0 relationship / 0 property mutations**.
+
+**Remaining Prerequisites Before Starting Phase 7:**
+1. **ADR-7.0 Delivery Surface:** Decide between local read-only MCP server, in-app FastAPI + React investigation brief drawer, or shared `src/agent/tools.py` backing both.
+2. **Bounded Read-Only Anomaly Context Service:** Wrap `Neo4jFlowObservationReader` + `pipeline.stream()` with strict Pydantic v2 (`ConfigDict(strict=True)`) input/output contracts enforcing `routing_domain_id`, time window, `max_events`, and `max_findings` caps (never allowing raw Cypher generation).
+3. **Epistemic Guard & Prompt-Injection Test Suite:** Isolate untrusted telemetry strings (`subject_id`, `source_provenance`, Suricata `signature`, Zeek `service`/`history`) and enforce deterministic refusal of malicious/benign verdicts on `INVESTIGATIVE_FINDING` or `unverified_incomplete` links.
+4. **Independent Unseen-Test Calibration Validation:** Validate D1/D2/D3 thresholds on an independent dataset not inspected during Phase 6B development.
+5. **Isolated Optional Dependencies:** Keep `requirements.txt` untouched by isolating any LLM/MCP SDK dependencies in an optional extras/requirements file.
+
+---
+
+### 7.5 Updated Recommendation on Anomaly Explorer UI Integration
+
+Phase 6B resolved the two major Phase 6 blockers (`D3` zero-MAD score explosion reduced `10×`, `D2` `malware-1` tail FPR reduced `61×` under `INCLUDE_ALL`, and streaming RAM reduced `93%–99.98%`). **Updated recommendation:** D1 and hardened D3 (and calibrated D2 as an opt-in contextual signal) are now architecturally safe for **bounded, read-only contextual enrichment** in a future Phase 7 / UI phase — **still strictly labeled `INVESTIGATIVE_FINDING`**, surfaced via `pipeline.stream(..., anomalous_only=True)` alongside `StreamingRunStats.is_complete_coverage`, and **not** as an autonomous alerting queue until validated on an independent unseen dataset.
+
+---
+
+## 8. Reproducing Evaluations & Streaming Benchmarks
 
 ```bash
-# 1. Deterministic synthetic fixtures only (zero external dataset required)
+# 1. Deterministic synthetic fixtures only (FPR-budgeted 1% + legacy unconstrained; zero external dataset required)
 python scripts/run_anomaly_pilot.py --mode fixtures
 
-# 2. Full pilot (fixtures + all 6 CTU-IDSEVAL-6 captures; requires extracted data/external/ctu-idseval-6/)
-python scripts/run_anomaly_pilot.py --mode all --dataset-dir data/external/ctu-idseval-6 --output-json data/external/ctu-idseval-6/pilot_report.json
+# 2. Full Phase 6B CTU-IDSEVAL-6 re-evaluation (all 6 captures, 1% FPR + legacy unconstrained + multicast ablation)
+python scripts/run_anomaly_pilot.py --mode all --dataset-dir data/external/ctu-idseval-6 --output-json data/external/ctu-idseval-6/pilot_report_phase6b.json
 
-# 3. Unit & methodology regression suite
+# 3. Reproducible streaming benchmark (fixtures only — runs anywhere in ~1s)
+python scripts/run_anomaly_pilot.py --mode benchmark-streaming --benchmark-source fixtures
+
+# 4. Reproducible streaming benchmark on CTU-IDSEVAL-6 (benign-1, malware-1, portscan-3 IP_PAIR & PROTO_DST_PORT)
+python scripts/run_anomaly_pilot.py --mode benchmark-streaming --benchmark-source ctu-idseval-6 --dataset-dir data/external/ctu-idseval-6 --output-json data/external/ctu-idseval-6/streaming_benchmark_phase6b.json
+
+# 5. Full anomaly unit & methodology regression suite (49 tests)
 python -m pytest tests/test_anomaly_temporal.py tests/test_anomaly_detectors.py tests/test_anomaly_evaluation.py -v
+
+# 6. Live Neo4j read-only anomaly streaming integration suite (3 tests; requires disposable neo4j-test)
+RUN_NEO4J_INTEGRATION=1 NEO4J_TEST_URI=bolt://localhost:17687 NEO4J_TEST_USERNAME=neo4j NEO4J_TEST_PASSWORD=phase6-test-password python -m pytest tests/test_anomaly_neo4j_integration.py -m integration -v
 ```

@@ -985,3 +985,40 @@ def test_d2_multicast_suppression_preserves_denominators_and_cannot_be_bypassed(
     ) == 40
     assert d2_sup["excluded_counts"]["scope_suppressed"] == 5
     assert d2_sup["fn"] >= 1  # The malicious multicast flow is counted as FN, never excluded!
+
+
+def test_pilot_cli_fixtures_and_streaming_benchmark_smoke(tmp_path):
+    """Verify scripts/run_anomaly_pilot.py supports both --mode fixtures and --mode benchmark-streaming."""
+    import scripts.run_anomaly_pilot as pilot_cli
+
+    fx_out = tmp_path / "fixtures_report.json"
+    rc_fx = pilot_cli.main(["--mode", "fixtures", "--output-json", str(fx_out)])
+    assert rc_fx == 0
+    fx_payload = json.loads(fx_out.read_text(encoding="utf-8"))
+    assert "fixtures" in fx_payload
+    assert "fixtures_legacy_unconstrained" in fx_payload
+    assert fx_payload["fixtures"]["capture_id"] == "pilot-synthetic-1"
+
+    bench_out = tmp_path / "bench_report.json"
+    rc_b = pilot_cli.main(
+        [
+            "--mode",
+            "benchmark-streaming",
+            "--benchmark-source",
+            "fixtures",
+            "--output-json",
+            str(bench_out),
+        ]
+    )
+    assert rc_b == 0
+    b_payload = json.loads(bench_out.read_text(encoding="utf-8"))
+    workloads = b_payload["streaming_benchmark"]["workloads"]
+    assert len(workloads) == 1
+    w = workloads[0]
+    assert w["workload_id"] == "pilot-synthetic-1"
+    assert w["ingestion_and_ordering"]["accepted_events"] == 387
+    po = w["pipeline_only"]
+    assert po["output_equivalence_run_anom_vs_run_all"] is True
+    assert po["output_equivalence_stream_vs_run_all"] is True
+    assert po["stream_anomalous_only"]["completed"] is True
+    assert po["stream_anomalous_only"]["peak_memory_bytes"] < po["run_all"]["peak_memory_bytes"]
