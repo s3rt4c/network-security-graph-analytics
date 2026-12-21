@@ -412,12 +412,17 @@ def test_analytics_config_validation_and_fingerprint_determinism():
     c2 = AnalyticsConfig()
     c3 = AnalyticsConfig(window_seconds=600)
     c4 = AnalyticsConfig(d3_zero_mad_scale_floor=0.5)
+    c5 = AnalyticsConfig(d3_zero_mad_scale_floor=1.5)
     assert c1.config_fingerprint() == c2.config_fingerprint()
     assert len(c1.config_fingerprint()) == 64
     assert c1.config_fingerprint() != c3.config_fingerprint()
     assert c1.config_fingerprint() != c4.config_fingerprint()
+    assert c4.config_fingerprint() != c5.config_fingerprint()
     assert c1.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
-    assert c4.effective_d3_zero_mad_scale_floor() == pytest.approx(0.5, rel=1e-12)
+    # Custom floor smaller than implied min_delta/z_thresh is clamped to implied floor
+    assert c4.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
+    # Custom floor larger than implied floor is honored
+    assert c5.effective_d3_zero_mad_scale_floor() == pytest.approx(1.5, rel=1e-12)
 
     with pytest.raises(ValueError):
         AnalyticsConfig(window_seconds=0)

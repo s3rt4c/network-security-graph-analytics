@@ -317,16 +317,17 @@ class AnalyticsConfig:
     def effective_d3_zero_mad_scale_floor(self) -> float:
         """Return the active scale floor shared by both zero-MAD D3 fallback branches.
 
-        When ``d3_zero_mad_scale_floor`` is ``None`` (default), returns the unified
-        continuity floor ``d3_zero_mad_min_delta / d3_robust_z_threshold`` so the
-        ``mean_ad -> 0+`` limit matches ``constant_history_delta`` continuously.
-        When explicitly configured, honors the caller-provided positive scale floor
-        uniformly across both zero-MAD branches while ``d3_zero_mad_min_delta``
-        continues to gate small positive degree deltas.
+        Always enforces the continuity lower bound ``implied_floor = d3_zero_mad_min_delta /
+        d3_robust_z_threshold`` so neither zero-MAD branch can suffer small-scale score
+        explosion even if a smaller custom floor is supplied. When ``d3_zero_mad_scale_floor``
+        is explicitly configured, returns ``max(d3_zero_mad_scale_floor, implied_floor)``
+        uniformly across both zero-MAD branches so operators can make zero-MAD scoring
+        stricter without ever weakening the continuity floor.
         """
+        implied_floor = float(self.d3_zero_mad_min_delta) / float(self.d3_robust_z_threshold)
         if self.d3_zero_mad_scale_floor is not None:
-            return float(self.d3_zero_mad_scale_floor)
-        return float(self.d3_zero_mad_min_delta) / float(self.d3_robust_z_threshold)
+            return max(float(self.d3_zero_mad_scale_floor), implied_floor)
+        return implied_floor
 
     def config_fingerprint(self) -> str:
         """Compute a deterministic SHA-256 hex digest over canonical sorted JSON of all parameters."""

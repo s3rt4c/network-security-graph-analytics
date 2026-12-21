@@ -674,9 +674,10 @@ def test_d3_zero_streak_mean_ad_suppression_and_continuity_with_constant_history
 
 
 def test_d3_custom_zero_mad_scale_floor_consistency_across_both_branches():
-    """Custom d3_zero_mad_scale_floor (< and > default implied floor) stays consistent across zero-MAD branches."""
-    # 1. Custom floor = 0.5 (< default implied floor 3/3.5 = 0.8571)
-    cfg_tight = AnalyticsConfig(
+    """Custom d3_zero_mad_scale_floor enforces max(custom, min_delta/z_thresh) consistently across zero-MAD branches."""
+    # 1. Custom floor = 0.5 (< default implied floor 3/3.5 = 0.8571) is clamped to implied floor
+    #    so a tiny custom floor can never reintroduce zero-MAD score explosion.
+    cfg_clamped = AnalyticsConfig(
         window_seconds=60,
         d3_min_history_windows=4,
         d3_robust_z_threshold=3.5,
@@ -684,19 +685,20 @@ def test_d3_custom_zero_mad_scale_floor_consistency_across_both_branches():
         d3_zero_mad_scale_floor=0.5,
         max_history_windows=20,
     )
-    # delta=2 is STILL blocked by min_delta=3 in BOTH branches
+    assert cfg_clamped.effective_d3_zero_mad_scale_floor() == pytest.approx(3.0 / 3.5, rel=1e-12)
     for gap, expected_method in ((19, "mean_ad"), (20, "constant_history_delta")):
-        f2 = _run_d3_single_node_probe(cfg_tight, prior_degrees=[1], probe_degree=2, inactive_gap_windows=gap)
+        f2 = _run_d3_single_node_probe(cfg_clamped, prior_degrees=[1], probe_degree=2, inactive_gap_windows=gap)
         assert f2.historical_reference["scale_method"] == expected_method
         assert f2.reason_code == AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR
         assert f2.anomaly_score == 0.0
         assert f2.is_anomalous is False
-        assert f2.historical_reference["unclamped_floored_z"] == pytest.approx(2.0 / 0.5, rel=1e-12)
+        assert f2.historical_reference["scale_floor"] == pytest.approx(3.0 / 3.5, rel=1e-12)
+        assert f2.historical_reference["unclamped_floored_z"] == pytest.approx((2.0 / 3.0) * 3.5, rel=1e-12)
 
-        # delta=3 passes min_delta and scores identically at 3.0 / 0.5 = 6.0 in BOTH branches
-        f3 = _run_d3_single_node_probe(cfg_tight, prior_degrees=[1], probe_degree=3, inactive_gap_windows=gap)
+        # delta=3 passes min_delta and scores identically at exact 3.5 in BOTH branches
+        f3 = _run_d3_single_node_probe(cfg_clamped, prior_degrees=[1], probe_degree=3, inactive_gap_windows=gap)
         assert f3.historical_reference["scale_method"] == expected_method
-        assert f3.anomaly_score == pytest.approx(6.0, rel=1e-12)
+        assert f3.anomaly_score == pytest.approx(3.5, rel=1e-12)
         assert f3.is_anomalous is True
 
     # 2. Custom floor = 1.5 (> default implied floor 3/3.5 = 0.8571)
