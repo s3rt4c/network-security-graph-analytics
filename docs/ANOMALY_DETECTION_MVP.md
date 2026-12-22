@@ -344,21 +344,24 @@ All primary results use **`AddressScopePolicy.INCLUDE_ALL`** and **`D2ScoreMode.
 
 #### 7.1.2 `ctu-idseval-6-benign-user-traffic-1` (`BENIGN_ONLY_FPR`)
 
-| Detector | Unit | Mode (`INCLUDE_ALL` Primary / Opt-In Ablation) | Threshold (Status) | FP / TN | FPR | FF / IP-day | Suppressed |
-|---|---|---|---:|---|---:|---:|---:|
-| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`) | `0.5000` (`DEFAULT`) | 26 / 2,038 | 0.0126 | 10.05 | 0 |
-| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 3-way 1% Cal (`INCLUDE_ALL`) | `0.5000` (`KEPT_DEFAULT`) | 26 / 1,590 | 0.0161 | 17.21 | 0 |
-| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`, PR #39 baseline) | `3.0000` (`DEFAULT`) | 476 / 1,588 | 0.2306 | 184.01 | 0 |
-| `D2_RARE_CONNECTION` | `FLOW_EDGE` | **3-way 1% Cal (`INCLUDE_ALL`)** | `8.2506` (`BENIGN_CAL_QUANTILE`) | **26** / 1,590 | **0.0161** | **17.21** | 0 |
-| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | `3.0000` (`DEFAULT`) | 386 / 1,678 | 0.1870 | 149.22 | 19,076 |
-| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 3-way 1% Cal Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | `3.0000` (`KEPT_DEFAULT`) | 386 / 1,230 | 0.2389* | 255.56 | 12,346 |
-| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 147 / 1,917 (3w: 147 / 1,469) | 0.0712 (3w: 0.0910) | 56.83 (3w: 97.32) | 0 |
-| `D3_NODE_DEGREE` | `NODE_WINDOW` | **2-way Default (`INCLUDE_ALL`)** *(PR #39: 166 FP, 20.07%)* | `3.5000` (`DEFAULT`) | **16** / 811 | **0.0193** | **0.51** | 0 |
-| `D3_NODE_DEGREE` | `NODE_WINDOW` | 3-way 1% Cal (`INCLUDE_ALL`) | `3.5000` (`KEPT_DEFAULT`) | 15 / 555 | 0.0263 | 0.81 | 0 |
-| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 3 / 824 (3w: 3 / 567) | 0.0036 (3w: 0.0053) | 0.10 (3w: 0.16) | 0 |
-| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 5 / 185 (3w: 5 / 121) | 0.0263 (3w: 0.0397) | 1.93 (3w: 3.31) | 0 |
+> **Test-Split Boundary Note (2-way vs. 3-way):** The 2-way split (`baseline=0.4`, `test=0.6`, `test_start=36,900s`) scores **`2,064` BENIGN** test flows (`827` D3 node-windows), whereas the 3-way split (`baseline=0.4` [`1,163` BENIGN], `calibration=0.2` [`448` BENIGN in `36,900..55,500s`], `test=0.4` [`test_start=55,500s`]) scores **`1,616` BENIGN** test flows (`570` D3 node-windows). Because 2-way and 3-way test splits have different denominators, the table below also includes an exact **same-split (`n = 1,616`)** fixed `@3.0000` vs. calibrated comparison on the 3-way test set.
 
-*\*Non-stationarity demonstration:* Under 3-way `SUPPRESS_LINK_LOCAL_MULTICAST`, D2 had `cal_fpr <= 0.01` at `default_threshold = 3.0` during the quiet calibration slice (`KEPT_DEFAULT_WITHIN_CALIBRATION_FPR_BUDGET`), then experienced benign unicast destination drift in the later test slice (`23.89%` test FPR). Under `INCLUDE_ALL`, 3-way 1% calibration reduced D2 FPR **14×** (`23.06% -> 1.61%`, `476 -> 26 FP`), while D3 hardening reduced D3 FPR **10.4×** (`20.07% -> 1.93%`, `166 -> 16 FP`).
+| Detector | Unit | Mode (`INCLUDE_ALL` Primary / Opt-In Ablation) | Test Split (`n`) | Threshold (Status) | FP / TN | FPR | FF / IP-day | Suppressed |
+|---|---|---|---|---:|---|---:|---:|---:|
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`) | 2-way (`2,064`) | `0.5000` (`DEFAULT`) | 26 / 2,038 | 0.0126 | 10.05 | 0 |
+| `D1_NEW_CONNECTION` | `FLOW_EDGE` | 3-way 1% Cal (`INCLUDE_ALL`) | 3-way (`1,616`) | `0.5000` (`KEPT_DEFAULT`) | 26 / 1,590 | 0.0161 | 17.21 | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Default (`INCLUDE_ALL`, PR #39 baseline) | 2-way (`2,064`) | `3.0000` (`DEFAULT`) | 476 / 1,588 | 0.2306 | 184.01 | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | **3-way Fixed `@3.0` (`INCLUDE_ALL`, same-split baseline)** | **3-way (`1,616`)** | `3.0000` (`FIXED_DEFAULT`) | 471 / 1,145 | 0.2915 | 311.83 | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | **3-way 1% Cal (`INCLUDE_ALL`, same-split comparison)** | **3-way (`1,616`)** | `8.2506` (`BENIGN_CAL_QUANTILE`) | **26** / 1,590 | **0.0161** | **17.21** | 0 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 2-way Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | 2-way (`2,064`) | `3.0000` (`DEFAULT`) | 386 / 1,678 | 0.1870 | 149.22 | 19,076 |
+| `D2_RARE_CONNECTION` | `FLOW_EDGE` | 3-way Fixed `@3.0` & 1% Cal Opt-In `SUPPRESS_LINK_LOCAL_MULTICAST` | 3-way (`1,616`) | `3.0000` (`KEPT_DEFAULT`) | 386 / 1,230 | 0.2389* | 255.56 | 12,346 |
+| `B0_STATIC_FLOW_BURST` | `FLOW_EDGE` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `2,064` / `1,616` | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 147 / 1,917 (3w: 147 / 1,469) | 0.0712 (3w: 0.0910) | 56.83 (3w: 97.32) | 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | **2-way Default (`INCLUDE_ALL`)** *(PR #39: 166 FP, 20.07%)* | 2-way (`827`) | `3.5000` (`DEFAULT`) | **16** / 811 | **0.0193** | **0.51** | 0 |
+| `D3_NODE_DEGREE` | `NODE_WINDOW` | 3-way 1% Cal (`INCLUDE_ALL`) | 3-way (`570`) | `3.5000` (`KEPT_DEFAULT`) | 15 / 555 | 0.0263 | 0.81 | 0 |
+| `B0_STATIC_NODE_DEGREE` | `NODE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `827` / `570` | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 3 / 824 (3w: 3 / 567) | 0.0036 (3w: 0.0053) | 0.10 (3w: 0.16) | 0 |
+| `B0_STATIC_FLOW_RATE` | `SOURCE_WINDOW` | 2-way Default / 3-way 1% Cal (`INCLUDE_ALL`) | `190` / `126` | `1.0000` (`DEFAULT` / `KEPT_DEFAULT`) | 5 / 185 (3w: 5 / 121) | 0.0263 (3w: 0.0397) | 1.93 (3w: 3.31) | 0 |
+
+*\*Non-stationarity demonstration:* Under 3-way `SUPPRESS_LINK_LOCAL_MULTICAST`, D2 had `cal_fpr <= 0.01` at `default_threshold = 3.0` during the quiet calibration slice (`36,900..55,500s`, `KEPT_DEFAULT_WITHIN_CALIBRATION_FPR_BUDGET`), then experienced benign unicast destination drift in the later test slice (`23.89%` test FPR, identical to fixed `@3.0` on the same 3-way test split). Under `INCLUDE_ALL`, comparing strictly on the **same 3-way test split (`n = 1,616`)**, 1% calibration reduced D2 FPR **18.1×** (`29.15% -> 1.61%`, `471 -> 26 FP`, `311.83 -> 17.21 FF/IP-day`; vs the broader 2-way baseline `23.06% -> 1.61%`), while D3 hardening reduced D3 FPR **10.4×** on the identical 2-way test split (`20.07% -> 1.93%`, `166 -> 16 FP`).
 
 #### 7.1.3 `ctu-idseval-6-malicious-malware-1` (`ACTIVE_PHASE_PLUS_BENIGN_TAIL`)
 
@@ -424,6 +427,11 @@ For full transparency, Phase 6B-3 streaming (`e7eaed7`) is compared against **bo
 *\*Ingestion time above includes `tracemalloc` allocation-tracing overhead during `adapt()`.*
 *†Honest CPU-cost explanation on 99.98% anomaly-density stress test (`portscan-3 PROTO_DST_PORT`):* On normal/mixed workloads (`benign-user-traffic-1`, `malware-1`, `portscan-3 IP_PAIR`), `stream(anom)` is **1.27×–2.35× faster** than even the pre-PR-42 baseline (`6012bdf`) and **4.80×–8.05× faster** than Phase 6B-3 `run(all)`. On the extreme `portscan-3 PROTO_DST_PORT` stress test where `131,130 / 131,150` flows (`99.98%`) emit D1/D2 anomalies (`131,132` total anomalous findings including `2` `B0_STATIC_FLOW_RATE` window findings), `stream(anom)` eliminates `~170.76 MiB` of retained finding RAM (`192.97 -> 22.21 MiB`) and runs `1.94×` faster than Phase 6B-3 `run(all)`, while running `0.54×` vs pre-PR-42 `6012bdf` specifically because each of the `131,132` emitted findings computes a canonical SHA-256 `finding_id` and recursively frozen `historical_reference`.
 
+**Pre-PR-42 (`6012bdf`) Baseline Reproducibility Details:**
+- **Git Commit:** `6012bdf` (merged PR #41 on `main`, immediately before PR #42 `e7eaed7` introduced generator streaming, `_BoundedEvidenceAccumulator`, `compute_finding_id`, and frozen `historical_reference`).
+- **Configuration:** `AnalyticsConfig(edge_identity_mode=EdgeIdentityMode.DIRECTED_IP_PAIR)` for `benign-user-traffic-1`, `malicious-malware-1`, and `portscan-3__ip_pair`; `AnalyticsConfig(edge_identity_mode=EdgeIdentityMode.DIRECTED_IP_PAIR_PROTO_DST_PORT)` for `portscan-3__proto_dst_port`; all other `AnalyticsConfig` fields at defaults; `AnomalyDetectionPipeline(cfg, include_baselines=True)`.
+- **Execution Protocol:** Checked out read-only via `git worktree add --detach <tmp_dir> 6012bdf` on the same Windows / Python `3.13.17` host. For each workload, events were loaded once via `stream_zeek_labeled_conn_file(...)` + `OfflineReplayAdapter().adapt(...)` outside pipeline timing, followed by (a) a pure wall-clock pass `pipeline.run(events)` with `tracemalloc` OFF after `gc.collect()`, and (b) a separate peak-memory pass `pipeline.run(events)` with `tracemalloc.start()` / `get_traced_memory()` / `stop()`, then `git worktree remove --force <tmp_dir>`. See §8 for the exact reproduction command.
+
 ---
 
 ### 7.3 Known Limitations & Architectural Trade-Offs
@@ -481,4 +489,31 @@ python -m pytest tests/test_anomaly_temporal.py tests/test_anomaly_detectors.py 
 
 # 6. Live Neo4j read-only anomaly streaming integration suite (3 tests; requires disposable neo4j-test)
 RUN_NEO4J_INTEGRATION=1 NEO4J_TEST_URI=bolt://localhost:17687 NEO4J_TEST_USERNAME=neo4j NEO4J_TEST_PASSWORD=phase6-test-password python -m pytest tests/test_anomaly_neo4j_integration.py -m integration -v
+
+# 7. Reproducing the pre-PR-42 (commit 6012bdf) non-streaming baseline on the same host
+git worktree add --detach /tmp/wt_6012bdf 6012bdf
+python -c "
+import gc, sys, time, tracemalloc
+from pathlib import Path
+sys.path.insert(0, '/tmp/wt_6012bdf')
+from src.anomaly.dataset import stream_zeek_labeled_conn_file
+from src.anomaly.detectors import AnomalyDetectionPipeline
+from src.anomaly.models import AnalyticsConfig, EdgeIdentityMode
+from src.anomaly.replay_adapter import OfflineReplayAdapter
+
+for cap, mode in [
+    ('ctu-idseval-6-benign-user-traffic-1', EdgeIdentityMode.DIRECTED_IP_PAIR),
+    ('ctu-idseval-6-malicious-malware-1', EdgeIdentityMode.DIRECTED_IP_PAIR),
+    ('ctu-idseval-6-malicious-portscan-3', EdgeIdentityMode.DIRECTED_IP_PAIR),
+    ('ctu-idseval-6-malicious-portscan-3', EdgeIdentityMode.DIRECTED_IP_PAIR_PROTO_DST_PORT),
+]:
+    p = Path('data/external/ctu-idseval-6/extracted/zeek/zeek') / f'{cap}.conn-labeled.log'
+    with stream_zeek_labeled_conn_file(p, capture_id=cap) as s:
+        events, _ = OfflineReplayAdapter().adapt(s)
+    pipe = AnomalyDetectionPipeline(AnalyticsConfig(edge_identity_mode=mode), include_baselines=True)
+    gc.collect(); t0 = time.perf_counter(); r = pipe.run(events); dt = time.perf_counter() - t0; del r
+    gc.collect(); tracemalloc.start(); r = pipe.run(events); _, pk = tracemalloc.get_traced_memory(); tracemalloc.stop(); del r
+    print(cap, mode.value, f'{pk/1048576:.2f} MiB', f'{dt:.3f}s', f'{len(events)/dt:.0f} ev/s')
+"
+git worktree remove --force /tmp/wt_6012bdf
 ```
