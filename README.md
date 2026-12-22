@@ -21,6 +21,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 - **Domain-Scoped Graph Modeling in Neo4j:** Models `RoutingDomain`-scoped `IPAddress` nodes (`{domain}#{canonical_ip}`), discrete `FlowObservation` records, `AlertEvent` occurrences, and static `AlertDefinition` rules as typed graph relationships so multi-flow, overlapping RFC 1918, and alert-to-flow links remain separable without losing directionality or evidence fields.
 - **Conservative Alert–Flow Correlation & Lifecycle Tracking:** Evaluates `(AlertEvent, FlowObservation)` candidates through seven deterministic gates (`G1`–`G7`), persists `CORRELATED_WITH` edges only for complete unique `STRONG` matches, flags prior edges `unverified_incomplete` when reevaluation cannot establish candidate completeness, and reconciles stale edges when complete reevaluation no longer supports them.
 - **Read-Only Analyst Investigation UI:** Provides an Overview V2 telemetry summary, independent Suricata `AlertEvent` and Zeek `FlowObservation` triage (covering both correlated and uncorrelated records), persisted `Alert–Flow Correlations` filtering (`verified` only by default), forensic `AlertEvent` and `FlowObservation` inspectors, a factual Suricata-to-Zeek flow pivot, and a strictly bounded alert-centered Cytoscape.js investigation graph.
+- **Read-Only Prequential Anomaly Analytics (Phase 6 / 6B):** Runs strictly label-free, zero-lookahead anomaly detectors (`D1` new connections, `D2` rare connections, `D3` node degree spikes) and causal `B0` static baselines over offline Zeek replays or read-only Neo4j `:FlowObservation` streams (`Neo4jFlowObservationReader`), with FPR-budgeted validation calibration, true generator anomalous-only streaming (`AnomalyDetectionPipeline.stream()`), and immutable Phase 7-ready finding contracts (`anomaly.finding.v1`).
 
 ---
 
@@ -39,6 +40,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 | **Verification Lifecycle & Reconciliation** | `verified` vs `unverified_incomplete` preservation on `TRUNCATED` / `RETRIEVAL_ERROR`, stale deletion on complete reevaluation | Avoids hiding prior evidence during transient truncation while clearly warning analysts when a link's current validity is unverified. |
 | **Bounded Graph & Fail-Closed Reads** | Single-`execute_read` traversal capped by `max_correlations`; strict Pydantic `ConfigDict(strict=True)` validation | Prevents shared-IP graph explosion and returns `HTTP 500` rather than silently coercing corrupt or contradictory database state. |
 | **Read-Only V2 Investigation API & UI** | `GET`-only V2 endpoints + accessible React 19 / Cytoscape.js views with non-color-only badges and focus management | Separates analyst inspection cleanly from CLI/service mutations; viewing never triggers correlation runs or mutates Neo4j. |
+| **Prequential Anomaly Analytics & Streaming** | Pure-Python `src/anomaly/` (`D1`/`D2`/`D3`/`B0`), FPR-budgeted calibration, `O(K)` bounded evidence, generator streaming, frozen `finding_id` contracts | Detects novel/rare edges and degree spikes without lookahead leakage or graph writes, reducing pipeline peak RAM by `93%–99.98%` under anomalous-only streaming. |
 | **Real Neo4j + Chromium Verification** | Five-job GitHub Actions CI testing Python 3.10/3.14, Node 24 frontend quality, live Neo4j 5.26.29, and real Playwright Chromium | Exercises real database constraints, exact queries, and real browser rendering on every change. |
 
 ---
@@ -74,11 +76,19 @@ flowchart TD
     end
 
     Neo4j --> API
+
+    subgraph Anomaly["4. Read-Only Prequential Anomaly Analytics (CLI / Library)"]
+        Reader["Neo4jFlowObservationReader (execute_read) / OfflineReplayAdapter"] --> Stream["AnomalyDetectionPipeline.stream() (D1, D2, D3, B0)"]
+        Stream --> Contract["Immutable AnomalyFinding (anomaly.finding.v1) + StreamingRunStats"]
+    end
+
+    Neo4j --> Reader
 ```
 
 > **Architectural Boundaries:**
 > - The React browser interface issues strictly read-only `GET` requests for all V2 views (`Overview`, `Suricata Events`, `Zeek Flows`, `Alert–Flow Correlations`, `Investigation Graph`, and forensic detail panels). It **never** executes the correlation engine or mutates V2 Neo4j records.
 > - V2 Zeek/Suricata ingestion and Phase 4B correlation reconciliation run explicitly via Python services or the Phase 5A demo CLI (`scripts/v2_demo.py`).
+> - Phase 6/6B anomaly analytics (`src/anomaly/`) operate strictly read-only over `:FlowObservation` nodes or offline Zeek streams without mutating Neo4j, exposing anomaly UI views, or running LLM/MCP agents.
 > - Legacy V1 TSV / Snort alert ingestion and browser workspace replacement are kept separate from V2 telemetry views.
 
 See [Architecture & System Design](docs/ARCHITECTURE.md) for the complete component diagram, module layout, and Neo4j schema constraints/indexes.
@@ -285,13 +295,13 @@ Every pull request and push to `main` runs a five-job [GitHub Actions CI workflo
 
 | CI Job | Environment | Scope & Verified Baseline |
 |---|---|---|
-| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `549` unit & API tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
-| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `549` unit & API tests verified on Python 3.14 + `pip check` + `compileall` |
-| **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `99` Vitest tests, `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
-| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `84` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, and V2 APIs |
+| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `970` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `970` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
+| **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
+| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `100` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
 | **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
 
-> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique unit test count is `549` (plus `84` live Neo4j integration tests and `99` frontend tests).
+> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,263`** (`970` backend unit/API/anomaly tests + `100` live Neo4j integration tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
 
 ---
 
@@ -299,7 +309,8 @@ Every pull request and push to `main` runs a five-job [GitHub Actions CI workflo
 
 - **Evaluation & Investigation Scope:** This is an engineering and portfolio platform — **not** a production SOC platform, enterprise SIEM, real-time autonomous detection engine, or threat attribution system.
 - **No Built-In User Authentication or RBAC:** All API endpoints assume a trusted local or isolated evaluation deployment. `routing_domain_id` is a namespace isolation filter, **not** an access-control boundary, and `CORS_ORIGINS` is **not** authentication.
-- **Observational Correlation Only:** A `CORRELATED_WITH` edge documents that a single Zeek `FlowObservation` satisfied gates `G1`–`G7` under a specific `CorrelationPolicy`. It does **not** prove maliciousness, compromise, causation, or attacker vs. victim roles.
+- **Observational Correlation & Investigative Anomaly Scope Only:** A `CORRELATED_WITH` edge documents that a single Zeek `FlowObservation` satisfied gates `G1`–`G7` under a specific `CorrelationPolicy`, and an `AnomalyFinding` (`finding_classification="INVESTIGATIVE_FINDING"`) documents statistical deviation from prior partition history. Neither proves maliciousness, compromise, causation, or attacker vs. victim roles.
+- **Offline Calibration vs. Live Streaming Thresholds & Exploratory Benchmarks:** Offline `evaluate_capture()` validation-tuned thresholds (bounded by an in-sample `max_validation_fpr` budget, never a test/production FPR guarantee) are separate from live `AnomalyDetectionPipeline.stream()` execution, which uses configured `AnalyticsConfig` thresholds unless explicitly calibrated. Published `CTU-IDSEVAL-6` results in [Anomaly Detection MVP & Phase 6B Hardening](docs/ANOMALY_DETECTION_MVP.md) are **exploratory/development benchmarks**, not independent unseen-test proof.
 - **No Real-Time Revalidation on `GET`:** `verification_status` and `has_persisted_correlation` reflect the last persisted Phase 4B run rather than live reevaluation against newly ingested flows.
 - **Read Committed Isolation:** Multi-query API reads and bounded keyset pagination execute within `session.execute_read()` under Neo4j Read Committed isolation; schedule ingestion and correlation reconciliation sequentially for deterministic sweeps.
 - **Bounded V2 Graph Traversal:** `GET /api/v1/graph/v2/alert-events/{event_id}` caps returned `CORRELATED_WITH` edges (`1..50`, default `25`) and intentionally never expands outward through shared `IPAddress` nodes into unrelated alerts.
@@ -329,6 +340,9 @@ See [Traffic Ingestion & Graph Model](docs/TRAFFIC_MODEL.md) and [Migration Guid
 | [Architecture & System Design](docs/ARCHITECTURE.md) | System architecture, component responsibilities, V1/V2 repositories, and repository directory layout |
 | [REST API Reference](docs/API.md) | Complete V1 and V2 endpoint specifications, validation bounds, pagination, and HTTP 409 ambiguity handling |
 | [Correlation Model (Phase 4A–4C)](docs/CORRELATION_MODEL.md) | Seven-gate evaluation rules, dual-path retrieval completeness, reconciliation, and persisted evidence contract |
+| [Anomaly Detection MVP & Phase 6B Hardening](docs/ANOMALY_DETECTION_MVP.md) | Prequential `D1`/`D2`/`D3`/`B0` algorithms, exploratory `CTU-IDSEVAL-6` evaluations, streaming benchmarks, and Phase 7 contracts |
+| [Neo4j Performance & Index Validation](docs/NEO4J_PERFORMANCE.md) | Phase 5D.2 Neo4j 5.26.29 `EXPLAIN`/`PROFILE` query plan and index validation |
+| [Neo4j V2 Scale Benchmarks](docs/BENCHMARK_V2.md) | Phase 5D.4 reproducible 10k and 50k live Neo4j V2 ingestion, correlation, and API latency benchmarks |
 | [Zeek Ingestion (Phase 3A)](docs/ZEEK_INGESTION.md) | Streaming `conn.log` JSONL parser, exact `Decimal` timestamps, and Neo4j `FlowObservation` persistence |
 | [Suricata Ingestion (Phase 3B)](docs/SURICATA_INGESTION.md) | Streaming EVE JSONL parser, `AlertDefinition` vs `AlertEvent` identity model, and `uint64` `flow_id` storage |
 | [Traffic Model (Legacy V1)](docs/TRAFFIC_MODEL.md) | V1 TSV formats, `flow_key` aggregation, Layer 2 topology, and metric availability modes |
@@ -348,6 +362,8 @@ This project began during a cybersecurity internship in **September 2024** as a 
 - **Phases 4D–4G.1 (Investigation UI & E2E):** Separated V2 React **Alert–Flow Correlations**, **Suricata Events** triage, lazy forensic `AlertEvent` / `FlowObservation` detail panels, strictly bounded single-alert Cytoscape investigation graphs, and real Neo4j/FastAPI/Chromium smoke verification.
 - **Phase 5A (Interactive Demo Lifecycle):** Fail-closed `scripts/v2_demo.py` CLI (`seed`, `status`, `cleanup`), read-only Overview V2 metrics, and direct Overview-to-V2 navigation.
 - **Phase 5C (Independent Zeek Flow Triage):** Read-only `GET /api/v1/flow-observations` triage API and React **Zeek Flows** tab supporting directional IP, Community ID, protocol, and BigInt UTC time filtering, independent unlinked `FlowObservation` inspection, and a factual Suricata-to-Zeek search pivot.
+- **Phase 5D (Operational Hardening & Scale Validation):** Neo4j 5.26.29 `EXPLAIN`/`PROFILE` index validation, operational timeout/security hardening, frontend dependency hygiene, and reproducible 10k/50k live Neo4j V2 benchmarks (`scripts/benchmark_neo4j_v2.py`).
+- **Phase 6 & Phase 6B (Prequential Anomaly Detection Hardening & Streaming Contracts):** Label-free prequential `D1`/`D2`/`D3` + `B0` detectors (`src/anomaly/`), read-only `Neo4jFlowObservationReader`, D3 unified zero-MAD scale floor and minimum-delta guard, D2 FPR-budgeted validation calibration and opt-in non-destructive multicast scope policy, true generator anomalous-only streaming (`93%–99.98%` peak RAM reduction), `O(K)` bounded evidence accumulators, and immutable Phase 7-ready finding contracts (`anomaly.finding.v1`).
 
 ---
 
