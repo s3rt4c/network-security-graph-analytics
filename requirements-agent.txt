@@ -1,0 +1,8 @@
+# Optional: local MCP server (src/investigation/mcp_server.py). Requires Python 3.11+.
+# The core application and its Python 3.10 support do not need this file.
+#
+# Regenerate the hashed lock after any change:
+#   uv pip compile requirements-agent.txt --universal --python-version 3.11 \
+#       --generate-hashes -o requirements-agent.lock
+-r requirements.txt
+mcp==2.4.1

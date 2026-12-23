@@ -291,17 +291,19 @@ Lazily retrieves `GET /api/v1/flow-observations/{observation_id}` on tab switch,
 
 ## Testing and CI Evidence
 
-Every pull request and push to `main` runs a five-job [GitHub Actions CI workflow](.github/workflows/ci.yml):
+Every pull request and push to `main` runs a [GitHub Actions CI workflow](.github/workflows/ci.yml). Five baseline jobs:
 
 | CI Job | Environment | Scope & Verified Baseline |
 |---|---|---|
-| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `970` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
-| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `970` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `1,179` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `1,179` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
 | **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
-| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `100` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
+| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `104` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
 | **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
 
-> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,263`** (`970` backend unit/API/anomaly tests + `100` live Neo4j integration tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
+Additional jobs test the optional MCP server on Ubuntu (Python 3.11 and 3.14, with live Neo4j) and Windows (Python 3.14, without Neo4j).
+
+> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,527`** (`1,179` backend unit/API/anomaly tests + `104` live Neo4j integration tests + `41` MCP protocol tests + `10` MCP live tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
 
 ---
 
@@ -316,6 +318,7 @@ Every pull request and push to `main` runs a five-job [GitHub Actions CI workflo
 - **Bounded V2 Graph Traversal:** `GET /api/v1/graph/v2/alert-events/{event_id}` caps returned `CORRELATED_WITH` edges (`1..50`, default `25`) and intentionally never expands outward through shared `IPAddress` nodes into unrelated alerts.
 - **Gated Legacy Workspace Replacement Warning:** Browser **Import Data** (`DATA_IMPORT_ENABLED=true`, disabled by default) replaces the active workspace across **both** V1 and V2 Neo4j labels. Keep `DATA_IMPORT_ENABLED=false` during V2 workflows.
 - **Demo Lifecycle Lock & Ownership Scope:** `scripts/v2_demo.py` uses an OS-level advisory lock to prevent concurrent demo CLI runs on the same host, but external Neo4j writers remain outside CLI lock scope. Demo `cleanup` requires explicit disposable-target confirmation and only deletes entities verified against the local ownership manifest (`.v2_demo_manifest.json`, bound to the Neo4j URI, `neo4j` database name, live database UUID, and parser-computed fixture digests).
+- **Optional local MCP server:** four read-only tools over stdio, Python 3.11+, restricted to datasets declared synthetic. Results are never verified by the server, and a local transport does not keep inference local. See [MCP Server](docs/MCP_SERVER.md).
 - **Synthetic Test Data Only:** All bundled datasets (`tests/fixtures/demo_v2/` and `data/samples/`) are 100% synthetic RFC 5737 / RFC 1918 / RFC 3849 fixtures. See [Import & Security Model](docs/IMPORT_SECURITY.md).
 
 ---
@@ -338,6 +341,7 @@ See [Traffic Ingestion & Graph Model](docs/TRAFFIC_MODEL.md) and [Migration Guid
 |---|---|
 | [V2 End-to-End Demo & Validation](docs/V2_END_TO_END_DEMO.md) | Disposable Neo4j workflow, `scripts/v2_demo.py` lifecycle, Scenario A–F details, and browser smoke steps |
 | [Architecture & System Design](docs/ARCHITECTURE.md) | System architecture, component responsibilities, V1/V2 repositories, and repository directory layout |
+| [MCP Server](docs/MCP_SERVER.md) | Optional local stdio MCP server: setup, tested clients, disclosure profiles and limitations |
 | [REST API Reference](docs/API.md) | Complete V1 and V2 endpoint specifications, validation bounds, pagination, and HTTP 409 ambiguity handling |
 | [Correlation Model (Phase 4A–4C)](docs/CORRELATION_MODEL.md) | Seven-gate evaluation rules, dual-path retrieval completeness, reconciliation, and persisted evidence contract |
 | [Anomaly Detection MVP & Phase 6B Hardening](docs/ANOMALY_DETECTION_MVP.md) | Prequential `D1`/`D2`/`D3`/`B0` algorithms, exploratory `CTU-IDSEVAL-6` evaluations, streaming benchmarks, and Phase 7 contracts |
