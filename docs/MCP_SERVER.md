@@ -6,6 +6,10 @@ It adds no query, no correlation logic and no write path.
 > **Synthetic data only.** The server starts only when the operator declares the dataset `SYNTHETIC`.
 > A local stdio transport does **not** mean local inference: your client may send every result to a
 > cloud model provider. No use of real telemetry is authorized.
+>
+> The classification is an **operator declaration, not independently verified data provenance**. The server
+> does not inspect stored data to decide whether it is synthetic, so this restriction is **not** a
+> data-loss prevention mechanism on its own.
 
 ## What a result does and does not mean
 
@@ -106,7 +110,12 @@ The routing domain name, internal scoped IDs and the default-domain reason codes
 - A client with file or process access can read the domain and credentials from its own MCP configuration.
 - Handles and relative times reduce exposure; they are **not** anonymization, and pseudonymized telemetry
   is not safe to disclose for that reason alone.
-- The `SYNTHETIC` declaration cannot be checked by the server. A false declaration defeats the restriction.
+- `--dataset-classification` is an operator declaration, not verified data provenance. The server cannot
+  check it, and a false declaration (including real telemetry loaded into the selected domain) defeats the
+  restriction. The startup gate, disclosure profiles and size limits reduce exposure; together they are not a
+  complete data-loss prevention mechanism.
+- Support for real or `PUBLIC` data is disabled. It is to be reconsidered in later architecture planning and
+  would need its own authorization and controls.
 
 ## Limits
 
