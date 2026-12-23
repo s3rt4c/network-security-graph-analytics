@@ -60,3 +60,6 @@ data/*.json
 
 # Explicitly allow sample data for demonstration
 !data/samples/
+
+# Local MCP client configuration may hold database credentials
+.mcp.json

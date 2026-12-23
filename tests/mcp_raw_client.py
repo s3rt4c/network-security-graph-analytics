@@ -1,0 +1,120 @@
+"""Newline-delimited JSON-RPC client for MCP protocol tests (standard library only)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import queue
+import subprocess
+import sys
+import threading
+
+from tests.mcp_fakes import DOMAIN
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BASE_ARGS = ["--routing-domain-id", DOMAIN, "--dataset-classification", "SYNTHETIC"]
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "raw-test", "version": "1"},
+}
+
+
+class RawClient:
+    """Newline-delimited JSON-RPC over a server subprocess, with no SDK in the client."""
+
+    def __init__(self, *extra: str, era: str = "modern", args=None, env=None, module="tests.mcp_fake_server"):
+        self.era = era
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", module, *(BASE_ARGS if args is None else args), *extra],
+            cwd=REPO_ROOT,
+            env={**os.environ, **(env or {})},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.stdout: "queue.Queue[bytes]" = queue.Queue()
+        self.stderr_lines: list = []
+        self._readers = [
+            threading.Thread(target=self._pump, args=(self.process.stdout, self.stdout.put), daemon=True),
+            threading.Thread(target=self._pump, args=(self.process.stderr, self.stderr_lines.append), daemon=True),
+        ]
+        for reader in self._readers:
+            reader.start()
+        self.received: list = []
+        self._next_id = 0
+        if era == "legacy":
+            self.initialize_result = self.request(
+                "initialize",
+                {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw-test", "version": "1"}},
+            )
+            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        else:
+            self.initialize_result = self.request("server/discover", {})
+
+    @staticmethod
+    def _pump(stream, sink) -> None:
+        for line in stream:
+            sink(line)
+
+    def send(self, message) -> None:
+        data = message if isinstance(message, bytes) else json.dumps(message).encode("utf-8")
+        self.process.stdin.write(data + b"\n")
+        self.process.stdin.flush()
+
+    def post(self, method: str, params: dict) -> int:
+        self._next_id += 1
+        if self.era == "modern":
+            params = {**params, "_meta": MODERN_META}
+        self.send({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params})
+        return self._next_id
+
+    def read(self, timeout: float = 90.0) -> dict:
+        line = self.stdout.get(timeout=timeout)
+        message = json.loads(line)
+        assert message["jsonrpc"] == "2.0"
+        self.received.append(line.decode("utf-8"))
+        return message
+
+    def response(self, request_id: int) -> dict:
+        while True:
+            message = self.read()
+            if message.get("id") == request_id:
+                return message
+
+    def request(self, method: str, params: dict) -> dict:
+        return self.response(self.post(method, params))
+
+    def call(self, name: str, arguments: dict) -> dict:
+        return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def tool(self, name: str, arguments: dict) -> dict:
+        return self.call(name, arguments)["result"]["structuredContent"]
+
+    def close(self) -> int:
+        if not self.process.stdin.closed:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+        try:
+            code = self.process.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            raise
+        for reader in self._readers:
+            reader.join(timeout=5)
+        return code
+
+    @property
+    def stderr(self) -> str:
+        return b"".join(self.stderr_lines).decode("utf-8", "replace")
+
+    def __enter__(self) -> "RawClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=10)
