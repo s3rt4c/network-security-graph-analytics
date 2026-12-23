@@ -798,5 +798,51 @@ def test_neo4j_adapter_unit_probes_timeout_mapping_retries_truncation_and_c04() 
     with pytest.raises(InvestigationDeadlineExceededError):
         timeout_adapter.get_alert_centered_graph("evt-t", short_session2)
 
+    # 5. R2-04: End-to-end Tool 2 diagnose_alert_correlation rejects corrupt Path B endpoint row
+    from src.investigation.neo4j_adapter import (
+        CYPHER_TOOL2_LOAD_ALERT,
+        CYPHER_TOOL2_PATH_B_CANDIDATES,
+    )
 
-
+    path_b_corrupt_responses = {
+        CYPHER_CHECK_ROUTING_DOMAIN_EXISTS: [{"domain_count": 1}],
+        CYPHER_TOOL2_LOAD_ALERT: [
+            {
+                "event_id": "evt-pb",
+                "routing_domain_id": "corp",
+                "source_type": "suricata",
+                "sensor_id": "suri-1",
+                "src_ip": "10.0.0.5",
+                "dst_ip": "10.0.0.20",
+                "src_scoped_id": "corp#10.0.0.5",
+                "dst_scoped_id": "corp#10.0.0.20",
+                "protocol": "TCP",
+                "src_port": 50000,
+                "dst_port": 443,
+                "community_id": None,
+                "timestamp_source": "2026-11-22T00:01:50Z",
+                "timestamp_epoch_decimal": "1795400110.0",
+                "timestamp_epoch_ns": 1795400110000000000,
+            }
+        ],
+        CYPHER_TOOL1_INTEGRITY_PROBE: [{"corrupted_neighbor_count": 0}],
+        CYPHER_TOOL2_PATH_B_CANDIDATES: [
+            {
+                "observation_id": "obs-pb-bad",
+                "zeek_uid": "Cpb",
+                "routing_domain_id": "corp",
+                "src_scoped_id": "corp#10.0.0.5",
+                "dst_scoped_id": "corp#10.0.0.20",
+                "src_ip": "10.0.0.5",
+                "dst_ip": "10.0.0.20",
+                "has_orig_node": True,
+                "orig_routing_domain_id": "branch",  # Corrupted foreign endpoint on Path B row!
+                "has_resp_node": True,
+                "resp_routing_domain_id": "corp",
+            }
+        ],
+    }
+    pb_adapter = Neo4jInvestigationReadAdapter(_make_driver(path_b_corrupt_responses))
+    with pytest.raises(InvestigationIntegrityError) as exc_pb:
+        pb_adapter.diagnose_alert_correlation("evt-pb", session)
+    assert exc_pb.value.code == InvestigationErrorCode.INTEGRITY_ERROR

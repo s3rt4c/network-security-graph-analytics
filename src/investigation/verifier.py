@@ -1,17 +1,20 @@
 """
-Pure-Python deterministic structured-citation verifier (`ADR-005A`, `ADR-008`, `R-03`, `R-06`, `C-02`, `C-10`).
+Pure-Python deterministic structured-citation verifier (`ADR-005A`, `ADR-008`, `R-03`, `R-06`,
+`C-02`, `C-10`, `R2-01`, `R2-02`, `R2-05`).
 
 Produces a separate immutable `VerificationReport` (`eggia.verification.v1`) bound to the
 verified `DeterministicDossier` via `dossier_sha256` and `ledger_sha256`.
 
 Verifies:
-- Strict schema & non-coerced JSON validation (`C-10`)
+- Strict JSON parsing rejecting duplicate keys (`R2-05`), deeply nested recursion bombs (`R2-05`),
+  and silent JSON type coercion (`C-10`)
 - Ledger envelope digest recomputation (`C-02`)
 - Exact dossier-to-ledger consistency (`tool_calls`, `seed_event_id`, `pinned_policy_fingerprint`,
-  ledger-derived `flow_details_truncated`, ledger-derived `tool_4_skipped_reason`, and
-  ledger-derived `is_complete` — `C-02`)
+  `max_flow_details`, `window_half_width_sec` vs Tool 4 arguments, ledger-derived
+  `flow_details_truncated`, ledger-derived `tool_4_skipped_reason`, required workflow steps, and
+  ledger-derived `is_complete` — `C-02`, `R2-01`, `R2-02`)
 - Domain lock consistency across dossier, ledger, and every cited record
-- Mandatory caveat propagation derived directly from the ledger
+- Mandatory caveat propagation derived strictly from the ledger
 - Structured `FieldClaim` verification (`source_call_id`, typed `citable_refs`, strict
   `FIELD_PATH_PATTERN.fullmatch`, missing-vs-null distinction, type-strict canonical JSON equality)
 - Report-to-dossier & report-to-ledger digest binding (`verify_report_binding`)
@@ -23,7 +26,7 @@ from collections.abc import Mapping
 import hashlib
 import json
 import re
-from typing import Any, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import ValidationError
 
@@ -57,6 +60,16 @@ _HARD_STOP_ERROR_CODES = frozenset(
         InvestigationErrorCode.INTEGRITY_ERROR,
     }
 )
+
+
+def _reject_duplicate_json_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """`object_pairs_hook` that fails closed on duplicate JSON keys (`R2-05`)."""
+    out: Dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON object key: {key!r}")
+        out[key] = val
+    return out
 
 
 def resolve_field_path(record: Any, field_path: str) -> Any:
@@ -104,14 +117,22 @@ def _expected_tool_calls_from_ledger(
 
 def _derive_workflow_expectations_from_ledger(
     entries: Tuple[ToolEnvelope, ...],
-    max_flow_details: int,
-) -> Tuple[Optional[str], Optional[str], bool, Optional[str], bool]:
-    """Derive `(seed_event_id, policy_fp, flow_details_truncated, tool_4_skipped_reason, is_complete)` strictly from ledger."""
+    *,
+    expected_max_flow_details: Optional[int],
+    dossier_max_flow_details: int,
+) -> Tuple[Optional[str], Optional[str], bool, Optional[str], bool, Optional[int]]:
+    """Derive expectations strictly from the ledger (`C-02`, `R2-01`, `R2-02`).
+
+    Returns:
+        `(seed_event_id, policy_fp, flow_details_truncated, tool_4_skipped_reason,
+          is_complete, seed_alert_ts_ns)`
+    """
     seed_event_id: Optional[str] = None
     policy_fp: Optional[str] = None
     flow_details_truncated = False
     tool_4_skipped_reason: Optional[str] = None
     expected_complete = len(entries) > 0
+    seed_alert_ts_ns: Optional[int] = None
 
     for entry in entries:
         if entry.status == "ERROR" or not entry.is_complete:
@@ -134,6 +155,10 @@ def _derive_workflow_expectations_from_ledger(
     if t1_entry is not None and t1_entry.status == "OK" and isinstance(
         t1_entry.payload, AlertCenteredGraphPayload
     ):
+        # R2-02: After an OK Tool 1, Tool 2 must have been executed for completeness.
+        if t2_entry is None:
+            expected_complete = False
+
         t2_halted = (
             t2_entry is not None
             and t2_entry.status == "ERROR"
@@ -142,19 +167,46 @@ def _derive_workflow_expectations_from_ledger(
         if not t2_halted:
             distinct_flow_ids = {edge.observation_id for edge in t1_entry.payload.correlations}
             t3_entries = [e for e in entries if e.tool_name == "get_flow_observation_detail"]
-            if len(distinct_flow_ids) > max_flow_details or len(distinct_flow_ids) > len(t3_entries):
-                # Cap reached when distinct correlated flows exceed max_flow_details (and no T3 hard-stop before cap)
-                if len(distinct_flow_ids) > max_flow_details:
-                    flow_details_truncated = True
-                    expected_complete = False
-
             t3_halted = any(
                 e.status == "ERROR" and e.error_code in _HARD_STOP_ERROR_CODES
                 for e in t3_entries
             )
-            if not t3_halted and t1_entry.payload.alert.timestamp_epoch_ns is None:
-                tool_4_skipped_reason = "SEED_ALERT_TIMESTAMP_UNAVAILABLE"
-                expected_complete = False
+            # R2-01: Derive truncation directly from Tool 1 vs Tool 3 ledger counts when T3 did not halt.
+            if not t3_halted:
+                if len(t3_entries) < len(distinct_flow_ids):
+                    flow_details_truncated = True
+                    expected_complete = False
+            else:
+                cap_ref = (
+                    expected_max_flow_details
+                    if expected_max_flow_details is not None
+                    else dossier_max_flow_details
+                )
+                if len(distinct_flow_ids) > cap_ref:
+                    flow_details_truncated = True
+                    expected_complete = False
+
+            if not t3_halted:
+                ts_ns_str = t1_entry.payload.alert.timestamp_epoch_ns
+                if ts_ns_str is None:
+                    tool_4_skipped_reason = "SEED_ALERT_TIMESTAMP_UNAVAILABLE"
+                    expected_complete = False
+                else:
+                    seed_alert_ts_ns = int(ts_ns_str)
+                    # R2-02: Require one Tool 4 call per distinct host IP for completeness.
+                    expected_hosts = {
+                        ip
+                        for ip in (t1_entry.payload.alert.src_ip, t1_entry.payload.alert.dst_ip)
+                        if isinstance(ip, str) and ip.strip()
+                    }
+                    t4_entries = [e for e in entries if e.tool_name == "list_host_flows_window"]
+                    t4_hosts = {
+                        e.arguments.get("host_ip")
+                        for e in t4_entries
+                        if isinstance(e.arguments.get("host_ip"), str)
+                    }
+                    if not expected_hosts.issubset(t4_hosts):
+                        expected_complete = False
 
     return (
         seed_event_id,
@@ -162,6 +214,7 @@ def _derive_workflow_expectations_from_ledger(
         flow_details_truncated,
         tool_4_skipped_reason,
         expected_complete,
+        seed_alert_ts_ns,
     )
 
 
@@ -175,6 +228,8 @@ class DeterministicEvidenceVerifier:
         *,
         expected_routing_domain_id: Optional[str] = None,
         expected_policy_fingerprint: Optional[str] = None,
+        expected_max_flow_details: Optional[int] = None,
+        expected_window_half_width_sec: Optional[int] = None,
     ) -> VerificationReport:
         """Re-validate dossier from canonical JSON bytes and verify every structured invariant."""
         ledger_sha = ledger.canonical_digest_sha256()
@@ -184,26 +239,34 @@ class DeterministicEvidenceVerifier:
             else expected_routing_domain_id.strip().lower()
         )
 
-        # R-06 & C-10: Always validate from raw JSON bytes, hash submitted bytes on failure,
-        # and reject any silent JSON type coercion where parsed JSON differs from validated output.
+        # R-06, C-10, R2-05: Strict JSON validation rejecting duplicate keys, recursion bombs,
+        # and silent type coercion; hashes submitted raw bytes on failure.
         try:
             if isinstance(dossier, DeterministicDossier):
                 raw_json_bytes = canonical_json_bytes(dossier)
-                submitted_parsed = json.loads(raw_json_bytes.decode("utf-8"))
+                submitted_parsed = json.loads(
+                    raw_json_bytes.decode("utf-8"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
             elif isinstance(dossier, bytes):
                 raw_json_bytes = dossier
-                submitted_parsed = json.loads(raw_json_bytes.decode("utf-8"))
+                submitted_parsed = json.loads(
+                    raw_json_bytes.decode("utf-8"),
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
             elif isinstance(dossier, str):
                 raw_json_bytes = dossier.encode("utf-8")
-                submitted_parsed = json.loads(dossier)
+                submitted_parsed = json.loads(
+                    dossier,
+                    object_pairs_hook=_reject_duplicate_json_keys,
+                )
             else:
                 raise TypeError(f"Unsupported dossier type: {type(dossier).__name__}")
 
             validated_dossier = DeterministicDossier.model_validate_json(raw_json_bytes)
-            # Reject any coerced scalar/field where canonical parsed JSON != validated canonical JSON.
             if canonical_json_bytes(submitted_parsed) != canonical_json_bytes(validated_dossier):
                 raise ValueError("Submitted dossier JSON required implicit coercion or normalization")
-        except (ValidationError, ValueError, TypeError, UnicodeError):
+        except (ValidationError, ValueError, TypeError, UnicodeError, RecursionError):
             if isinstance(dossier, bytes):
                 failed_sha = hashlib.sha256(dossier).hexdigest()
             elif isinstance(dossier, str):
@@ -261,7 +324,7 @@ class DeterministicEvidenceVerifier:
                     )
                 )
 
-        # 3. Exact dossier-to-ledger structural consistency (C-02).
+        # 3. Exact dossier-to-ledger structural consistency (C-02, R2-01, R2-02).
         expected_calls = _expected_tool_calls_from_ledger(entries)
         if validated_dossier.tool_calls != expected_calls:
             issues.append(
@@ -278,8 +341,11 @@ class DeterministicEvidenceVerifier:
             expected_flow_truncated,
             expected_t4_skip,
             expected_is_complete,
+            seed_alert_ts_ns,
         ) = _derive_workflow_expectations_from_ledger(
-            entries, validated_dossier.max_flow_details
+            entries,
+            expected_max_flow_details=expected_max_flow_details,
+            dossier_max_flow_details=validated_dossier.max_flow_details,
         )
 
         if expected_seed_id is not None and validated_dossier.seed_event_id != expected_seed_id:
@@ -304,6 +370,54 @@ class DeterministicEvidenceVerifier:
                     detail="Dossier pinned_policy_fingerprint does not match ledger/session policy.",
                 )
             )
+
+        # R2-01: Verify session-declared max_flow_details and window_half_width_sec.
+        if (
+            expected_max_flow_details is not None
+            and validated_dossier.max_flow_details != expected_max_flow_details
+        ):
+            issues.append(
+                VerificationIssue(
+                    code=VerificationIssueCode.MAX_FLOW_DETAILS_MISMATCH,
+                    claim_index=None,
+                    detail="Dossier max_flow_details does not match trusted session limit.",
+                )
+            )
+
+        window_mismatch_recorded = False
+        if (
+            expected_window_half_width_sec is not None
+            and validated_dossier.window_half_width_sec != expected_window_half_width_sec
+        ):
+            issues.append(
+                VerificationIssue(
+                    code=VerificationIssueCode.WINDOW_HALF_WIDTH_MISMATCH,
+                    claim_index=None,
+                    detail="Dossier window_half_width_sec does not match trusted session limit.",
+                )
+            )
+            window_mismatch_recorded = True
+
+        # R2-01: Verify every Tool 4 call's window bounds match alert timestamp +- window_half_width_sec.
+        if seed_alert_ts_ns is not None and not window_mismatch_recorded:
+            half_ns = validated_dossier.window_half_width_sec * 1_000_000_000
+            expected_start_str = str(max(0, seed_alert_ts_ns - half_ns))
+            expected_end_str = str(seed_alert_ts_ns + half_ns)
+            for entry in entries:
+                if entry.tool_name != "list_host_flows_window":
+                    continue
+                if (
+                    entry.arguments.get("start_epoch_ns") != expected_start_str
+                    or entry.arguments.get("end_epoch_ns") != expected_end_str
+                ):
+                    issues.append(
+                        VerificationIssue(
+                            code=VerificationIssueCode.WINDOW_HALF_WIDTH_MISMATCH,
+                            claim_index=None,
+                            detail="Dossier window_half_width_sec contradicts Tool 4 ledger window bounds.",
+                        )
+                    )
+                    break
 
         if validated_dossier.flow_details_truncated != expected_flow_truncated:
             issues.append(
@@ -332,7 +446,7 @@ class DeterministicEvidenceVerifier:
                 )
             )
 
-        # 4. Verify all mandatory ledger-derived caveats are propagated into the dossier (C-02).
+        # 4. Verify all mandatory ledger-derived caveats are propagated into the dossier (C-02, R2-01).
         required_caveats: Set[InvestigationCaveat] = set(ledger.required_caveats())
         required_caveats.add(InvestigationCaveat.NON_SNAPSHOT_MULTI_TRANSACTION)
         if expected_flow_truncated:

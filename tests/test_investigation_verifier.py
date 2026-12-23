@@ -433,3 +433,85 @@ def test_c10_coerced_json_and_invalid_dossier_hash_submitted_bytes() -> None:
     assert any(i.code == VerificationIssueCode.SCHEMA_VALIDATION_ERROR for i in rep_bad.issues)
     assert rep_bad.dossier_sha256 == hashlib.sha256(bad_json.encode("utf-8")).hexdigest()
     assert rep_coerced.dossier_sha256 != rep_bad.dossier_sha256
+
+
+def test_r2_01_raised_cap_changed_window_r2_02_missing_steps_and_r2_05_unusual_json() -> None:
+    """R2-01, R2-02, R2-05: Raised max_flow_details, forged half-width, missing steps, duplicate keys, deep nesting."""
+    verifier = DeterministicEvidenceVerifier()
+
+    # 1. R2-01: Truncation hidden AND max_flow_details raised 1 -> 10 (without even passing expected_max_flow_details!)
+    capped = _build_verified_baseline(extra_correlation=True, max_flow_details=1)
+    m_raised_cap = _mutate_dossier_json(
+        capped.dossier,
+        lambda d: d.update(
+            {
+                "max_flow_details": 10,
+                "flow_details_truncated": False,
+                "is_complete": True,
+                "caveats": [c for c in d["caveats"] if c != "TRUNCATED"],
+            }
+        ),
+    )
+    rep_raised = verifier.verify(m_raised_cap, capped.ledger)
+    assert rep_raised.passed is False
+    raised_codes = {i.code for i in rep_raised.issues}
+    assert VerificationIssueCode.FLOW_DETAILS_TRUNCATION_MISMATCH in raised_codes
+    assert VerificationIssueCode.COMPLETENESS_MISMATCH in raised_codes
+    assert VerificationIssueCode.MISSING_REQUIRED_CAVEAT in raised_codes
+
+    # 2. R2-01: Changed max_flow_details alone caught via expected_max_flow_details
+    rep_cap_only = verifier.verify(
+        _mutate_dossier_json(capped.dossier, lambda d: d.update({"max_flow_details": 10})),
+        capped.ledger,
+        expected_max_flow_details=1,
+    )
+    assert rep_cap_only.passed is False
+    assert any(i.code == VerificationIssueCode.MAX_FLOW_DETAILS_MISMATCH for i in rep_cap_only.issues)
+
+    # 3. R2-01: Changed window_half_width_sec (300 -> 86400) caught via BOTH Tool 4 ledger args AND expected arg!
+    bundle = _build_verified_baseline()
+    m_window = _mutate_dossier_json(
+        bundle.dossier,
+        lambda d: d.update({"window_half_width_sec": 43200}),
+    )
+    rep_win_ledger = verifier.verify(m_window, bundle.ledger)
+    assert rep_win_ledger.passed is False
+    assert any(i.code == VerificationIssueCode.WINDOW_HALF_WIDTH_MISMATCH for i in rep_win_ledger.issues)
+
+    rep_win_session = verifier.verify(
+        m_window, bundle.ledger, expected_window_half_width_sec=300
+    )
+    assert rep_win_session.passed is False
+    assert any(i.code == VerificationIssueCode.WINDOW_HALF_WIDTH_MISMATCH for i in rep_win_session.issues)
+
+    # 4. R2-02: Ledger holding only Tool 1 cannot verify as is_complete=True
+    from src.investigation.ledger import InvestigationLedger
+
+    partial_ledger = InvestigationLedger("corp")
+    partial_ledger.append(bundle.ledger.entries()[0])  # Only Tool 1, missing Tool 2 & Tool 4
+    m_partial_complete = _mutate_dossier_json(
+        bundle.dossier,
+        lambda d: d.update(
+            {
+                "tool_calls": [d["tool_calls"][0]],
+                "is_complete": True,
+                "claims": [c for c in d["claims"] if c["source_call_id"] == "call-001"],
+            }
+        ),
+    )
+    rep_partial = verifier.verify(m_partial_complete, partial_ledger)
+    assert rep_partial.passed is False
+    assert any(i.code == VerificationIssueCode.COMPLETENESS_MISMATCH for i in rep_partial.issues)
+
+    # 5. R2-05: Duplicate JSON keys rejected
+    raw_valid = bundle.dossier.model_dump_json()
+    dup_key_json = raw_valid.replace('"is_complete":true', '"is_complete":false,"is_complete":true', 1)
+    assert dup_key_json != raw_valid
+    rep_dup = verifier.verify(dup_key_json, bundle.ledger)
+    assert rep_dup.passed is False
+    assert any(i.code == VerificationIssueCode.SCHEMA_VALIDATION_ERROR for i in rep_dup.issues)
+
+    # 6. R2-05: Deeply nested JSON (200,000 '[') returns failed VerificationReport (no RecursionError crash)
+    rep_deep = verifier.verify("[" * 200_000, bundle.ledger)
+    assert rep_deep.passed is False
+    assert any(i.code == VerificationIssueCode.SCHEMA_VALIDATION_ERROR for i in rep_deep.issues)

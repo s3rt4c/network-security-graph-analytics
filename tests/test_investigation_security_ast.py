@@ -127,6 +127,10 @@ FORBIDDEN_ATTR_NAMES: Set[str] = {
     "model_construct",
     "model_copy",
     "modules",
+    "neo4j_adapter",
+    "os",
+    "sys",
+    "__getattribute__",
 }
 
 FORBIDDEN_CYPHER_PATTERN = re.compile(
@@ -189,15 +193,13 @@ def _audit_single_file(source: str, *, role: str, label: str) -> List[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.name
-                if role == "cli" and name.startswith("src.investigation.neo4j_adapter"):
+                # R2-03: All `src.*` imports must use explicit `from ... import ...` form.
+                if name == "src" or name.startswith("src."):
                     violations.append(
-                        f"{label}: CLI must import only open_investigation_read_port via from-import, got `import {name}`"
+                        f"{label}: direct `import {name}` forbidden; use explicit `from ... import ...`"
                     )
                 elif role == "adapter":
-                    if name.startswith("src.graph"):
-                        violations.append(f"{label}: direct import of {name!r} forbidden in adapter")
-                    else:
-                        _check_adapter_target(name)
+                    _check_adapter_target(name)
                 else:
                     _check_non_adapter_target(name)
 
@@ -246,6 +248,8 @@ def _audit_single_file(source: str, *, role: str, label: str) -> List[str]:
                 violations.append(f"{label}: forbidden write attribute .{node.attr}")
             if node.attr in FORBIDDEN_ATTR_NAMES:
                 violations.append(f"{label}: forbidden attribute .{node.attr}")
+            if node.attr == "GraphDatabase" and role != "adapter":
+                violations.append(f"{label}: GraphDatabase attribute forbidden outside adapter")
             if node.attr == "run":
                 run_attr_lines.append(node.lineno)
 
@@ -312,6 +316,12 @@ def test_all_production_modules_and_cli_pass_strict_ast_audit() -> None:
         ("adapter", ADAPTER_FILE, "import src.api\n"),
         ("adapter", ADAPTER_FILE, "from src import graph as g\n"),
         ("adapter", ADAPTER_FILE, "import sys as s\n_ = s.modules\n"),
+        # R2-03 package-attribute and __getattribute__ bypass payloads:
+        ("non_adapter", INVESTIGATION_DIR / "tools.py", "import src.investigation as inv\n_ = inv.neo4j_adapter.GraphDatabase\n"),
+        ("cli", CLI_FILE, "import src.investigation as inv\n_ = inv.neo4j_adapter.GraphDatabase\n"),
+        ("non_adapter", INVESTIGATION_DIR / "tools.py", "import pathlib\n_ = pathlib.os\n"),
+        ("non_adapter", INVESTIGATION_DIR / "tools.py", "import dataclasses\n_ = dataclasses.sys\n"),
+        ("adapter", ADAPTER_FILE, "_ = object().__getattribute__('run')\n"),
     ],
 )
 def test_negative_ast_bypass_payloads_are_all_caught(

@@ -23,7 +23,6 @@ Verifies:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
 import json
@@ -599,12 +598,10 @@ def test_isolation_overlapping_ips_shared_cid_self_loop_legacy_null_and_zero_mut
     assert run1.stable_content_sha256 == run2.stable_content_sha256
     assert run1.ledger.canonical_digest_sha256() == run2.ledger.canonical_digest_sha256()
 
-    # 7. C-06: Execute CLI main() against the live disposable adapter as part of zero-mutation proof!
-    @contextmanager
-    def _live_port(**kwargs):
-        yield adapter
-
-    monkeypatch.setattr(dossier_cli, "open_investigation_read_port", _live_port)
+    # 7. C-06 & R2-04: Execute CLI main() through the REAL open_investigation_read_port factory!
+    monkeypatch.setenv("NEO4J_URI", os.environ["NEO4J_TEST_URI"])
+    monkeypatch.setenv("NEO4J_USERNAME", os.environ["NEO4J_TEST_USERNAME"])
+    monkeypatch.setenv("NEO4J_PASSWORD", os.environ["NEO4J_TEST_PASSWORD"])
     cli_out = tmp_path / "live_dossier.json"
     rc = dossier_cli.main(
         [
@@ -717,7 +714,8 @@ def test_all_four_seeded_corruption_cases_across_all_four_tools(live_driver, see
             s.run("MATCH (bad_ip:IPAddress {scoped_id: 'inv7a-branch#10.77.77.77'}) DETACH DELETE bad_ip")
     _assert_all_ok()
 
-    # Case D: NULL routing_domain_id on edge (Tools 1, 2, 3) AND NULL routing_domain_id on flow in window (Tool 4)
+    # Case D: NULL routing_domain_id on edge (Tools 1, 2, 3), flow (Tool 4), AND endpoint (Tools 1-4),
+    # plus foreign AlertEvent linked to corp flow (Tool 3) per R2-04.
     with live_driver.session() as s:
         s.run(
             """
@@ -756,4 +754,45 @@ def test_all_four_seeded_corruption_cases_across_all_four_tools(live_driver, see
     finally:
         with live_driver.session() as s:
             s.run("MATCH (bad_fo:FlowObservation {observation_id: 'obs-inv7a-null-dom'}) DETACH DELETE bad_fo")
+
+    # NULL routing_domain_id on IPAddress endpoint (R2-04)
+    with live_driver.session() as s:
+        s.run(
+            """
+            MATCH (ae:AlertEvent {event_id: $aid}), (fo:FlowObservation {observation_id: $fid})
+            CREATE (null_ip:IPAddress {scoped_id: 'inv7a-null#10.77.77.78', address: '10.77.77.78'})
+            CREATE (ae)-[:HAS_DESTINATION]->(null_ip)
+            CREATE (fo)-[:HAS_RESPONDER]->(null_ip)
+            """,
+            aid=corp_alert_id,
+            fid=corp_flow_id,
+        )
+    try:
+        tools = InvestigationToolset(adapter, session, InvestigationLedger(_DOM_CORP))
+        _assert_integrity_error(tools.get_alert_centered_graph(corp_alert_id))
+        _assert_integrity_error(tools.diagnose_alert_correlation(corp_alert_id))
+        _assert_integrity_error(tools.get_flow_observation_detail(corp_flow_id))
+        _assert_integrity_error(tools.list_host_flows_window("10.0.0.5", win_start, win_end))
+    finally:
+        with live_driver.session() as s:
+            s.run("MATCH (null_ip:IPAddress {scoped_id: 'inv7a-null#10.77.77.78'}) DETACH DELETE null_ip")
+
+    # Foreign AlertEvent linked to corp flow via same-domain edge (Tool 3 corruption check, R2-04)
+    branch_alert_id = seeded_graph["branch_alert_only"].event_id
+    with live_driver.session() as s:
+        s.run(
+            """
+            MATCH (ae:AlertEvent {event_id: $baid}), (fo:FlowObservation {observation_id: $fid})
+            CREATE (ae)-[r:CORRELATED_WITH {routing_domain_id: $corp_dom, evidence_digest: 'bad-edge-foreign-alert'}]->(fo)
+            """,
+            baid=branch_alert_id,
+            fid=corp_flow_id,
+            corp_dom=_DOM_CORP,
+        )
+    try:
+        tools = InvestigationToolset(adapter, session, InvestigationLedger(_DOM_CORP))
+        _assert_integrity_error(tools.get_flow_observation_detail(corp_flow_id))
+    finally:
+        with live_driver.session() as s:
+            s.run("MATCH ()-[r:CORRELATED_WITH {evidence_digest: 'bad-edge-foreign-alert'}]->() DELETE r")
     _assert_all_ok()

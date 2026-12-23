@@ -330,6 +330,8 @@ def run_deterministic_investigation(
         ledger,
         expected_routing_domain_id=session.routing_domain_id,
         expected_policy_fingerprint=session.pinned_policy_fingerprint,
+        expected_max_flow_details=session.max_flow_details,
+        expected_window_half_width_sec=session.default_window_half_width_sec,
     )
 
     return InvestigationRunBundle(
