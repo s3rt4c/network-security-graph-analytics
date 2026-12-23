@@ -295,15 +295,15 @@ Every pull request and push to `main` runs a [GitHub Actions CI workflow](.githu
 
 | CI Job | Environment | Scope & Verified Baseline |
 |---|---|---|
-| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `970` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
-| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `970` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `1,179` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `1,179` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
 | **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
-| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `100` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
+| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `104` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
 | **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
 
 Additional jobs test the optional MCP server on Ubuntu (Python 3.11 and 3.14, with live Neo4j) and Windows (Python 3.14, without Neo4j).
 
-> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,263`** (`970` backend unit/API/anomaly tests + `100` live Neo4j integration tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
+> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,527`** (`1,179` backend unit/API/anomaly tests + `104` live Neo4j integration tests + `41` MCP protocol tests + `10` MCP live tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
 
 ---
 
