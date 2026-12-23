@@ -396,7 +396,7 @@ def seeded_graph(live_driver):
         for i in range(60)
     ]
 
-    write_repo.save_zeek_observations(
+    write_repo.write_zeek_observations(
         [
             corp_flow_strong,
             branch_flow_shared_cid,
@@ -412,7 +412,7 @@ def seeded_graph(live_driver):
             *high_degree_flows,
         ]
     )
-    write_repo.save_suricata_alerts(
+    write_repo.write_suricata_alert_events(
         [
             corp_alert_strong,
             branch_alert_only,
