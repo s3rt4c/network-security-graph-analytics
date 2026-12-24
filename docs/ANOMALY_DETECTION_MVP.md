@@ -447,6 +447,8 @@ For full transparency, Phase 6B-3 streaming (`e7eaed7`) is compared against **bo
 
 ### 7.4 Phase 7 (Read-Only AI Investigation Agent) Readiness & Remaining Prerequisites
 
+> **Historical record.** This section was written at the end of Phase 6B, and the prerequisites list below is kept as written. For later milestones, see [PROJECT_STATUS.md](PROJECT_STATUS.md).
+
 No MCP server, LLM client, prompt template, FastAPI route, or React UI code was implemented in Phase 6B. Instead, Phase 6B establishes the verified read-only data contracts Phase 7 will consume:
 
 **Ready Data Contracts (Implemented & Tested in Phase 6B):**

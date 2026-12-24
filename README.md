@@ -41,7 +41,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 | **Bounded Graph & Fail-Closed Reads** | Single-`execute_read` traversal capped by `max_correlations`; strict Pydantic `ConfigDict(strict=True)` validation | Prevents shared-IP graph explosion and returns `HTTP 500` rather than silently coercing corrupt or contradictory database state. |
 | **Read-Only V2 Investigation API & UI** | `GET`-only V2 endpoints + accessible React 19 / Cytoscape.js views with non-color-only badges and focus management | Separates analyst inspection cleanly from CLI/service mutations; viewing never triggers correlation runs or mutates Neo4j. |
 | **Prequential Anomaly Analytics & Streaming** | Pure-Python `src/anomaly/` (`D1`/`D2`/`D3`/`B0`), FPR-budgeted calibration, `O(K)` bounded evidence, generator streaming, frozen `finding_id` contracts | Detects novel/rare edges and degree spikes without lookahead leakage or graph writes, reducing pipeline peak RAM by `93%–99.98%` under anomalous-only streaming. |
-| **Real Neo4j + Chromium Verification** | Five-job GitHub Actions CI testing Python 3.10/3.14, Node 24 frontend quality, live Neo4j 5.26.29, and real Playwright Chromium | Exercises real database constraints, exact queries, and real browser rendering on every change. |
+| **Real Neo4j + Chromium Verification** | GitHub Actions CI (6 job definitions, 8 jobs with matrices) testing Python 3.10/3.14, Node 24 frontend quality, live Neo4j 5.26.29, real Playwright Chromium, and the optional MCP adapter (Python 3.11/3.14 with live Neo4j, Windows Python 3.14 without) | Exercises real database constraints, exact queries, and real browser rendering on every change. |
 
 ---
 
@@ -341,6 +341,7 @@ See [Traffic Ingestion & Graph Model](docs/TRAFFIC_MODEL.md) and [Migration Guid
 |---|---|
 | [V2 End-to-End Demo & Validation](docs/V2_END_TO_END_DEMO.md) | Disposable Neo4j workflow, `scripts/v2_demo.py` lifecycle, Scenario A–F details, and browser smoke steps |
 | [Architecture & System Design](docs/ARCHITECTURE.md) | System architecture, component responsibilities, V1/V2 repositories, and repository directory layout |
+| [Project Status](docs/PROJECT_STATUS.md) | Declared implementation, independent review and owner acceptance per milestone |
 | [MCP Server](docs/MCP_SERVER.md) | Optional local stdio MCP server: setup, tested clients, disclosure profiles and limitations |
 | [REST API Reference](docs/API.md) | Complete V1 and V2 endpoint specifications, validation bounds, pagination, and HTTP 409 ambiguity handling |
 | [Correlation Model (Phase 4A–4C)](docs/CORRELATION_MODEL.md) | Seven-gate evaluation rules, dual-path retrieval completeness, reconciliation, and persisted evidence contract |
@@ -359,6 +360,8 @@ See [Traffic Ingestion & Graph Model](docs/TRAFFIC_MODEL.md) and [Migration Guid
 ## Project Origin and Evolution
 
 This project began during a cybersecurity internship in **September 2024** as a Neo4j prototype for visualizing network traffic exports and IDS alerts. It subsequently evolved into a dual V1 + V2 investigation platform across structured engineering milestones:
+
+*The list below is a historical summary, not current status; see [Project Status](docs/PROJECT_STATUS.md).*
 
 - **V1 Modernization (v1.0–v1.2):** Typed FastAPI REST API, dual-mode tshark TSV ingestion, deterministic SHA-256 `flow_key` aggregates, React + Cytoscape.js explorer, gated browser import, and `RoutingDomain` scoped IP identities.
 - **Phases 3A–3B (V2 Telemetry):** `O(1)` streaming Zeek `conn.log` and Suricata EVE JSONL ingestion into immutable `FlowObservation`, `AlertEvent`, and `AlertDefinition` graph nodes with lossless timestamps and Community ID v1 support.
