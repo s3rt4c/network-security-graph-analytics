@@ -13,6 +13,7 @@ Verifies:
   `max_flow_details`, `window_half_width_sec` vs Tool 4 arguments, ledger-derived
   `flow_details_truncated`, ledger-derived `tool_4_skipped_reason`, required workflow steps, and
   ledger-derived `is_complete` — `C-02`, `R2-01`, `R2-02`)
+- The ledger is a call sequence the fixed workflow can produce (`R3-01`, `R3-02`)
 - Domain lock consistency across dossier, ledger, and every cited record
 - Mandatory caveat propagation derived strictly from the ledger
 - Structured `FieldClaim` verification (`source_call_id`, typed `citable_refs`, strict
@@ -30,8 +31,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from pydantic import ValidationError
 
-from src.investigation.errors import InvestigationErrorCode
+from src.investigation.errors import InvestigationErrorCode, InvestigationInputError
 from src.investigation.ledger import InvestigationLedger
+from src.investigation.tools import validate_non_empty_id
 from src.investigation.models import (
     DOSSIER_SCHEMA_VERSION,
     FIELD_PATH_PATTERN,
@@ -216,6 +218,47 @@ def _derive_workflow_expectations_from_ledger(
         expected_complete,
         seed_alert_ts_ns,
     )
+
+
+def _is_halt(entry: ToolEnvelope) -> bool:
+    return entry.status == "ERROR" and entry.error_code in _HARD_STOP_ERROR_CODES
+
+
+def _recorded_id(raw: str) -> str:
+    """The form in which the toolset records an ID argument in the ledger."""
+    try:
+        return validate_non_empty_id(raw)
+    except InvestigationInputError:
+        return "<invalid>"
+
+
+def _follows_workflow_sequence(entries: Tuple[ToolEnvelope, ...], max_flow_details: int) -> bool:
+    """R3-01 and R3-02: the ledger must be a call sequence the fixed workflow can produce."""
+    order = (
+        "get_alert_centered_graph",
+        "diagnose_alert_correlation",
+        "get_flow_observation_detail",
+        "list_host_flows_window",
+    )
+    ranks = [order.index(entry.tool_name) for entry in entries]
+    if ranks != sorted(ranks) or ranks.count(0) != 1 or ranks.count(1) > 1:
+        return False
+
+    seed = entries[0]
+    if seed.status != "OK" or not isinstance(seed.payload, AlertCenteredGraphPayload):
+        return len(entries) == 1
+    if any(entry.tool_name == order[1] and _is_halt(entry) for entry in entries):
+        return len(entries) == 2
+
+    details = [entry for entry in entries if entry.tool_name == order[2]]
+    expected = sorted({_recorded_id(edge.observation_id) for edge in seed.payload.correlations})
+    expected = expected[:max_flow_details]
+    called = [entry.arguments.get("observation_id") for entry in details]
+    halts = [index for index, entry in enumerate(details) if _is_halt(entry)]
+    if not halts:
+        return called == expected
+    windows = any(entry.tool_name == order[3] for entry in entries)
+    return halts == [len(details) - 1] and called == expected[: len(called)] and not windows
 
 
 class DeterministicEvidenceVerifier:
@@ -443,6 +486,20 @@ class DeterministicEvidenceVerifier:
                     code=VerificationIssueCode.COMPLETENESS_MISMATCH,
                     claim_index=None,
                     detail="Dossier is_complete flag contradicts ledger completeness evidence.",
+                )
+            )
+
+        sequence_cap = (
+            validated_dossier.max_flow_details
+            if expected_max_flow_details is None
+            else expected_max_flow_details
+        )
+        if not _follows_workflow_sequence(entries, sequence_cap):
+            issues.append(
+                VerificationIssue(
+                    code=VerificationIssueCode.TOOL_CALLS_MISMATCH,
+                    claim_index=None,
+                    detail="Ledger tool calls do not follow the fixed workflow sequence.",
                 )
             )
 

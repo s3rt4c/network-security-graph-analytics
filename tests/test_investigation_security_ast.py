@@ -19,7 +19,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 import re
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 import pytest
 
@@ -208,6 +208,77 @@ MCP_LOGGABLE_EXPRESSIONS: Set[str] = {
 }
 
 
+# D-01: an approved name is not enough. The shipped `_log` calls and every binding of a
+# name they read are pinned exactly; a new or changed log line must be added here on review.
+MCP_LOG_CALLS: List[Tuple[str, str]] = [
+    ('call_tool', '_log(f"call tool={name} status={result[\'status\']} code={(\'-\' if error is None else error[\'code\'])} ms={int((monotonic() - started) * 1000)} bytes={len(text.encode(\'utf-8\'))} profile={gateway.profile}")'),
+    ('main', "_log('startup failed: invalid arguments')"),
+    ('main', "_log('startup failed: only datasets declared SYNTHETIC may be served')"),
+    ('main', "_log('terminated by an internal error')"),
+    ('main', "_log(f'ready profile={options.disclosure_profile} classification={options.dataset_classification} nonce={gateway.handles.nonce}')"),
+    ('main', "_log(f'startup failed: {exc.code.value}')"),
+    ('readline', "_log('inbound frame exceeds limit; closing')"),
+]
+MCP_LOG_BINDINGS: List[Tuple[str, str, str]] = [
+    ('<module>', '_log', "def: 'Write one fixed-format diagnostic line. Never receives arguments or telemetry.'; stderr.write(f'eggia-mcp: {line}\\n'); stderr.flush()"),
+    ('_QuietParser', 'error', 'def: raise _StartupRefused()'),
+    ('_parse_command_line', 'options', 'options = parser.parse_args(argv)'),
+    ('_silence_libraries', 'name', "for in ('mcp', 'neo4j')"),
+    ('call_tool', 'error', "error = result['error']"),
+    ('call_tool', 'name', 'name = params.name'),
+    ('call_tool', 'result', 'result = await run_sync(gateway.execute, name, params.arguments, limiter=limiter)'),
+    ('call_tool', 'result', "result = gateway.refusal(name, 'INTEGRITY_ERROR')"),
+    ('call_tool', 'result', 'result = gateway.refusal(name, code)'),
+    ('call_tool', 'started', 'started = monotonic()'),
+    ('call_tool', 'text', "text = dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=False)"),
+    ('main', 'exc', 'except'),
+    ('main', 'gateway', 'gateway = DisclosureGateway(port, session, profile=options.disclosure_profile, max_calls=options.max_calls)'),
+    ('main', 'options', 'options = _parse_command_line(argv)'),
+    ('serve', 'gateway', 'parameter'),
+]
+
+MCP_LOG_ROOTS: Set[str] = {
+    "_log", "error", "exc", "gateway", "int", "len", "monotonic", "name", "options",
+    "result", "started", "stderr", "text",
+}
+
+
+def _log_snapshot(tree: ast.AST) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str, str]]]:
+    """Every `_log` call, and every binding or mutation of a name a log line reads."""
+    calls: List[Tuple[str, str]] = []
+    bindings: List[Tuple[str, str, str]] = []
+
+    def visit(node: ast.AST, parent: ast.AST, scope: str) -> None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_log":
+            calls.append((scope, ast.unparse(node)))
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and node.id in MCP_LOG_ROOTS:
+            if isinstance(parent, ast.For):
+                source = f"for in {ast.unparse(parent.iter)}"
+            else:
+                source = ast.unparse(parent)
+            bindings.append((scope, node.id, source))
+        elif isinstance(node, ast.arg) and node.arg in MCP_LOG_ROOTS:
+            bindings.append((scope, node.arg, "parameter"))
+        elif isinstance(node, ast.ExceptHandler) and node.name in MCP_LOG_ROOTS:
+            bindings.append((scope, node.name, "except"))
+        elif isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
+            root: ast.AST = node
+            while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if isinstance(root, ast.Name) and root.id in MCP_LOG_ROOTS:
+                bindings.append((scope, root.id, f"mutates {ast.unparse(node)}"))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in MCP_LOG_ROOTS:
+                body = "; ".join(ast.unparse(item) for item in node.body)
+                bindings.append((scope, node.name, f"def: {body}"))
+            scope = node.name
+        for child in ast.iter_child_nodes(node):
+            visit(child, node, scope)
+
+    visit(tree, tree, "<module>")
+    return sorted(calls), sorted(bindings)
+
+
 def _audit_mcp_transport(tree: ast.AST, label: str) -> List[str]:
     violations: List[str] = []
 
@@ -215,6 +286,12 @@ def _audit_mcp_transport(tree: ast.AST, label: str) -> List[str]:
         violations.append(f"{label}: {message}")
 
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    log_calls, log_bindings = _log_snapshot(tree)
+    if log_calls != MCP_LOG_CALLS:
+        bad("the set of _log calls differs from the reviewed set")
+    if log_bindings != MCP_LOG_BINDINGS:
+        bad("a name read by a log line is bound differently from the reviewed set")
 
     port_names: Set[str] = set()
     server_assignments: List[ast.Name] = []
@@ -612,6 +689,15 @@ _IN_MAIN = "            run(serve, gateway, reader)\n"
         (_IN_SERVE, "    _log(f\"{text.encode('utf-8')}\")\n"),
         (_IN_SERVE, "    name = gateway\n    _log(f'{name}')\n"),
         (_IN_SERVE, "    for name in [gateway]:\n        _log(f'{name}')\n"),
+        # D-01: approved names in places where they do not hold a safe value.
+        ("        line = self.raw.readline(MAX_FRAME_BYTES + 1)\n", "        _log(f'{line}')\n"),
+        ("        name = params.name\n", "        _log(f'{name}')\n"),
+        (_IN_SERVE, "    def leak(name):\n        _log(f'{name}')\n"),
+        (_IN_SERVE, "    try:\n        pass\n    except Exception as name:\n        _log(f'{name}')\n"),
+        ("        name = params.name\n", "        result = params.arguments\n"),
+        (_IN_SERVE, "    len = dumps\n"),
+        (_IN_SERVE, "    def _log(line):\n        stderr.write(line)\n"),
+        ("        error = result[\"error\"]\n", "        result['status'] = params.arguments\n"),
     ],
 )
 def test_mcp_transport_role_catches_bypass_payloads(anchor, injected: str) -> None:

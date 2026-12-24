@@ -312,6 +312,16 @@ def test_startup_failure_from_the_driver_prints_no_exception_text(monkeypatch, c
     assert capsys.readouterr().out == ""
 
 
+def test_a_read_timeout_reports_process_state_and_stderr() -> None:
+    """D-02: a silent server must leave enough in the failure to diagnose it."""
+    with RawClient() as client:
+        with pytest.raises(AssertionError) as failure:
+            client.read(timeout=0.2)
+    text = str(failure.value)
+    assert "still running" in text and "replies received 1" in text
+    assert "eggia-mcp: ready" in text
+
+
 def test_call_budget_is_enforced() -> None:
     with RawClient("--max-calls", "2") as client:
         statuses = [client.tool("get_alert_centered_graph", {"event_ref": ALERT_ID}) for _ in range(3)]
