@@ -2,7 +2,7 @@
 
 # Application Architecture & System Design
 
-This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics, V2 Zeek–Suricata correlation and investigation, and Phase 6/6B read-only prequential anomaly analytics).
+This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics, V2 Zeek–Suricata correlation and investigation, Phase 6/6B read-only prequential anomaly analytics, and the Phase 7A/7B read-only deterministic investigation core with its optional local MCP server).
 
 ---
 
@@ -144,6 +144,19 @@ frontend/src/
     └── B0_STATIC_* baselines   (causal flow-burst, node-degree, flow-rate comparators)
   - Phase 7 Contracts: AnomalyFinding (schema_version="anomaly.finding.v1", frozen historical_reference,
     SHA-256 finding_id, EvidenceCountSemantics) + StreamingRunStats (completion vs coverage flags)
+
+--------------------------------------------------------------------------------
+[ Read-Only Investigation — src/investigation/ (not exposed through FastAPI or the frontend) ]
+  scripts/run_deterministic_dossier.py          MCP client (local stdio)
+    │                                             │
+    ▼                                             ▼
+  workflow.py + verifier.py                     mcp_server.py + mcp_disclosure.py (optional)
+    │                                             │
+    └──────────────┬──────────────────────────────┘
+                   ▼
+  tools.py (four tools) + ledger.py ──▶ ports.py (InvestigationReadPort)
+                   ▼
+  neo4j_adapter.py (registered queries, session.execute_read) ──▶ Neo4j
 ```
 
 ---
@@ -246,6 +259,12 @@ frontend/src/
 - **`src/anomaly/detectors.py`:** Prequential `NewConnectionDetector` (`D1`), `RareConnectionDetector` (`D2`), `NodeDegreeAnomalyDetector` (`D3` with unified zero-MAD scale floor `max(custom_floor, min_delta / z_thresh)` and hard `DEGREE_BELOW_MIN_DELTA_FLOOR` guard), `StaticFlowRateBaseline` / `StaticNodeDegreeBaseline` (`B0`), `O(K)` `_BoundedEvidenceAccumulator`, and `AnomalyDetectionPipeline` (`run(..., anomalous_only=False)` + true generator `stream(..., anomalous_only=True)`).
 - **`src/anomaly/evaluation.py` & `scripts/run_anomaly_pilot.py`:** Window-aligned zero-leakage chronological splitting (`CHRONOLOGICAL_SPLIT`, `ACTIVE_PHASE_PLUS_BENIGN_TAIL`, 2-way/3-way `BENIGN_ONLY_FPR`, `SINGLE_CLASS_STRESS_PROBE`), in-sample FPR-budgeted validation threshold selection (`max_validation_fpr=0.01`, tie-safe quantile fallback, strictly positive fallback thresholds), lossless post-hoc window ground-truth aggregation, and reproducible CLI modes (`--mode fixtures|ctu-idseval-6|benchmark-streaming|all`). Note that offline validation-tuned thresholds are distinct from live streaming `AnalyticsConfig` thresholds. See [ANOMALY_DETECTION_MVP.md](ANOMALY_DETECTION_MVP.md).
 
+### 8. Read-Only Investigation Core & MCP Server (`src/investigation/`)
+- **Four tools (`tools.py`):** `get_alert_centered_graph`, `diagnose_alert_correlation`, `get_flow_observation_detail`, and `list_host_flows_window`, each bound to one validated routing-domain session (`session.py`) and recorded in an in-memory append-only ledger (`ledger.py`).
+- **Read boundary (`ports.py`, `neo4j_adapter.py`):** Tools depend on the narrow `InvestigationReadPort`. The single adapter runs only queries from a fixed registry inside `session.execute_read`; an import guard is tested in `tests/test_investigation_security_ast.py`.
+- **Dossier and verification (`workflow.py`, `verifier.py`, `models.py`):** A deterministic, LLM-free workflow builds a dossier for one Suricata `event_id` and checks its structured citations against the ledger, producing a separate verification report. CLI: `python -m scripts.run_deterministic_dossier --routing-domain-id <domain> --event-id <id>`.
+- **Optional MCP server (`mcp_server.py`, `mcp_contracts.py`, `mcp_disclosure.py`):** A local stdio server exposing the same four tools. It needs Python 3.11+ and `requirements-agent.lock`, and starts only for datasets the operator declares `SYNTHETIC` (a declaration it cannot verify). Its results are not passed through the verifier (`verification: "NOT_PERFORMED"`). See [MCP_SERVER.md](MCP_SERVER.md).
+
 ---
 
 ## Codebase Directory Layout
@@ -254,7 +273,8 @@ frontend/src/
 network-security-graph-analytics/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                 # Five-job CI workflow (Python 3.10/3.14 unit, frontend, live Neo4j, Chromium E2E)
+│       ├── ci.yml                 # CI: 6 job definitions, 8 jobs with matrices (unit, frontend, live Neo4j, Chromium E2E, MCP)
+│       └── benchmark-v2.yml       # Manually dispatched V2 Neo4j benchmark
 ├── data/
 │   └── samples/
 │       ├── sample_traffic.tsv     # Basic synthetic RFC 1918 traffic export (V1)
@@ -273,11 +293,14 @@ network-security-graph-analytics/
 │   ├── MIGRATION.md               # v1.1 -> v1.2 & V2 graph migration guidance
 │   ├── NEO4J_PERFORMANCE.md       # Phase 5D.2 Neo4j 5.26.29 EXPLAIN/PROFILE index validation
 │   ├── BENCHMARK_V2.md            # Phase 5D.4 10k & 50k Neo4j 5.26.29 benchmark measurements
+│   ├── MCP_SERVER.md              # Optional local stdio MCP server setup, disclosure profiles & limits
+│   ├── PROJECT_STATUS.md          # Declared implementation, review & owner acceptance per milestone
 │   └── images/                    # UI visuals (legacy V1 + v2/ real-stack screenshots)
 ├── scripts/
 │   ├── benchmark_neo4j_v2.py      # Phase 5D.4 reproducible 10k/50k/100k Neo4j V2 benchmark harness
 │   ├── profile_neo4j_queries.py   # Phase 5D.2 Neo4j EXPLAIN/PROFILE index validation profiler
 │   ├── run_anomaly_pilot.py       # Phase 6/6B reproducible pilot evaluation & streaming benchmark CLI
+│   ├── run_deterministic_dossier.py # Phase 7A read-only deterministic dossier CLI
 │   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)
 │   └── v2_browser_smoke.py        # Real Neo4j + FastAPI + React + Chromium E2E smoke script
 ├── frontend/                      # React 19 + TypeScript + Cytoscape.js SPA
@@ -289,6 +312,9 @@ network-security-graph-analytics/
 │   │   └── styles/                # CSS variables & dark/light cybersecurity styling
 │   ├── package.json
 │   └── vite.config.ts
+├── requirements.txt               # Core Python dependencies
+├── requirements-agent.txt         # Optional MCP server dependencies (Python 3.11+)
+├── requirements-agent.lock        # Hashed lock for requirements-agent.txt
 ├── src/
 │   ├── config.py                  # Environment-based configuration with lazy loading
 │   ├── main.py                    # Legacy V1 CLI entry point (--migrate support)
@@ -309,6 +335,19 @@ network-security-graph-analytics/
 │   ├── correlation/               # Phase 4A Neo4j-independent Zeek–Suricata correlation engine
 │   │   ├── engine.py              # G1–G7 candidate evaluation and decision classifier
 │   │   └── models.py              # Policies, snapshots, completeness, and evidence contracts
+│   ├── investigation/             # Phase 7A/7B read-only deterministic investigation & optional MCP server
+│   │   ├── errors.py              # Fixed error codes & sanitized exceptions
+│   │   ├── models.py              # Strict dossier, verification & record contracts
+│   │   ├── session.py             # Immutable trusted-caller session context
+│   │   ├── ports.py               # InvestigationReadPort protocol
+│   │   ├── neo4j_adapter.py       # Registered read-only queries & port factory
+│   │   ├── tools.py               # Four investigation tools
+│   │   ├── ledger.py              # In-memory append-only ledger
+│   │   ├── workflow.py            # Deterministic dossier workflow
+│   │   ├── verifier.py            # Deterministic citation verifier
+│   │   ├── mcp_contracts.py       # MCP tool definitions & argument validation
+│   │   ├── mcp_disclosure.py      # Disclosure gate, handles, projection & result budgets
+│   │   └── mcp_server.py          # Local stdio MCP server (only MCP SDK importer)
 │   ├── services/                  # Business logic & orchestration CLIs
 │   │   ├── zeek_ingestion.py      # Streaming Zeek conn.log -> Neo4j CLI & service
 │   │   ├── suricata_ingestion.py  # Streaming Suricata EVE -> Neo4j CLI & service
@@ -339,6 +378,9 @@ network-security-graph-analytics/
     ├── test_community_id.py       # Community ID adapter unit tests
     ├── test_correlation_*.py      # Phase 4A–4C correlation engine & Neo4j tests
     ├── test_graph_*.py            # Graph schema, repository, and migration unit tests
+    ├── test_investigation_*.py    # Investigation contracts, tools, verifier, import-guard & live Neo4j tests
+    ├── test_mcp_*.py              # MCP contract, disclosure, protocol & live Neo4j tests
+    ├── mcp_*.py                   # MCP test helpers & synthetic data seeding
     ├── test_neo4j_integration.py  # Live Neo4j integration tests
     ├── test_operational_hardening.py # Phase 5D operational timeout, security & API hardening tests
     ├── test_read_ambiguity.py     # Ambiguity handling and 409 Conflict tests
