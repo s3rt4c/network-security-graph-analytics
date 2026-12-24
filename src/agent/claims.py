@@ -21,7 +21,7 @@ from src.agent.contracts import (
     parse_claim,
 )
 from src.agent.observations import Observation, ObservationStore, walk_records
-from src.investigation.models import FIELD_PATH_PATTERN, canonical_json_bytes
+from src.investigation.models import canonical_json_bytes
 
 CHECKER_VERSION = "1.0.0"
 CONFIRMED = "CONFIRMED_IN_VIEW"
@@ -52,7 +52,12 @@ ABSENCE_WORDING: Mapping[Tuple[str, str], str] = {
 }
 NOT_FOUND_WORDING = "No matching record observed within this bounded scope"
 
+# The 7A field-path grammar with ASCII digits only: `\d` would accept characters that the
+# tokenizer then skips, so a path that does not exist could resolve to its prefix.
+_PATH = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*|\[[0-9]+\])*")
 _TOKEN = re.compile(r"([a-z][a-z0-9_]*)|\[([0-9]+)\]")
+# Fields that name a record rather than describe what it observed.
+_IDENTITY_SUFFIXES = ("_ref", "_id", "_uid")
 _EVIDENCE_HANDLES = ("alert-", "flow-", "edge-")
 
 
@@ -74,9 +79,9 @@ class CheckedClaim:
             return True
         if not isinstance(self.claim, FieldValueClaim) or self.claim.record is None:
             return False
-        last = self.claim.path.split(".")[-1]
+        last = self.claim.path.split(".")[-1].split("[")[0]
         return self.claim.record.startswith(_EVIDENCE_HANDLES) and not (
-            last == "ref" or last.endswith("_ref")
+            last == "ref" or last.endswith(_IDENTITY_SUFFIXES)
         )
 
 
@@ -100,7 +105,7 @@ def _records(data: Any, handle: str) -> List[Dict[str, Any]]:
 
 
 def _check_field(claim: FieldValueClaim, data: Any) -> str:
-    if data is None or claim.value is None or FIELD_PATH_PATTERN.fullmatch(claim.path) is None:
+    if data is None or claim.value is None or _PATH.fullmatch(claim.path) is None:
         return UNRESOLVED
     if claim.record is None:
         value = data.get(claim.path)
@@ -162,7 +167,6 @@ def _check_one(
             verdict = UNRESOLVED
     elif isinstance(claim, NoRecordClaim) and result["status"] == "NOT_FOUND":
         verdict = CONFIRMED if claim.collection == "record" else UNRESOLVED
-        view = view if shown is None else {"record": None}
     else:
         collections = COLLECTIONS.get(observation.tool, {})
         if isinstance(claim, NoRecordClaim) and claim.collection == "record":
@@ -190,12 +194,13 @@ def _check_one(
         else:
             verdict = UNRESOLVED if truncated else CONFIRMED
 
-    not_shown = (
-        verdict == CONFIRMED
-        and shown is not None
-        and result["status"] != "NOT_FOUND"
-        and not _shown_contains(claim, view)
-    )
+    not_shown = False
+    if verdict == CONFIRMED and shown is not None:
+        # A NOT_FOUND has no data; the model saw it if the call itself was listed.
+        if result["status"] == "NOT_FOUND":
+            not_shown = claim.call_ref not in shown
+        else:
+            not_shown = not _shown_contains(claim, view)
     return CheckedClaim(index, verdict, claim, not_shown, at_least, ingestion_status)
 
 

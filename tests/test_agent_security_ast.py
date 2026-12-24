@@ -2,15 +2,15 @@
 AST audit of `src/agent/` (`A-01`, threats T-07..T-09).
 
 The runtime gets no network, subprocess, file, environment, database driver, Cypher or
-write capability. It reaches telemetry only through the `DisclosureGateway`.
+write capability. It reaches telemetry only through the `DisclosureGateway`. Imports are
+allowed symbol by symbol, so a module cannot be reached through another module's names.
 """
 
 from __future__ import annotations
 
 import ast
-from pathlib import Path
 import re
-from typing import List
+from typing import Dict, List, Set
 
 import pytest
 
@@ -23,28 +23,65 @@ from tests.test_investigation_security_ast import (
 
 AGENT_DIR = REPO_ROOT / "src" / "agent"
 
-ALLOWED_TOP_LEVEL = {
-    "__future__", "collections", "copy", "dataclasses", "decimal", "enum", "hashlib",
-    "ipaddress", "json", "math", "re", "time", "types", "typing", "uuid", "pydantic",
+# `import X`, with the only attributes of X that may be used.
+ALLOWED_MODULES: Dict[str, Set[str]] = {
+    "copy": {"deepcopy"},
+    "hashlib": {"sha256"},
+    "json": {"dumps", "loads"},
+    "re": {"compile"},
+    "time": {"monotonic"},
 }
-# No adapter, server, driver-facing port factory or direct toolset.
-ALLOWED_PROJECT_MODULES = {
-    "src.investigation.errors",
-    "src.investigation.ledger",
-    "src.investigation.mcp_contracts",
-    "src.investigation.mcp_disclosure",
-    "src.investigation.models",
-    "src.investigation.ports",
-    "src.investigation.session",
+ALLOWED_IMPORTS: Dict[str, Set[str]] = {
+    "__future__": {"annotations"},
+    "dataclasses": {"asdict", "dataclass", "field"},
+    "enum": {"Enum"},
+    "typing": {
+        "Annotated", "Any", "Callable", "Dict", "Iterable", "Iterator", "List", "Literal",
+        "Mapping", "Optional", "Protocol", "Sequence", "Set", "Tuple", "Union",
+    },
+    "pydantic": {"BaseModel", "ConfigDict", "Field", "ValidationError"},
+    "src.investigation.ledger": {"InvestigationLedger"},
+    "src.investigation.mcp_contracts": {
+        "ADVISORY", "DEFAULT_ALERT_LINKS", "DEFAULT_HOST_FLOWS", "ERROR_MESSAGES",
+        "TOOL_ALERT_GRAPH", "TOOL_DIAGNOSE", "TOOL_FLOW_DETAIL", "TOOL_HOST_WINDOW",
+        "TOOL_NAMES", "ArgumentError", "parse_arguments", "tool_definitions",
+    },
+    "src.investigation.mcp_disclosure": {"DisclosureGateway", "check_startup_gate"},
+    "src.investigation.models": {"ToolEnvelope", "canonical_json_bytes", "canonical_sha256"},
+    "src.investigation.ports": {"InvestigationReadPort"},
+    "src.investigation.session": {"create_validated_session"},
 }
 BANNED_NAMES = FORBIDDEN_DYNAMIC_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
     "open", "print", "input", "compile", "breakpoint", "setattr", "delattr", "locals",
 }
 BANNED_ATTRIBUTES = FORBIDDEN_ATTR_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
     "execute_read", "environ", "getenv", "system", "popen", "open", "run", "GraphDatabase",
-    "read_text", "write_text", "read_bytes", "write_bytes", "codecs",
+    "read_text", "write_text", "read_bytes", "write_bytes",
 }
-CYPHER = re.compile(r"\b(MATCH|MERGE|CREATE|DETACH)\s*\(|\bCALL\s+(db|dbms|apoc)\.")
+CYPHER = re.compile(
+    r"\b(MATCH|MERGE|CREATE|DETACH)\b[\s\w=]*\(|\bSHOW\s+(DATABASES|USERS|SETTINGS)\b"
+    r"|\bCALL\s+[a-z]+\.[a-z]",
+    re.IGNORECASE,
+)
+
+
+def _definitions(module: str) -> Set[str]:
+    """Names a `src.agent` module defines itself; what it imports is not re-exported."""
+    path = AGENT_DIR / (module.split(".")[-1] + ".py")
+    if not path.exists():
+        return set()
+    found: Set[str] = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            found.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            found.update(t.id for t in targets if isinstance(t, ast.Name))
+    return found
+
+
+def _is_dunder(name: str) -> bool:
+    return name.startswith("__") and name.endswith("__")
 
 
 def audit(source: str, label: str) -> List[str]:
@@ -53,27 +90,42 @@ def audit(source: str, label: str) -> List[str]:
     def bad(message: str) -> None:
         violations.append(f"{label}: {message}")
 
-    for node in ast.walk(ast.parse(source)):
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.split(".")[0] not in ALLOWED_TOP_LEVEL:
+                if alias.name not in ALLOWED_MODULES or alias.asname:
                     bad(f"import {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            if node.level != 0:
-                bad("relative import")
-            elif module == "src" or module.startswith("src."):
-                if not (module.startswith("src.agent.") or module in ALLOWED_PROJECT_MODULES):
-                    bad(f"import from {module}")
-            elif module.split(".")[0] not in ALLOWED_TOP_LEVEL:
-                bad(f"import from {module}")
+            if module.startswith("src.agent."):
+                allowed = _definitions(module)
+            else:
+                allowed = ALLOWED_IMPORTS.get(module, set())
             for alias in node.names:
-                if alias.name in {"*", "os", "sys", "subprocess", "socket", "importlib", "builtins"}:
-                    bad(f"imported name {alias.name}")
-        elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
-            bad(f"name {node.id}")
-        elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRIBUTES:
-            bad(f"attribute .{node.attr}")
+                if node.level != 0 or alias.asname or alias.name not in allowed:
+                    bad(f"import of {alias.name} from {module}")
+        elif isinstance(node, ast.Name):
+            call = parents.get(node)
+            # `type(x)` reads a class; the three-argument form builds one.
+            if node.id == "type" and isinstance(node.ctx, ast.Load) and not (isinstance(call, ast.Call) and call.func is node and len(call.args) == 1):
+                bad("use of type")
+            if node.id in BANNED_NAMES or (_is_dunder(node.id) and node.id != "__name__"):
+                bad(f"name {node.id}")
+            if node.id in ALLOWED_MODULES:
+                parent = parents.get(node)
+                if not (isinstance(parent, ast.Attribute) and parent.attr in ALLOWED_MODULES[node.id]):
+                    bad(f"use of module {node.id}")
+        elif isinstance(node, ast.Attribute):
+            own = isinstance(node.value, ast.Name) and node.value.id == "self"
+            parent_init = node.attr == "__init__" and ast.unparse(node.value) == "super()"
+            if node.attr in BANNED_ATTRIBUTES:
+                bad(f"attribute .{node.attr}")
+            elif _is_dunder(node.attr) and not parent_init:
+                bad(f"dunder attribute .{node.attr}")
+            elif node.attr.startswith("_") and not (own or parent_init):
+                bad(f"private attribute .{node.attr}")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and CYPHER.search(node.value):
             bad("Cypher text")
     return violations
@@ -93,28 +145,44 @@ def test_every_agent_module_passes() -> None:
         "import socket",
         "import subprocess",
         "import urllib.request",
+        "import uuid\nuuid.getnode()",
         "from http import client",
         "from pathlib import Path",
         "from dataclasses import sys",
+        "from dataclasses import inspect",
         "import neo4j",
         "from src.investigation.neo4j_adapter import open_investigation_read_port",
         "from src.investigation import neo4j_adapter",
         "from src.investigation.tools import InvestigationToolset",
+        "from src.investigation.mcp_disclosure import InvestigationToolset",
         "from src.investigation.mcp_server import main",
         "from src.graph.repository import Neo4jRepository",
         "from src.config import get_settings",
+        "from src.agent.claims import re",
         "open('.env')",
         "print(1)",
         "eval('1')",
         "getattr(object(), 'x')",
+        "type('T', (), {})",
         "object().run('x')",
         "object().execute_write(1)",
         "object().environ",
+        "gateway._port.domain_exists('a', None)",
+        "gateway._toolset()",
+        "gateway.handles._by_handle",
+        "__loader__.get_data('.env')",
+        "import json\njson.__dict__['codecs']",
+        "import json\njson.codecs",
+        "import re\nalias = re",
         "Path('x').read_text()",
         "QUERY = 'MATCH (n) DETACH DELETE n'",
+        "QUERY = 'MATCH p=(n) RETURN p'",
+        "QUERY = 'match (n) return n'",
+        "QUERY = 'SHOW DATABASES'",
         "QUERY = 'CALL dbms.listConfig()'",
     ],
 )
 def test_negative_payloads_are_caught(injected: str) -> None:
     source = (AGENT_DIR / "claims.py").read_text(encoding="utf-8") + "\n" + injected + "\n"
-    assert audit(source, "mutated"), injected
+    baseline = audit((AGENT_DIR / "claims.py").read_text(encoding="utf-8"), "base")
+    assert baseline == [] and audit(source, "mutated"), injected

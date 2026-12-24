@@ -294,7 +294,7 @@ def main(argv: Optional[List[str]]=None) -> int:
 }
 
 MCP_LOG_ROOTS: Set[str] = {
-    "_log", "error", "exc", "gateway", "int", "len", "monotonic", "name", "options",
+    "TOOL_NAMES", "_log", "error", "exc", "gateway", "int", "len", "monotonic", "name", "options",
     "result", "started", "stderr", "text",
 }
 
@@ -767,6 +767,7 @@ _IN_MAIN = "            run(serve, gateway, reader)\n"
         ("        error = result[\"error\"]\n", "        alias = result\n        alias['status'] = params.arguments\n"),
         ("        error = result[\"error\"]\n", "        error.update(code=params.arguments)\n"),
         ("            code = gateway.admit()\n", "            code = str(params.arguments)\n"),
+        (_IN_SERVE, "    TOOL_NAMES = gateway\n"),
     ],
 )
 def test_mcp_transport_role_catches_bypass_payloads(anchor, injected: str) -> None:

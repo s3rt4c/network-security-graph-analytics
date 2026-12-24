@@ -76,12 +76,12 @@ def coverage_of(observations: Sequence[Observation], seed_alert_ref: Optional[st
         elif (
             observation.tool == "list_host_flows_window"
             and result["is_complete"]
-            and arguments.get("direction", "BOTH") == "BOTH"
+            and data["direction"] == "BOTH"
             and seed_alert_ref is not None
             and arguments.get("around_ref") == seed_alert_ref
             and arguments.get("half_width_sec", 0) >= MIN_HOST_WINDOW_HALF_WIDTH_SEC
         ):
-            windowed.add(arguments["host_ref"])
+            windowed.add(data["host"]["ref"])
     hosts_done = all(endpoint is not None and endpoint in windowed for endpoint in endpoints)
     return Coverage(diagnosis, hosts_done, complete)
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from enum import Enum
 import json
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -20,6 +20,7 @@ MAX_CLAIMS = 20
 MAX_CLAIM_VALUE_CHARS = 600
 MAX_HYPOTHESES = 5
 MAX_NARRATIVE_CHARS = 2_000
+MAX_NESTING = 20
 
 
 class Disposition(str, Enum):
@@ -42,15 +43,17 @@ class _Strict(BaseModel):
 
 
 _ShortText = Field(min_length=1, max_length=80)
+_Reference = Annotated[str, Field(min_length=1, max_length=80)]
+_Missing = Annotated[str, Field(min_length=1, max_length=120)]
 
 
 class Hypothesis(_Strict):
     id: str = Field(min_length=1, max_length=40)
     statement: str = Field(min_length=1, max_length=300)
     status: Literal["OPEN", "SUPPORTED", "REFUTED", "INCONCLUSIVE"]
-    supporting: List[str] = Field(default_factory=list, max_length=4)
-    contradicting: List[str] = Field(default_factory=list, max_length=4)
-    missing_evidence: List[str] = Field(default_factory=list, max_length=3)
+    supporting: List[_Reference] = Field(default_factory=list, max_length=4)
+    contradicting: List[_Reference] = Field(default_factory=list, max_length=4)
+    missing_evidence: List[_Missing] = Field(default_factory=list, max_length=3)
     next_check: str = Field(default="", max_length=200)
 
 
@@ -143,12 +146,23 @@ def _no_constants(_: str) -> Any:
     raise ValueError("non-finite number")
 
 
+def _too_deep(value: Any, depth: int = 0) -> bool:
+    if depth > MAX_NESTING:
+        return True
+    items = value.values() if isinstance(value, dict) else value
+    if isinstance(value, (dict, list)):
+        return any(_too_deep(item, depth + 1) for item in items)
+    return False
+
+
 def parse_action(text: str) -> Union[CallTool, Submit]:
     """Parse one model reply. The whole reply must be one JSON action object."""
     if not isinstance(text, str) or len(text) > MAX_SUBMISSION_CHARS:
         raise InvalidOutput("OUTPUT_TOO_LARGE")
     try:
         raw = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constants)
+        if _too_deep(raw):
+            raise ValueError("nested too deeply")
         canonical_json_bytes(raw)  # rejects lone surrogates and other unencodable content
     except (ValueError, TypeError, RecursionError):
         raise InvalidOutput("NOT_JSON") from None
