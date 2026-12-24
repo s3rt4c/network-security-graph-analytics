@@ -237,6 +237,62 @@ MCP_LOG_BINDINGS: List[Tuple[str, str, str]] = [
     ('serve', 'gateway', 'parameter'),
 ]
 
+# Values also reach a log line through guards, aliases, mutating methods and upstream
+# variables, so the two functions that log call data are pinned whole.
+MCP_PINNED_FUNCTIONS: Dict[str, str] = {
+    'call_tool': """\
+async def call_tool(context: Any, params: Any) -> CallToolResult:
+    name = params.name
+    if name not in TOOL_NAMES:
+        raise MCPError(code=INVALID_PARAMS, message='Unknown tool')
+    started = monotonic()
+    try:
+        code = gateway.admit()
+        if code is None and len(pending) >= MAX_PENDING_CALLS:
+            code = 'BUSY'
+        if code is not None:
+            result = gateway.refusal(name, code)
+        else:
+            pending.append(None)
+            try:
+                result = await run_sync(gateway.execute, name, params.arguments, limiter=limiter)
+            finally:
+                pending.pop()
+    except Exception:
+        result = gateway.refusal(name, 'INTEGRITY_ERROR')
+    text = dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    error = result['error']
+    _log(f"call tool={name} status={result['status']} code={('-' if error is None else error['code'])} ms={int((monotonic() - started) * 1000)} bytes={len(text.encode('utf-8'))} profile={gateway.profile}")
+    return CallToolResult(content=[TextContent(type='text', text=text)], structured_content=result, is_error=result['status'] == 'ERROR')""",
+    'main': """\
+def main(argv: Optional[List[str]]=None) -> int:
+    try:
+        _silence_libraries()
+        options = _parse_command_line(argv)
+        check_startup_gate(options.dataset_classification, options.disclosure_profile)
+        with open_investigation_read_port(max_wall_clock_sec=options.max_wall_clock_sec) as port:
+            session = create_validated_session(port, options.routing_domain_id, max_wall_clock_sec=options.max_wall_clock_sec, read_query_timeout_sec=QUERY_TIMEOUT_SEC, max_persisted_edges=SERVER_PERSISTED_EDGES)
+            gateway = DisclosureGateway(port, session, profile=options.disclosure_profile, max_calls=options.max_calls)
+            reader = BoundedStdin(stdin.buffer)
+            _log(f'ready profile={options.disclosure_profile} classification={options.dataset_classification} nonce={gateway.handles.nonce}')
+            run(serve, gateway, reader)
+        return 1 if reader.oversize else 0
+    except _StartupRefused:
+        _log('startup failed: invalid arguments')
+        return 2
+    except DisclosureGateError:
+        _log('startup failed: only datasets declared SYNTHETIC may be served')
+        return 2
+    except InvestigationError as exc:
+        _log(f'startup failed: {exc.code.value}')
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    except BaseException:
+        _log('terminated by an internal error')
+        return 1""",
+}
+
 MCP_LOG_ROOTS: Set[str] = {
     "_log", "error", "exc", "gateway", "int", "len", "monotonic", "name", "options",
     "result", "started", "stderr", "text",
@@ -286,6 +342,15 @@ def _audit_mcp_transport(tree: ast.AST, label: str) -> List[str]:
         violations.append(f"{label}: {message}")
 
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    for name, expected in MCP_PINNED_FUNCTIONS.items():
+        found = [
+            ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        ]
+        if found != [expected]:
+            bad(f"{name} differs from the reviewed source")
 
     log_calls, log_bindings = _log_snapshot(tree)
     if log_calls != MCP_LOG_CALLS:
@@ -698,6 +763,10 @@ _IN_MAIN = "            run(serve, gateway, reader)\n"
         (_IN_SERVE, "    len = dumps\n"),
         (_IN_SERVE, "    def _log(line):\n        stderr.write(line)\n"),
         ("        error = result[\"error\"]\n", "        result['status'] = params.arguments\n"),
+        ("        error = result[\"error\"]\n", "        result.update(status=params.arguments)\n"),
+        ("        error = result[\"error\"]\n", "        alias = result\n        alias['status'] = params.arguments\n"),
+        ("        error = result[\"error\"]\n", "        error.update(code=params.arguments)\n"),
+        ("            code = gateway.admit()\n", "            code = str(params.arguments)\n"),
     ],
 )
 def test_mcp_transport_role_catches_bypass_payloads(anchor, injected: str) -> None:
@@ -708,6 +777,20 @@ def test_mcp_transport_role_catches_bypass_payloads(anchor, injected: str) -> No
         assert source.count(anchor) == 1, "mutation anchor moved; update the test"
         mutated = source.replace(anchor, anchor + injected)
     assert _audit_single_file(mutated, role="mcp_transport", label="mutated:mcp_server.py")
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('            raise MCPError(code=INVALID_PARAMS, message="Unknown tool")\n', "            pass\n"),
+        ("        name = params.name\n", "        params.name = params.arguments\n        name = params.name\n"),
+    ],
+    ids=["allowlist-guard-removed", "params-rewritten"],
+)
+def test_mcp_transport_role_catches_replaced_lines(old: str, new: str) -> None:
+    source = MCP_SERVER_FILE.read_text(encoding="utf-8")
+    assert source.count(old) == 1, "mutation anchor moved; update the test"
+    assert _audit_single_file(source.replace(old, new), role="mcp_transport", label="mutated:mcp_server.py")
 
 
 def test_non_adapter_modules_may_not_import_the_mcp_server() -> None:

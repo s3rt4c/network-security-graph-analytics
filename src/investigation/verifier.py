@@ -13,7 +13,7 @@ Verifies:
   `max_flow_details`, `window_half_width_sec` vs Tool 4 arguments, ledger-derived
   `flow_details_truncated`, ledger-derived `tool_4_skipped_reason`, required workflow steps, and
   ledger-derived `is_complete` — `C-02`, `R2-01`, `R2-02`)
-- The ledger is a call sequence the fixed workflow can produce (`R3-01`, `R3-02`)
+- Seed call, stage order and flow-detail calls match the fixed workflow (`R3-01`, `R3-02`)
 - Domain lock consistency across dossier, ledger, and every cited record
 - Mandatory caveat propagation derived strictly from the ledger
 - Structured `FieldClaim` verification (`source_call_id`, typed `citable_refs`, strict
@@ -233,7 +233,11 @@ def _recorded_id(raw: str) -> str:
 
 
 def _follows_workflow_sequence(entries: Tuple[ToolEnvelope, ...], max_flow_details: int) -> bool:
-    """R3-01 and R3-02: the ledger must be a call sequence the fixed workflow can produce."""
+    """R3-01 and R3-02: seed call first and once, stage order, and the Tool 3 rules.
+
+    Not a full replay of the workflow: the Tool 2 alert, the Tool 4 hosts and a halt
+    during Tool 4 are not checked here.
+    """
     order = (
         "get_alert_centered_graph",
         "diagnose_alert_correlation",
@@ -251,8 +255,9 @@ def _follows_workflow_sequence(entries: Tuple[ToolEnvelope, ...], max_flow_detai
         return len(entries) == 2
 
     details = [entry for entry in entries if entry.tool_name == order[2]]
-    expected = sorted({_recorded_id(edge.observation_id) for edge in seed.payload.correlations})
-    expected = expected[:max_flow_details]
+    # Same order as the workflow: de-duplicate and sort the stored IDs, then record them.
+    raw_ids = sorted({edge.observation_id for edge in seed.payload.correlations})
+    expected = [_recorded_id(raw) for raw in raw_ids[:max_flow_details]]
     called = [entry.arguments.get("observation_id") for entry in details]
     halts = [index for index, entry in enumerate(details) if _is_halt(entry)]
     if not halts:

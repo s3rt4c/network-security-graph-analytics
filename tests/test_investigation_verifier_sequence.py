@@ -74,6 +74,28 @@ def test_r3c_fixed_workflow_runs_still_verify(fail, code, cap, expected_calls) -
     assert bundle.verification_report.issues == ()
 
 
+class OddIdPort(FakePort):
+    """Correlated observation IDs that the toolset rewrites or rejects when it records them."""
+
+    def __init__(self, ids) -> None:
+        super().__init__()
+        self.ids = ids
+
+    def edges(self) -> tuple:
+        return tuple(self.edge(ALERT_ID, observation_id) for observation_id in self.ids)
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [["a", " a"], ["a", " b"], ["x\x01", "y\x02"], ["x\x01", "a"], ["z" * 600, "a"]],
+    ids=["same-after-strip", "order-changes", "two-invalid", "invalid-and-valid", "too-long"],
+)
+def test_r3c_runs_over_irregular_observation_ids_still_verify(ids) -> None:
+    bundle = run_deterministic_investigation(OddIdPort(ids), _session(), ALERT_ID)
+    assert _sequence_issues(bundle.verification_report) == []
+    assert bundle.verification_report.passed
+
+
 def test_r3c_seed_not_found_still_verifies() -> None:
     bundle = run_deterministic_investigation(HaltingPort(), _session(), "no-such-alert")
     assert len(bundle.ledger.entries()) == 1
