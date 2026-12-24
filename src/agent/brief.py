@@ -26,7 +26,12 @@ CLAIMCHECK_SCHEMA = "eggia.claimcheck.v1"
 UNVERIFIED_NARRATIVE = "UNVERIFIED_NARRATIVE"
 
 _EXCLUSION_KEYS = ("missing_start_ts_excluded_count", "non_ns_start_ts_excluded_count")
-_TOKEN = re.compile(r"[0-9a-f]{64}|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|\b[0-9]+(?:\.[0-9]+)?\b")
+_TOKEN = re.compile(
+    r"[0-9a-f]{64}"
+    r"|(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+    r"|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}"  # IPv6, loosely
+    r"|\b[0-9]+(?:\.[0-9]+)?\b"
+)
 _FINALITY = (
     "confirmed attack",
     "benign",
@@ -42,13 +47,13 @@ def narrative_warnings(narrative: str, store: ObservationStore) -> List[str]:
     """Warnings only. This does not detect paraphrased overclaiming."""
     seen = "".join(o.content.decode("utf-8") for o in store.entries())
     known = set(_TOKEN.findall(seen))
-    warnings = [
+    lowered = narrative.lower()
+    warnings = [f"FINALITY_PHRASE:{phrase}" for phrase in _FINALITY if phrase in lowered]
+    warnings.extend(
         f"NOT_IN_ANY_VIEW:{token}"
         for token in dict.fromkeys(_TOKEN.findall(narrative))
         if token not in known
-    ]
-    lowered = narrative.lower()
-    warnings.extend(f"FINALITY_PHRASE:{phrase}" for phrase in _FINALITY if phrase in lowered)
+    )
     return warnings[:20]
 
 

@@ -55,6 +55,7 @@ class PolicyState:
     seed_alert_ref: str
     flow_details: int
     calls_left: int
+    retries_left: int = 0  # uncounted smaller-page repeats still available
 
 
 class Policy(Protocol):
@@ -131,6 +132,8 @@ class _Scripted:
         error = state.store.entries()[-1].result["error"]
         size_key = _PAGE_ARGUMENT.get(last.tool)
         if error is None or error["code"] != "RESULT_TOO_LARGE" or size_key is None:
+            return None
+        if state.retries_left <= 0 and state.calls_left <= 0:
             return None
         size = last.arguments.get(size_key, _PAGE_DEFAULT[last.tool])
         return CallStep(last.tool, {**last.arguments, size_key: max(1, size // 2)})

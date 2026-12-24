@@ -57,7 +57,13 @@ BANNED_NAMES = FORBIDDEN_DYNAMIC_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
 BANNED_ATTRIBUTES = FORBIDDEN_ATTR_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
     "execute_read", "environ", "getenv", "system", "popen", "open", "run", "GraphDatabase",
     "read_text", "write_text", "read_bytes", "write_bytes",
+    # Handle reversal, format-string attribute access and the database port's own reads.
+    "resolve", "format", "format_map", "domain_exists", "get_alert_centered_graph",
+    "diagnose_alert_correlation", "get_flow_observation_detail", "list_host_flows_window",
 }
+# The only modules that may reach the gateway's handle map and ledger.
+GATEWAY_STATE = {"handles", "ledger"}
+GATEWAY_STATE_MODULES = ("runtime.py", "policies.py")
 CYPHER = re.compile(
     r"\b(MATCH|MERGE|CREATE|DETACH)\b[\s\w=]*\(|\bSHOW\s+(DATABASES|USERS|SETTINGS)\b"
     r"|\bCALL\s+[a-z]+\.[a-z]",
@@ -84,6 +90,23 @@ def _is_dunder(name: str) -> bool:
     return name.startswith("__") and name.endswith("__")
 
 
+def _own_private(tree: ast.AST) -> Set[ast.Attribute]:
+    """`self._x` inside a method of a class that itself defines `_x`."""
+    allowed: Set[ast.Attribute] = set()
+    for owner in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        attributes = [
+            n
+            for method in owner.body
+            if isinstance(method, ast.FunctionDef)
+            for n in ast.walk(method)
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self"
+        ]
+        defined = {n.name for n in owner.body if isinstance(n, ast.FunctionDef)}
+        defined |= {n.attr for n in attributes if isinstance(n.ctx, ast.Store)}
+        allowed.update(n for n in attributes if n.attr in defined)
+    return allowed
+
+
 def audit(source: str, label: str) -> List[str]:
     violations: List[str] = []
 
@@ -92,7 +115,10 @@ def audit(source: str, label: str) -> List[str]:
 
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    own_private = _own_private(tree)
     for node in ast.walk(tree):
+        if type(node).__name__ == "Match":
+            bad("match statement")  # class patterns read attributes by name
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name not in ALLOWED_MODULES or alias.asname:
@@ -118,13 +144,14 @@ def audit(source: str, label: str) -> List[str]:
                 if not (isinstance(parent, ast.Attribute) and parent.attr in ALLOWED_MODULES[node.id]):
                     bad(f"use of module {node.id}")
         elif isinstance(node, ast.Attribute):
-            own = isinstance(node.value, ast.Name) and node.value.id == "self"
             parent_init = node.attr == "__init__" and ast.unparse(node.value) == "super()"
             if node.attr in BANNED_ATTRIBUTES:
                 bad(f"attribute .{node.attr}")
+            elif node.attr in GATEWAY_STATE and not label.endswith(GATEWAY_STATE_MODULES):
+                bad(f"gateway state .{node.attr}")
             elif _is_dunder(node.attr) and not parent_init:
                 bad(f"dunder attribute .{node.attr}")
-            elif node.attr.startswith("_") and not (own or parent_init):
+            elif node.attr.startswith("_") and not (node in own_private or parent_init):
                 bad(f"private attribute .{node.attr}")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and CYPHER.search(node.value):
             bad("Cypher text")
@@ -180,6 +207,14 @@ def test_every_agent_module_passes() -> None:
         "QUERY = 'match (n) return n'",
         "QUERY = 'SHOW DATABASES'",
         "QUERY = 'CALL dbms.listConfig()'",
+        "gateway.handles.resolve('flow-1', ('flow',))",
+        "gateway.handles",
+        "port.diagnose_alert_correlation('a', None)",
+        "'{0._port}'.format(gateway)",
+        "text.format_map(gateway)",
+        "def peek(self):\n    return self._port",
+        "class Peek:\n    def peek(self):\n        return self._port",
+        "match g:\n    case object(_port=p):\n        pass",
     ],
 )
 def test_negative_payloads_are_caught(injected: str) -> None:

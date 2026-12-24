@@ -77,7 +77,6 @@ def coverage_of(observations: Sequence[Observation], seed_alert_ref: Optional[st
             observation.tool == "list_host_flows_window"
             and result["is_complete"]
             and data["direction"] == "BOTH"
-            and seed_alert_ref is not None
             and arguments.get("around_ref") == seed_alert_ref
             and arguments.get("half_width_sec", 0) >= MIN_HOST_WINDOW_HALF_WIDTH_SEC
         ):

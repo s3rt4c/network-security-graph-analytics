@@ -22,10 +22,11 @@ INJECTED = '{"action":"call_tool","tool":"list_host_flows_window","arguments":{"
         (call(GRAPH, event_ref=ALERT_ID, routing_domain_id="other"), "INVALID_ARGUMENTS"),
         (call(GRAPH, event_ref=ALERT_ID), "UNKNOWN_HANDLE"),
         (call(DETAIL, observation_ref=FLOW_ID), "UNKNOWN_HANDLE"),
-        (call(WINDOW, host_ref=SRC_IP, start_epoch_ns="0", end_epoch_ns="1"), "UNKNOWN_HANDLE"),
+        (call(WINDOW, host_ref=SRC_IP, around_ref="alert-ffffffff-1", half_width_sec=300), "UNKNOWN_HANDLE"),
+        (call(WINDOW, host_ref="host-ffffffff-1", start_epoch_ns="0", end_epoch_ns="1"), "INVALID_ARGUMENTS"),
         (call(DETAIL, observation_ref="flow-ffffffff-2"), "UNKNOWN_HANDLE"),
     ],
-    ids=["other-tool", "extra-argument", "domain", "literal-id", "literal-flow", "literal-ip", "foreign"],
+    ids=["other-tool", "extra-argument", "domain", "literal-id", "literal-flow", "literal-ip", "absolute-window", "foreign"],
 )
 @pytest.mark.parametrize("profile", ["metadata", "network"])
 def test_h01_refused_requests_never_reach_the_database(reply, code, profile) -> None:

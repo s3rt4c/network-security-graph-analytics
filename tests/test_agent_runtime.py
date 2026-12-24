@@ -177,18 +177,32 @@ def test_a_model_that_repeats_itself_is_bounded_and_queries_once() -> None:
     assert model.requests[-1].submit_only and not model.requests[-3].submit_only
 
 
-def test_a_slow_model_hits_the_run_clock() -> None:
+def test_a_reply_after_the_model_timeout_is_not_accepted() -> None:
     now = [0.0]
 
     def slow(request):
-        now[0] += 400.0
-        return "not json"
+        now[0] += 121.0
+        return submit()
 
-    model = ScriptedModel([slow, slow, slow])
-    result = run(FakePort(), model=model, clock=lambda: now[0], policy="tool-using")
-    assert result.abort_reason == "RUN_TIMEOUT"
-    assert len(model.requests) == 2 and model.timeouts == [120.0, 120.0]
-    assert model.requests[1].submit_only is False
+    result = run(FakePort(), model=ScriptedModel([slow]), clock=lambda: now[0], policy="tool-using")
+    assert result.abort_reason == "MODEL_TIMEOUT" and result.brief["proposed_disposition"] is None
+
+
+def test_slow_model_turns_leave_a_full_timeout_for_the_submission() -> None:
+    now = [0.0]
+
+    def slow(request):
+        now[0] += 119.0
+        return submit() if request.submit_only else "not json"
+
+    model = ScriptedModel([slow] * 6)
+    result = run(
+        FakePort(), model=model, clock=lambda: now[0], policy="tool-using",
+        budgets=Budgets(run_wall_clock_sec=490.0),
+    )
+    assert result.abort_reason is None
+    assert [r.submit_only for r in model.requests] == [False, False, True]
+    assert model.timeouts[-1] == 120.0
 
 
 # -- budgets reserve a submit-only turn (S-04) -------------------------------
@@ -429,7 +443,9 @@ def test_s06_eviction_keeps_the_seed_alert_and_an_irreducible_view_is_not_shown(
     assert views[0]["alert"] == alert and views[1] is None
     size = len(json.dumps(alert, separators=(",", ":"))) + 12
     views, _ = select_views(observations, 8192, size)
-    assert views[0] == {"alert": alert} and set(views[1:]) == {None}
+    assert views[0]["alert"] == alert and set(views[1:]) == {None}
+    assert set(views[0]) == {"alert", "omitted_for_context"}
+    assert views[0]["omitted_for_context"]["correlations"] == 1
     with pytest.raises(ContextTooSmall):
         select_views(observations, 8192, 50)
 

@@ -42,12 +42,15 @@ def _omit(view: Dict[str, Any], name: str) -> bool:
     if not items:
         return False
     removed = items.pop()
-    view.setdefault("omitted_for_context", {})[name] = view.get("omitted_for_context", {}).get(name, 0) + 1
+    omitted = view.setdefault("omitted_for_context", {})
+    omitted[name] = omitted.get(name, 0) + 1
     if name == "correlations" and isinstance(view.get("flows"), list):
         kept = {edge.get("flow_ref") for edge in items}
         flow = removed.get("flow_ref")
-        if flow not in kept:
-            view["flows"] = [f for f in view["flows"] if f.get("ref") != flow]
+        remaining = [f for f in view["flows"] if flow in kept or f.get("ref") != flow]
+        if len(remaining) != len(view["flows"]):
+            omitted["flows"] = omitted.get("flows", 0) + len(view["flows"]) - len(remaining)
+            view["flows"] = remaining
     return True
 
 
@@ -67,7 +70,10 @@ def compact_view(data: Dict[str, Any], limit: int) -> Tuple[Dict[str, Any], bool
 
 
 def select_views(
-    observations: Sequence[Observation], view_bytes: int, context_bytes: int
+    observations: Sequence[Observation],
+    view_bytes: int,
+    context_bytes: int,
+    seed_call_ref: Optional[str] = None,
 ) -> Tuple[List[Optional[Dict[str, Any]]], bool]:
     """Return the data to show for each observation (None: index line only)."""
     views: List[Optional[Dict[str, Any]]] = []
@@ -81,7 +87,8 @@ def select_views(
             continue
         view, cut = compact_view(data, view_bytes)
         truncated = truncated or cut
-        if seed is None and observation.tool == TOOL_ALERT_GRAPH:
+        wanted = seed_call_ref is None or result["call_ref"] == seed_call_ref
+        if seed is None and wanted and observation.tool == TOOL_ALERT_GRAPH:
             seed = index
         elif _size(view) > view_bytes:
             view, truncated = None, True
@@ -98,6 +105,10 @@ def select_views(
         views[seed], truncated = {"alert": views[seed]["alert"]}, True
         if sum(map(_size, views)) > context_bytes:
             raise ContextTooSmall()
+        data = observations[seed].result["data"]
+        omitted = {name: len(item) for name, item in data.items() if isinstance(item, list) and item}
+        if omitted:
+            views[seed]["omitted_for_context"] = omitted
     return views, truncated
 
 
@@ -133,8 +144,9 @@ def build_context(
     view_bytes: int,
     context_bytes: int,
     rendering: str,
+    seed_call_ref: Optional[str] = None,
 ) -> ShownContext:
-    views, truncated = select_views(observations, view_bytes, context_bytes)
+    views, truncated = select_views(observations, view_bytes, context_bytes, seed_call_ref)
     lines: List[str] = []
     shown: Dict[str, Any] = {}
     for observation, view in zip(observations, views):
@@ -150,6 +162,8 @@ def build_context(
             "is_complete": result["is_complete"],
             "caveats": result["caveats"],
         }
+        if view != result["data"]:
+            header["caveats"] = [*result["caveats"], TRUNCATED_FOR_CONTEXT]
         if result["error"] is not None:
             code = result["error"]["code"]
             header["error"] = {"code": code, "message": ERROR_MESSAGES[code]}

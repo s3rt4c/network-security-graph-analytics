@@ -50,6 +50,14 @@ def test_identifying_fields_are_confirmed_but_are_not_evidence(run, path) -> Non
     assert checked[0].verdict == CONFIRMED and not checked[0].is_evidence
 
 
+def test_a_uid_is_an_identity_and_not_evidence() -> None:
+    store = ObservationStore()
+    result = fake_result({"flow": {"ref": "flow-0000000a-1", "zeek_uid": "C1"}})
+    store.add(GRAPH, {}, result)
+    checked = check_claims([field(result, "flow-0000000a-1", "zeek_uid", "C1")], store)
+    assert checked[0].verdict == CONFIRMED and not checked[0].is_evidence
+
+
 def test_absence_over_a_truncated_empty_list_is_unresolved() -> None:
     store = ObservationStore()
     result = fake_result({"correlations": [], "has_more": True})

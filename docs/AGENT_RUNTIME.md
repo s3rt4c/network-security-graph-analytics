@@ -51,7 +51,11 @@ causal, intent, attribution or benignness claim. The narrative is always `UNVERI
 
 Budgets cover tool calls, model turns, tokens, context size and wall-clock time, with one turn
 reserved for submitting. A page that is too large may be retried smaller, at most twice per run,
-without being charged.
+without being charged; only the page size may differ.
+
+Every policy reads under the same limits: 10 correlations, 10 alert links, 20 host flows and a
+300-second half-width around a returned record. A model that asks for more, or for an absolute time
+window, is refused before any query.
 
 ## What this does not claim
 
