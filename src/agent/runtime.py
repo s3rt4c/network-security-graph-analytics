@@ -9,6 +9,7 @@ is only ever called from this one thread of control.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -22,6 +23,7 @@ from src.agent.gates import GateInput, apply_gates, coverage_of
 from src.agent.models_mock import (
     BAD_RESPONSE,
     CONTEXT_EXCEEDED,
+    MAX_REPORTED_TOKENS,
     TIMEOUT,
     UNAVAILABLE,
     ModelAdapter,
@@ -102,8 +104,69 @@ SHARED_PAGE_LIMITS = {
 }
 # Room a later prompt needs beyond the newest view: its call header and one hypothesis.
 PROMPT_GROWTH_BYTES = 4096
-MAX_REPORTED_TOKENS = 10_000_000
 _MODEL_CODES = frozenset({TIMEOUT, UNAVAILABLE, CONTEXT_EXCEEDED, BAD_RESPONSE})
+
+_HYPOTHESIS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 40},
+        "statement": {"type": "string", "minLength": 1, "maxLength": 300},
+        "status": {"type": "string", "enum": ["OPEN", "SUPPORTED", "REFUTED", "INCONCLUSIVE"]},
+        "supporting": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "contradicting": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+        "missing_evidence": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+        "next_check": {"type": "string", "maxLength": 200},
+    },
+    "required": ["id", "statement", "status"],
+    "additionalProperties": False,
+}
+
+_SUBMIT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"const": "submit"},
+        "proposed_disposition": {
+            "type": "string",
+            "enum": [
+                "ESCALATE_HIGH_PRIORITY",
+                "INVESTIGATE_FURTHER",
+                "INSUFFICIENT_EVIDENCE",
+                "LOW_PRIORITY_REVIEW",
+            ],
+        },
+        "confidence": {"type": "integer", "minimum": 0, "maximum": 100},
+        "claims": {"type": "array", "maxItems": 20},
+        "hypotheses": {"type": "array", "items": _HYPOTHESIS_SCHEMA, "maxItems": 5},
+        "narrative": {"type": "string", "maxLength": 2000},
+    },
+    "required": [
+        "action",
+        "proposed_disposition",
+        "confidence",
+        "claims",
+        "hypotheses",
+        "narrative",
+    ],
+    "additionalProperties": False,
+}
+
+_CALL_TOOL_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"const": "call_tool"},
+        "tool": {"type": "string", "minLength": 1, "maxLength": 80},
+        "arguments": {"type": "object"},
+        "hypotheses": {"type": "array", "items": _HYPOTHESIS_SCHEMA, "maxItems": 1},
+    },
+    "required": ["action", "tool", "arguments"],
+    "additionalProperties": False,
+}
+
+_ACTION_SCHEMA: Dict[str, Any] = {"anyOf": [_CALL_TOOL_SCHEMA, _SUBMIT_SCHEMA]}
+
+
+def _action_schema(submit_only: bool) -> Dict[str, Any]:
+    return copy.deepcopy(_SUBMIT_SCHEMA if submit_only else _ACTION_SCHEMA)
 
 SYSTEM_PROMPT = (
     "You assist a security analyst with one network intrusion alert. Reply with exactly one "
@@ -158,7 +221,7 @@ class RuntimeRefused(Exception):
     """The run may not start. The message is fixed."""
 
 
-def _describe(model: Optional[ModelAdapter]) -> ModelInfo:
+def _describe(model: Optional[ModelAdapter], *, allow_loopback: bool = False) -> ModelInfo:
     """The adapter's own description, asked once. A failure carries no adapter text."""
     if model is not None:
         try:
@@ -167,21 +230,27 @@ def _describe(model: Optional[ModelAdapter]) -> ModelInfo:
                 model_id = info.model_id
                 locality = info.locality
                 context_tokens = info.context_tokens
+                structured_output = info.structured_output
+                allowed_locality = locality == "IN_PROCESS" or (
+                    locality == "LOOPBACK" and allow_loopback is True
+                )
                 if (
                     type(model_id) is str
                     and len(model_id) <= 200
                     and len(model_id.strip()) >= 1
                     and not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in model_id)
                     and type(locality) is str
-                    and locality == "IN_PROCESS"
+                    and allowed_locality
                     and type(context_tokens) is int
                     and 0 < context_tokens <= MAX_REPORTED_TOKENS
+                    and type(structured_output) is bool
                 ):
                     model_id.encode("utf-8")
-                    return ModelInfo(model_id, locality, context_tokens)
+                    return ModelInfo(model_id, locality, context_tokens, structured_output)
         except Exception:
             pass
-    # Phase 7C builds no loopback or remote adapter.
+    if allow_loopback is True:
+        raise RuntimeRefused("this policy needs an allowed local model adapter")
     raise RuntimeRefused("this policy needs an in-process model adapter")
 
 
@@ -200,6 +269,7 @@ class RunConfig:
     rendering: str = "graph"
     low_priority_permitted: bool = False
     budgets: Budgets = field(default_factory=Budgets)
+    allow_loopback_model: bool = False
 
 
 @dataclass(frozen=True)
@@ -233,7 +303,11 @@ class _Run:
         check_startup_gate(config.dataset_classification, config.profile)
         if config.rendering not in RENDERINGS:
             raise RuntimeRefused("unknown rendering")
-        self.info = _describe(model) if policy.uses_model else None
+        self.info = (
+            _describe(model, allow_loopback=config.allow_loopback_model)
+            if policy.uses_model
+            else None
+        )
         self.config = config
         self.budgets = config.budgets
         self.policy = policy
@@ -451,12 +525,51 @@ class _Run:
         lines.append(context.text)
         return "\n".join(lines)
 
+    def _normalize_model_error(self, error: ModelError) -> str:
+        try:
+            raw_code = error.code
+            return raw_code if type(raw_code) is str and raw_code in _MODEL_CODES else BAD_RESPONSE
+        except Exception:
+            return BAD_RESPONSE
+
+    def _count_input_tokens(
+        self,
+        user: str,
+        output_limit: int,
+        submit_only: bool,
+        turn_started: float,
+        chars_per_token: int,
+    ) -> int:
+        remaining_run = self._check_clock()
+        remaining_turn = self.budgets.model_timeout_sec - (self.clock() - turn_started)
+        count_timeout = min(remaining_turn, remaining_run)
+        if count_timeout <= 0:
+            raise _Abort(f"MODEL_{TIMEOUT}")
+        schema = _action_schema(submit_only) if self.info.structured_output else None
+        probe = ModelRequest(SYSTEM_PROMPT, user, output_limit, submit_only, response_schema=schema)
+        asked = self.clock()
+        try:
+            counted = self.model.count_tokens(probe, count_timeout)
+        except ModelError as error:
+            raise _Abort(f"MODEL_{self._normalize_model_error(error)}") from None
+        except Exception:
+            raise _Abort(f"MODEL_{BAD_RESPONSE}") from None
+        if self.clock() - asked > count_timeout:
+            raise _Abort(f"MODEL_{TIMEOUT}")
+        if counted is None:
+            return (len(SYSTEM_PROMPT) + len(user)) // chars_per_token + 1
+        if type(counted) is int and 0 < counted <= MAX_REPORTED_TOKENS:
+            return counted
+        raise _Abort(f"MODEL_{BAD_RESPONSE}")
+
     def _model_turn(self, forced_submit: bool) -> Optional[Submit]:
         budgets = self.budgets
         if self.model_turns >= budgets.model_turns:
             raise _Abort("TURN_BUDGET_EXHAUSTED")
+        turn_started = self.clock()
         remaining = self._check_clock()
         info = self.info
+        chars_per_token = 2 if info.locality == "LOOPBACK" else 4
         submit_only = (
             forced_submit
             or self.tool_calls >= budgets.tool_calls
@@ -464,26 +577,33 @@ class _Run:
             # A tool turn must leave one full model timeout for the submission.
             or remaining <= 2 * budgets.model_timeout_sec + TOOL_DEADLINE_SEC
         )
-        user = self._prompt(submit_only)
-        estimate = (len(SYSTEM_PROMPT) + len(user)) // 4 + 1
-        # A tool turn must leave room for a later submission over a prompt grown by one view.
-        grown = estimate + (budgets.view_bytes + PROMPT_GROWTH_BYTES) // 4
-        later = max(estimate, min(grown, budgets.input_context_tokens))
         tool_limit = budgets.submit_output_tokens if self.long_output else budgets.tool_turn_output_tokens
+        output_limit = budgets.submit_output_tokens if submit_only else tool_limit
+        user = self._prompt(submit_only)
+        estimate = self._count_input_tokens(user, output_limit, submit_only, turn_started, chars_per_token)
+        # A tool turn must leave room for a later submission over a prompt grown by one view.
+        grown = estimate + (budgets.view_bytes + PROMPT_GROWTH_BYTES) // chars_per_token
+        later = max(estimate, min(grown, budgets.input_context_tokens))
         reserve = estimate + later + tool_limit + budgets.submit_output_tokens
         if not submit_only and self.tokens + reserve > budgets.total_tokens:
             submit_only = True
+            output_limit = budgets.submit_output_tokens
             user = self._prompt(submit_only)
-            estimate = (len(SYSTEM_PROMPT) + len(user)) // 4 + 1
-        output_limit = budgets.submit_output_tokens if submit_only else tool_limit
+            estimate = self._count_input_tokens(user, output_limit, submit_only, turn_started, chars_per_token)
         if self.tokens + estimate + output_limit > budgets.total_tokens:
             raise _Abort("TOKEN_BUDGET_EXHAUSTED")
         if estimate > min(budgets.input_context_tokens, info.context_tokens - output_limit):
             raise _Abort("CONTEXT_TOO_SMALL")
 
+        remaining = self._check_clock()
+        remaining_turn = budgets.model_timeout_sec - (self.clock() - turn_started)
+        timeout = min(remaining_turn, remaining)
+        if timeout <= 0:
+            raise _Abort(f"MODEL_{TIMEOUT}")
+
         self.model_turns += 1
-        request = ModelRequest(SYSTEM_PROMPT, user, output_limit, submit_only)
-        timeout = min(budgets.model_timeout_sec, remaining)
+        schema = _action_schema(submit_only) if info.structured_output else None
+        request = ModelRequest(SYSTEM_PROMPT, user, output_limit, submit_only, response_schema=schema)
         asked = self.clock()
         try:
             response = self.model.complete(request, timeout)
@@ -501,21 +621,18 @@ class _Run:
             ):
                 raise ModelError(BAD_RESPONSE)
         except ModelError as error:
-            try:
-                raw_code = error.code
-                code = raw_code if type(raw_code) is str and raw_code in _MODEL_CODES else BAD_RESPONSE
-            except Exception:
-                code = BAD_RESPONSE
-            raise _Abort(f"MODEL_{code}") from None
+            raise _Abort(f"MODEL_{self._normalize_model_error(error)}") from None
         except Exception:
             raise _Abort(f"MODEL_{BAD_RESPONSE}") from None
         if self.clock() - asked > timeout:
             raise _Abort(f"MODEL_{TIMEOUT}")
-        reported = type(used_in) is int and type(used_out) is int and used_in >= 0 and used_out >= 0
-        if not reported:
-            used_in, used_out = estimate, len(raw_text) // 4 + 1
+        in_reported = type(used_in) is int and used_in >= 0
+        out_reported = type(used_out) is int and used_out >= 0
+        used_in_final = used_in if in_reported else estimate
+        used_out_final = used_out if out_reported else len(raw_text) // chars_per_token + 1
+        if not (in_reported and out_reported):
             self.tokens_estimated = True
-        self.tokens += used_in + used_out
+        self.tokens += used_in_final + used_out_final
         # A lone surrogate cannot be hashed or parsed.
         try:
             raw_text.encode("utf-8")
@@ -528,14 +645,14 @@ class _Run:
             submit_only=submit_only,
             prompt_sha256=self._digest(user),
             reply_sha256=None if text is None else self._digest(text),
-            input_tokens=used_in,
-            output_tokens=used_out,
+            input_tokens=used_in_final,
+            output_tokens=used_out_final,
         )
         try:
             if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
-            if reported and used_out > output_limit:
+            if out_reported and used_out > output_limit:
                 raise InvalidOutput("OUTPUT_TOO_LARGE")
             action = parse_action(raw_text)
         except InvalidOutput as invalid:

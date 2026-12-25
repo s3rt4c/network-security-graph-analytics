@@ -52,6 +52,12 @@ ALLOWED_IMPORTS: Dict[str, Set[str]] = {
     "src.investigation.ports": {"InvestigationReadPort"},
     "src.investigation.session": {"create_validated_session"},
 }
+# File-scoped ImportFrom allowlist: only `src/agent/loopback.py` may import HTTPConnection/HTTPException.
+FILE_SCOPED_IMPORTS: Dict[str, Dict[str, Set[str]]] = {
+    "src/agent/loopback.py": {
+        "http.client": {"HTTPConnection", "HTTPException"},
+    },
+}
 BANNED_NAMES = FORBIDDEN_DYNAMIC_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
     "open", "print", "input", "compile", "breakpoint", "setattr", "delattr", "locals",
 }
@@ -117,6 +123,7 @@ def audit(source: str, label: str) -> List[str]:
         violations.append(f"{label}: {message}")
 
     tree = ast.parse(source)
+    normalized_label = label.replace("\\", "/")
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     own_private = _own_private(tree)
     methods = {
@@ -144,7 +151,9 @@ def audit(source: str, label: str) -> List[str]:
             if module.startswith("src.agent."):
                 allowed = _definitions(module)
             else:
-                allowed = ALLOWED_IMPORTS.get(module, set())
+                allowed = ALLOWED_IMPORTS.get(module, set()) | FILE_SCOPED_IMPORTS.get(
+                    normalized_label, {}
+                ).get(module, set())
             for alias in node.names:
                 if node.level != 0 or alias.asname or alias.name not in allowed:
                     bad(f"import of {alias.name} from {module}")
@@ -189,7 +198,10 @@ def test_every_agent_module_passes() -> None:
         "import subprocess",
         "import urllib.request",
         "import uuid\nuuid.getnode()",
+        "import http.client",
         "from http import client",
+        "from http.client import HTTPConnection",
+        "from http.client import HTTPSConnection",
         "from pathlib import Path",
         "from dataclasses import sys",
         "from dataclasses import inspect",
@@ -240,3 +252,24 @@ def test_negative_payloads_are_caught(injected: str) -> None:
     source = (AGENT_DIR / "claims.py").read_text(encoding="utf-8") + "\n" + injected + "\n"
     baseline = audit((AGENT_DIR / "claims.py").read_text(encoding="utf-8"), "base")
     assert baseline == [] and audit(source, "mutated"), injected
+
+
+@pytest.mark.parametrize(
+    "injected",
+    [
+        "import http.client",
+        "from http import client",
+        "from http.client import HTTPSConnection",
+        "import socket",
+        "import urllib.request",
+        "import os",
+        "import math",
+        "import subprocess",
+    ],
+)
+def test_loopback_negative_payloads_are_caught(injected: str) -> None:
+    path = AGENT_DIR / "loopback.py"
+    label = "src/agent/loopback.py"
+    baseline_src = path.read_text(encoding="utf-8")
+    assert audit(baseline_src, label) == []
+    assert audit(baseline_src + "\n" + injected + "\n", label), injected

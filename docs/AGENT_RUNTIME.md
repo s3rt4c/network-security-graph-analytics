@@ -2,7 +2,9 @@
 
 A single runtime that investigates one Suricata alert over the four read-only tools and returns an
 **advisory** brief. A model may suggest; code decides what runs, checks every structured claim and
-sets the final disposition. **No real model is included or supported.**
+sets the final disposition. **No real model is included, downloaded, or selectable from the CLI.**
+An opt-in local loopback adapter (`src/agent/loopback.py`, Phase 7C M5a) exists for isolated
+mock-server testing only.
 
 ## Running it
 
@@ -69,44 +71,76 @@ window, is refused before any query.
 - Missing records are not proof that nothing happened.
 - Views are read in separate transactions, not from one snapshot.
 
+## Local loopback adapter (M5a, opt-in)
+
+`src/agent/loopback.py` provides a minimal, provider-neutral OpenAI-compatible HTTP chat adapter
+(`LoopbackChatAdapter`, `LoopbackConfig`) verified exclusively against an isolated stdlib mock
+HTTP server (`tests/loopback_mock_server.py`).
+
+- **Explicit opt-in locality (`LOOPBACK`):** `LoopbackChatAdapter.describe()` declares
+  `locality="LOOPBACK"` (never `"IN_PROCESS"`). `RunConfig.allow_loopback_model` defaults to
+  `False` and fails closed with `RuntimeRefused` before any network I/O. `"REMOTE"` and any other
+  locality are always refused even when `allow_loopback_model=True`. The command line
+  (`scripts/run_agent_investigation.py`) has **no** option to enable loopback or select a real model.
+- **Transport restrictions:** Connects only to exact literal `"127.0.0.1"` or `"::1"` via
+  `http.client.HTTPConnection` (the single file-scoped networking import in `src/agent/`). Zero DNS
+  resolution (`localhost`, `0.0.0.0`, remote IPs, and zone IDs are rejected), no proxies
+  (`HTTP_PROXY`/`HTTPS_PROXY` ignored), no redirects (`3xx` rejected), fixed headers only (no
+  `Authorization` or `Cookie`), and no retries inside the adapter.
+- **Bounds & error containment:** Enforces strict `max_request_bytes`, `max_response_bytes` (on
+  both `Content-Length` and streaming chunked reads), and connect + read + total per-turn
+  deadlines. Server status text, headers, host, port, URLs, and response bodies are never included
+  in `ModelError`, briefs, traces, or claimcheck reports.
+- **Token guard & structured output:** Supports optional `/tokenize` counting (`tokenize_path`)
+  under the same transport/deadline limits, falling back to a conservative 2 chars/token estimate
+  for `LOOPBACK` locality when `/tokenize` is absent or returns `404`/`405`/`501`. When
+  `structured_output=True`, the runtime supplies a fixed action JSON schema while still validating
+  every reply through `parse_action`. `disable_reasoning=True` sends
+  `chat_template_kwargs: {"enable_thinking": false}` and accounts for
+  `completion_tokens_details.reasoning_tokens` when reported.
+- **Not proof of local inference:** A loopback TCP address does **not** prove local inference. A
+  local server could proxy or forward requests remotely; the operator attests to the server.
+
 ## Entry gates before any real model
 
-Gates 1–3 must be closed and independently reviewed before a real model adapter is added against a
-fake local server. Gate 4 is split with owner approval: Gate 4a (paper assessment) precedes any model
-download, and Gate 4b (measured evaluation) precedes any use beyond the assessment itself. Each model
-download and subsequent phase remains subject to separate explicit owner authorization.
+Gates 1–3 were closed in H1 (`PR #49`, merge commit `9240b165013e86529892d8f67ecd1f94e826f668`,
+owner accepted `2026-12-25` for H1 only), unblocking M5a mock-server adapter work. Gate 4 is split
+with owner approval: Gate 4a (paper assessment) is complete and precedes any model download; Gate
+4b (measured evaluation / M5b) is deferred and requires separate explicit owner authorization
+before any model download or use beyond the assessment itself.
 
-1. **Returned window, host, direction, and payload identity checks (addressed in H1, pending independent H1 review and merge).**
-   `InvestigationToolset` now verifies returned payload type, identifier, routing domain, and (for
+1. **Returned window, host, direction, and payload identity checks (closed in H1, PR #49).**
+   `InvestigationToolset` verifies returned payload type, identifier, routing domain, and (for
    `list_host_flows_window`) `host_ip`, `host_endpoint.address`, `direction`, `window_start_epoch_ns`,
    and `window_end_epoch_ns`, failing closed with `INTEGRITY_ERROR` on mismatch. `DisclosureGateway`
    re-checks the same Tool 4 payload invariants as defense in depth without disclosing absolute
-   timestamps in `metadata`. A faulty port answering for another window, host, or direction now aborts
+   timestamps in `metadata`. A faulty port answering for another window, host, or direction aborts
    to `INSUFFICIENT_EVIDENCE` and cannot reach `LOW_PRIORITY_REVIEW` even when
    `low_priority_permitted=True` (the command line still cannot set that option).
-2. **Verifier and runtime wrong-alert checks (addressed in H1, pending independent H1 review and merge).**
-   - The 7A verifier (`DeterministicEvidenceVerifier` / `_follows_workflow_sequence`) now checks Tool 2
+2. **Verifier and runtime wrong-alert checks (closed in H1, PR #49).**
+   - The 7A verifier (`DeterministicEvidenceVerifier` / `_follows_workflow_sequence`) checks Tool 2
      alert identity (argument and OK payload), Tool 1 and Tool 3 payload identity/domain, and Tool 4
      host list (missing, extra, duplicate, wrong, or reordered hosts), direction, window bounds, returned
      payload identity, calls after a Tool 4 halt, and zero Tool 4 calls when the seed timestamp is `None`.
      The runtime does not use the 7A verifier.
-   - In the runtime (`src/agent/policies.py`), `evidence_claims` now filters out `diagnose_alert_correlation`
+   - In the runtime (`src/agent/policies.py`), `evidence_claims` filters out `diagnose_alert_correlation`
      and `get_alert_centered_graph` views whose alert handle does not match `state.seed_alert_ref`, as
      well as edges carrying a foreign `alert_ref`. Combined with `InvestigationToolset` identity checks,
      a faulty port returning another alert's diagnosis cannot raise `INSUFFICIENT_EVIDENCE` to
      `INVESTIGATE_FURTHER` under the placeholder `rule` policy.
-3. **Faulty adapter validation and containment (addressed in H1, pending independent H1 review and merge).**
+3. **Faulty adapter validation and containment (closed in H1, PR #49).**
    `_describe` and `_model_turn` in `src/agent/runtime.py` and `parse_action` in `src/agent/contracts.py`
-   now validate exact types (`ModelInfo`, `ModelResponse`, `str`, `int`), reject hostile subclasses,
+   validate exact types (`ModelInfo`, `ModelResponse`, `str`, `int`, `bool`), reject hostile subclasses,
    control characters, surrogates, and non-positive context limits, and contain malformed `ModelError`
    subclasses or raising properties so faulty adapters fail closed (`RuntimeRefused` at start or
    `MODEL_BAD_RESPONSE` / `INSUFFICIENT_EVIDENCE` mid-run) with no leaked adapter text.
 4. **Local-model hardware assessment (split into 4a and 4b with owner approval):**
-   - **4a (Stage A — paper-based hardware & model compatibility assessment):** Required before any
-     model download. All memory, quantization, and context figures in Stage A are unvalidated
-     hypotheses, not measured benchmarks.
-   - **4b (Stage B — measured hardware evaluation):** Required with an explicitly owner-authorized
-     local model and controlled synthetic workload before any use beyond the assessment itself.
+   - **4a (Stage A — paper-based hardware & model compatibility assessment, complete in H1):**
+     Precedes any model download. All memory, quantization, and context figures in Stage A are
+     unvalidated hypotheses, not measured benchmarks.
+   - **4b (Stage B — measured hardware evaluation, deferred):** Requires separate explicit owner
+     authorization with a controlled synthetic workload before any model download or use beyond the
+     assessment itself.
 
 ## Open items
 
@@ -114,5 +148,5 @@ download and subsequent phase remains subject to separate explicit owner authori
   reproduced. A longer read timeout is not a fix.
 - The one-shot policy may not see the whole evidence bundle within its context budget. This must be
   settled before the Phase 7D comparison.
-- Review variants (M4), real-model adapters (M5a/M5b), the public dataset study (DS), and the
+- M5b / Stage B real-model evaluation, review variants (M4), the public dataset study (DS), and the
   Phase 7D study are not authorized. The dataset compatibility study blocks prompt tuning and 7D.
