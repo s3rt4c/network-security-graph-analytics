@@ -71,7 +71,14 @@ class RawClient:
         return self._next_id
 
     def read(self, timeout: float = 90.0) -> dict:
-        line = self.stdout.get(timeout=timeout)
+        try:
+            line = self.stdout.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError(
+                f"no reply from the MCP server within {timeout}s; "
+                f"exit code {self.process.poll()} (None: still running); "
+                f"replies received {len(self.received)}; stderr:\n{self.stderr[-4000:]}"
+            ) from None
         message = json.loads(line)
         assert message["jsonrpc"] == "2.0"
         self.received.append(line.decode("utf-8"))
