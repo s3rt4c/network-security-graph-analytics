@@ -78,10 +78,13 @@ Each must be closed, and independently reviewed, before a real model adapter is 
    window would still count, so with `low_priority_permitted=True` such a run can reach
    `LOW_PRIORITY_REVIEW`. The command line cannot set that option. The same check is required before
    low priority is enabled anywhere.
-2. **The 7A verifier does not check which alert Tool 2 was called for, nor the hosts, time window or
-   halts of Tool 4.** The runtime does not use that verifier: it ignores a diagnosis of another alert
-   or a window of another host for coverage, and aborts on a halt. The gap concerns the deterministic
-   dossier workflow, and any reuse of the verifier.
+2. **Some returned data is not checked against what was asked.**
+   - The 7A verifier does not check which alert Tool 2 was called for. For Tool 4 it checks the window
+     arguments of each call and that each expected host was queried, but not the window or host in the
+     returned data, extra or wrong hosts, or calls made after a halt. The runtime does not use it.
+   - In the runtime, a diagnosis of another alert does not count for coverage, but its stored links
+     are still collected as claims. With the placeholder `rule` policy a faulty port can therefore
+     raise `INSUFFICIENT_EVIDENCE` to `INVESTIGATE_FURTHER`. Close this before the 7D rule is defined.
 3. **A faulty adapter can still crash a run instead of aborting it:** a malformed `ModelInfo`, a
    `ModelError` subclass without a code, or a reply text type that raises. Model text cannot do this.
 4. A local-model hardware assessment, before any model is downloaded or used.
