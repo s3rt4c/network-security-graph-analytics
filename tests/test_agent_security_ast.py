@@ -4,6 +4,7 @@ AST audit of `src/agent/` (`A-01`, threats T-07..T-09).
 The runtime gets no network, subprocess, file, environment, database driver, Cypher or
 write capability. It reaches telemetry only through the `DisclosureGateway`. Imports are
 allowed symbol by symbol, so a module cannot be reached through another module's names.
+This guards trusted code against accidents. It is not a sandbox.
 """
 
 from __future__ import annotations
@@ -64,6 +65,8 @@ BANNED_ATTRIBUTES = FORBIDDEN_ATTR_NAMES | FORBIDDEN_WRITE_IDENTIFIERS | {
 # The only modules that may reach the gateway's handle map and ledger.
 GATEWAY_STATE = {"handles", "ledger"}
 GATEWAY_STATE_MODULES = ("runtime.py", "policies.py")
+# Pydantic options that read another object's attributes by name.
+BANNED_KEYWORDS = {"from_attributes", "alias", "validation_alias", "serialization_alias"}
 CYPHER = re.compile(
     r"\b(MATCH|MERGE|CREATE|DETACH)\b[\s\w=]*\(|\bSHOW\s+(DATABASES|USERS|SETTINGS)\b"
     r"|\bCALL\s+[a-z]+\.[a-z]",
@@ -116,7 +119,20 @@ def audit(source: str, label: str) -> List[str]:
     tree = ast.parse(source)
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     own_private = _own_private(tree)
+    methods = {
+        owner.name: {n.name for n in owner.body if isinstance(n, ast.FunctionDef)}
+        for owner in ast.walk(tree)
+        if isinstance(owner, ast.ClassDef)
+    }
     for node in ast.walk(tree):
+        if isinstance(node, ast.keyword) and node.arg in BANNED_KEYWORDS:
+            bad(f"keyword {node.arg}")
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.attr in methods.get(node.value.id, ())
+        ):
+            bad(f"method {node.value.id}.{node.attr} called through its class")
         if type(node).__name__ == "Match":
             bad("match statement")  # class patterns read attributes by name
         if isinstance(node, ast.Import):
@@ -215,6 +231,9 @@ def test_every_agent_module_passes() -> None:
         "def peek(self):\n    return self._port",
         "class Peek:\n    def peek(self):\n        return self._port",
         "match g:\n    case object(_port=p):\n        pass",
+        "class Peek:\n    def __init__(self):\n        self._port = 1\n    def peek(self):\n        return self._port\nPeek.peek(gateway)",
+        "ConfigDict(from_attributes=True)",
+        "Field(validation_alias='_port')",
     ],
 )
 def test_negative_payloads_are_caught(injected: str) -> None:

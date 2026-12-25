@@ -645,3 +645,100 @@ def test_the_prompt_keeps_the_seed_whatever_the_order() -> None:
     state.budgets = Budgets(context_bytes=size(alert) + 40)
     state._prompt(True)
     assert state.shown[state.seed_call_ref]["alert"] == alert
+
+
+# -- acceptance review (N-1, N-2, N-5) ----------------------------------------
+
+
+@pytest.mark.parametrize("truncate_first", [False, True])
+def test_every_token_budget_keeps_a_submit_turn(truncate_first) -> None:
+    def busy(request):
+        if request.submit_only:
+            return submit()
+        return ModelResponse(window()(request), len(request.user) // 4, request.max_output_tokens)
+
+    first = [ModelResponse("{", finish_reason="length")] if truncate_first else []
+    for total in range(9_000, 40_001, 500):
+        model = ScriptedModel(first + [busy] * 12)
+        result = run(
+            FakePort(flow_count=20), model=model, policy="tool-using", profile="network",
+            budgets=Budgets(total_tokens=total),
+        )
+        assert result.abort_reason != "TOKEN_BUDGET_EXHAUSTED" or not model.requests, total
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["\ud800", '{"action":"submit","narrative":"\ud800"}'],
+    ids=["bare", "inside-json"],
+)
+def test_a_lone_surrogate_is_repaired_like_any_bad_reply(reply) -> None:
+    model = ScriptedModel([reply, submit()])
+    result = run(FakePort(), model=model, policy="tool-using")
+    assert result.abort_reason is None and "PREVIOUS NOT_JSON" in model.requests[1].user
+
+
+def test_an_unhashable_adapter_code_aborts() -> None:
+    result = run(FakePort(), model=ScriptedModel([ModelError([])]), policy="tool-using")
+    assert result.abort_reason == "MODEL_BAD_RESPONSE"
+
+
+@pytest.mark.parametrize("described", [RuntimeError("SECRET"), None, "IN_PROCESS"])
+def test_an_adapter_that_cannot_describe_itself_is_refused(described) -> None:
+    class Broken(ScriptedModel):
+        def describe(self):
+            if isinstance(described, Exception):
+                raise described
+            return described
+
+    with pytest.raises(RuntimeRefused) as refused:
+        run(FakePort(), model=Broken([submit()]), policy="tool-using")
+    assert "SECRET" not in str(refused.value)
+
+
+def test_every_brief_says_the_views_are_not_one_snapshot() -> None:
+    assert "NON_SNAPSHOT_MULTI_TRANSACTION" in run(FakePort(), policy="scripted").brief["caveats"]
+
+
+def test_the_oldest_view_is_evicted_first() -> None:
+    store = ObservationStore()
+    store.add(GRAPH, {}, fake_result({"alert": {"ref": "a"}}))
+    for number in (2, 3):
+        data = {"blob": str(number) * 100}
+        store.add(DIAGNOSE, {}, fake_result(data, tool=DIAGNOSE, call_ref=f"n:call-00{number}"))
+    views, _ = select_views(store.entries(), 8192, 150)
+    assert views[1] is None and views[2] is not None
+
+
+def test_a_reply_is_timed_against_the_time_that_was_left() -> None:
+    now = [0.0]
+
+    def slow(request):
+        now[0] += 60.0
+        return submit()
+
+    result = run(
+        FakePort(), model=ScriptedModel([slow]), clock=lambda: now[0], policy="tool-using",
+        budgets=Budgets(run_wall_clock_sec=50.0),
+    )
+    assert result.abort_reason == "MODEL_TIMEOUT"
+
+
+@pytest.mark.parametrize(("elapsed", "calls"), [(464.0, 5), (470.0, 1)])
+def test_gathering_leaves_a_tool_deadline_before_the_model(elapsed, calls) -> None:
+    now = [0.0]
+
+    class Slow(FakePort):
+        def get_alert_centered_graph(self, *args, **kwargs):
+            now[0] = elapsed
+            return super().get_alert_centered_graph(*args, **kwargs)
+
+    result = run(Slow(), model=ScriptedModel([submit()]), clock=lambda: now[0], policy="one-shot")
+    assert result.brief["run"]["tool_calls"] == calls
+
+
+def test_database_reads_are_bounded() -> None:
+    port = FakePort()
+    run(port, policy="scripted")
+    session = port.sessions[0]
+    assert (session.read_query_timeout_sec, session.max_persisted_edges) == (10.0, 10)

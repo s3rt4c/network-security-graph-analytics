@@ -6,12 +6,16 @@ import ast
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 import pytest
 
 from scripts import run_agent_investigation as cli
+from src.agent.budget import Budgets
 from src.agent.policies import POLICY_NAMES
+from src.agent.runtime import RunConfig
 from tests.mcp_fakes import ALERT_ID, DOMAIN, FakePort
 
 BASE = ["--routing-domain-id", DOMAIN, "--event-id", ALERT_ID]
@@ -149,3 +153,110 @@ def test_the_cli_has_one_write_point_and_only_the_port_factory() -> None:
                 os_uses.append(node.attr)
     assert opens == ["x"]
     assert os_uses == ["path"]
+
+
+def captured_config(monkeypatch, argv) -> object:
+    seen = []
+    real = cli.run_investigation
+
+    def spy(port, config, policy, model):
+        seen.append(config)
+        return real(port, config, policy, model)
+
+    monkeypatch.setattr(cli, "run_investigation", spy)
+    assert cli.main(argv) == 0
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    ("extra", "profile", "rendering"),
+    [([], "metadata", "graph"), (["--disclosure-profile", "network", "--rendering", "flat"], "network", "flat")],
+    ids=["defaults", "chosen"],
+)
+def test_the_run_gets_exactly_the_operators_configuration(opened, capsys, monkeypatch, extra, profile, rendering) -> None:
+    config = captured_config(monkeypatch, [*SYNTHETIC, *extra])
+    assert config == RunConfig(
+        routing_domain_id=DOMAIN,
+        seed_event_id=ALERT_ID,
+        dataset_classification="SYNTHETIC",
+        profile=profile,
+        rendering=rendering,
+        low_priority_permitted=False,
+        budgets=Budgets(),
+    )
+
+
+def test_stdout_carries_the_brief_and_never_the_handle_map(opened, capsys, outside) -> None:
+    assert cli.main([*SYNTHETIC, "--handle-map-file", str(outside / "map.json")]) == 0
+    text = capsys.readouterr().out
+    assert set(json.loads(text)) == {"brief", "claimcheck", "content_sha256"}
+    assert ALERT_ID not in text
+
+
+def test_library_records_never_reach_stderr() -> None:
+    program = (
+        "import logging, warnings\n"
+        "from scripts.run_agent_investigation import main\n"
+        "main(['--routing-domain-id', 'd', '--event-id', 'e'])\n"
+        "logging.getLogger('neo4j.notifications').warning('MATCH secret')\n"
+        "warnings.warn('secret warning')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", program], cwd=cli.REPO_ROOT, capture_output=True, timeout=120, check=True
+    )
+    assert done.stderr == b""
+
+
+def test_a_link_into_the_repository_is_resolved_before_the_check(opened, capsys, outside, monkeypatch) -> None:
+    # A stand-in repository, so no link ever points at the real one.
+    target = outside / "repo" / "docs"
+    target.mkdir(parents=True)
+    monkeypatch.setattr(cli, "REPO_ROOT", outside / "repo")
+    link = outside / "link"
+    if sys.platform == "win32":
+        import _winapi  # a junction needs no privilege, unlike a symbolic link
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    try:
+        assert cli.main([*SYNTHETIC, "--handle-map-file", str(link / "map.json")]) == 2
+        assert opened == [] and list(target.iterdir()) == []
+    finally:
+        link.rmdir() if sys.platform == "win32" else link.unlink()
+
+
+@pytest.mark.parametrize("target", [str(cli.REPO_ROOT) + ":stream.txt", "stream"])
+def test_a_stream_name_is_refused(opened, capsys, outside, target) -> None:
+    path = str(outside / "a.json") + ":b" if target == "stream" else target
+    assert cli.main([*SYNTHETIC, "--handle-map-file", path]) == 2
+    assert opened == []
+
+
+@pytest.mark.parametrize("option", ["--trace-dir", "--handle-map-file"])
+def test_a_missing_directory_is_refused_before_the_database(opened, capsys, outside, option) -> None:
+    missing = outside / "no-such" / ("x" if option == "--handle-map-file" else "")
+    assert cli.main([*SYNTHETIC, option, str(missing)]) == 2
+    assert opened == []
+
+
+def test_a_trace_file_with_other_contents_is_not_reported_as_this_run(opened, capsys, outside) -> None:
+    arguments = [*SYNTHETIC, "--trace-dir", str(outside)]
+    assert cli.main(arguments) == 0
+    name = json.loads(capsys.readouterr().out)["trace_file"]
+    (outside / name).write_text("partial", encoding="utf-8")
+    assert cli.main(arguments) == 2
+    output = json.loads(capsys.readouterr().out)
+    assert output["error_code"] == "OUTPUT_WRITE_FAILED" and "trace_file" not in output
+    assert output["brief"]["final_disposition"] == "INVESTIGATE_FURTHER"
+
+
+def test_an_aborted_run_exits_with_one(monkeypatch, capsys) -> None:
+    @contextmanager
+    def empty_port():
+        yield FakePort()
+
+    monkeypatch.setattr(cli, "open_investigation_read_port", empty_port)
+    arguments = [*SYNTHETIC]
+    arguments[arguments.index(ALERT_ID)] = "no-such-alert"
+    assert cli.main(arguments) == 1

@@ -60,6 +60,9 @@ def _refuse(code: str, message: str) -> int:
 def _inside_repository(path: Path) -> bool:
     """Compare real directories, so case, links and short names cannot hide the repository."""
     resolved = path.resolve()
+    # A colon past the drive names an NTFS stream, which can hang off the repository itself.
+    if any(":" in part for part in resolved.parts[1:]):
+        return True
     return any(p.exists() and os.path.samefile(p, REPO_ROOT) for p in (resolved, *resolved.parents))
 
 
@@ -145,14 +148,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if trace_dir is not None:
             path = trace_dir / f"trace-{result.content_sha256}.jsonl"
-            # The name is the content digest, so an existing file already holds this trace.
+            # The name is the content digest; an existing file must hold exactly this trace.
+            text = _trace_text(result)
             if not path.exists():
-                _write_new(path, _trace_text(result))
+                _write_new(path, text)
+            elif path.read_text(encoding="utf-8") != text:
+                raise OSError()
             output["trace_file"] = path.name
         if handle_map is not None:
             _write_new(handle_map, json.dumps(result.handle_map, indent=2, sort_keys=True) + "\n")
-    except OSError:
-        return _refuse("INVALID_INPUT", "Failed to write an output file.")
+    except (OSError, UnicodeError):
+        # The run is finished: keep its brief.
+        failed = {"status": "ERROR", "error_code": "OUTPUT_WRITE_FAILED"}
+        _emit({**output, **failed, "error_message": "Failed to write an output file."})
+        return 2
     _emit(output)
     return 0 if result.abort_reason is None else 1
 

@@ -26,6 +26,7 @@ from src.agent.models_mock import (
     UNAVAILABLE,
     ModelAdapter,
     ModelError,
+    ModelInfo,
     ModelRequest,
     ModelResponse,
 )
@@ -156,6 +157,20 @@ class RuntimeRefused(Exception):
     """The run may not start. The message is fixed."""
 
 
+def _describe(model: Optional[ModelAdapter]) -> ModelInfo:
+    """The adapter's own description, asked once. A failure carries no adapter text."""
+    info = None
+    if model is not None:
+        try:
+            info = model.describe()
+        except Exception:
+            info = None
+    # Phase 7C builds no loopback or remote adapter.
+    if not isinstance(info, ModelInfo) or info.locality != "IN_PROCESS":
+        raise RuntimeRefused("this policy needs an in-process model adapter")
+    return info
+
+
 class _Abort(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -204,10 +219,7 @@ class _Run:
         check_startup_gate(config.dataset_classification, config.profile)
         if config.rendering not in RENDERINGS:
             raise RuntimeRefused("unknown rendering")
-        if policy.uses_model:
-            # Phase 7C builds no loopback or remote adapter.
-            if model is None or model.describe().locality != "IN_PROCESS":
-                raise RuntimeRefused("this policy needs an in-process model adapter")
+        self.info = _describe(model) if policy.uses_model else None
         self.config = config
         self.budgets = config.budgets
         self.policy = policy
@@ -250,7 +262,7 @@ class _Run:
             "config",
             config_sha256=canonical_sha256({**asdict(config), "policy": policy.name}),
             system_prompt_sha256=canonical_sha256(SYSTEM_PROMPT),
-            model=None if self.model is None else self.model.describe().model_id,
+            model=None if self.info is None else self.info.model_id,
         )
 
     # -- trace ---------------------------------------------------------------
@@ -430,7 +442,7 @@ class _Run:
         if self.model_turns >= budgets.model_turns:
             raise _Abort("TURN_BUDGET_EXHAUSTED")
         remaining = self._check_clock()
-        info = self.model.describe()
+        info = self.info
         submit_only = (
             forced_submit
             or self.tool_calls >= budgets.tool_calls
@@ -443,13 +455,13 @@ class _Run:
         # A tool turn must leave room for a later submission over a prompt grown by one view.
         grown = estimate + (budgets.view_bytes + PROMPT_GROWTH_BYTES) // 4
         later = max(estimate, min(grown, budgets.input_context_tokens))
-        reserve = estimate + later + budgets.tool_turn_output_tokens + budgets.submit_output_tokens
+        tool_limit = budgets.submit_output_tokens if self.long_output else budgets.tool_turn_output_tokens
+        reserve = estimate + later + tool_limit + budgets.submit_output_tokens
         if not submit_only and self.tokens + reserve > budgets.total_tokens:
             submit_only = True
             user = self._prompt(submit_only)
             estimate = (len(SYSTEM_PROMPT) + len(user)) // 4 + 1
-        full = submit_only or self.long_output
-        output_limit = budgets.submit_output_tokens if full else budgets.tool_turn_output_tokens
+        output_limit = budgets.submit_output_tokens if submit_only else tool_limit
         if self.tokens + estimate + output_limit > budgets.total_tokens:
             raise _Abort("TOKEN_BUDGET_EXHAUSTED")
         if estimate > min(budgets.input_context_tokens, info.context_tokens - output_limit):
@@ -464,7 +476,8 @@ class _Run:
             if not isinstance(response, ModelResponse) or not isinstance(response.text, str):
                 raise ModelError(BAD_RESPONSE)
         except ModelError as error:
-            code = error.code if error.code in _MODEL_CODES else BAD_RESPONSE
+            known = isinstance(error.code, str) and error.code in _MODEL_CODES
+            code = error.code if known else BAD_RESPONSE
             raise _Abort(f"MODEL_{code}") from None
         except Exception:
             raise _Abort(f"MODEL_{BAD_RESPONSE}") from None
@@ -476,12 +489,18 @@ class _Run:
             used_in, used_out = estimate, len(response.text) // 4 + 1
             self.tokens_estimated = True
         self.tokens += used_in + used_out
+        # A lone surrogate cannot be hashed or parsed.
+        try:
+            response.text.encode("utf-8")
+            text: Optional[str] = response.text
+        except UnicodeEncodeError:
+            text = None
         self._note(
             "model",
             turn=self.model_turns,
             submit_only=submit_only,
             prompt_sha256=self._digest(user),
-            reply_sha256=self._digest(response.text),
+            reply_sha256=None if text is None else self._digest(text),
             input_tokens=used_in,
             output_tokens=used_out,
         )
@@ -575,7 +594,7 @@ class _Run:
             reasons=list(gate.reasons),
             abort=abort,
         )
-        info = None if self.model is None else self.model.describe()
+        info = self.info
         brief = build_brief(
             store=self.store,
             claims=claims,
