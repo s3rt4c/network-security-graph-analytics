@@ -190,6 +190,28 @@ class LoopbackConfig:
             raise ValueError(_INVALID_CONFIG_MSG)
 
 
+class _ClockValueError(Exception):
+    """Wraps a ValueError from an injected clock so HTTP-parsing handlers never mask it."""
+
+    def __init__(self, original: ValueError) -> None:
+        super().__init__()
+        self.original = original
+
+
+def _read_clock_raw(clock: Callable[[], float]) -> float:
+    now = clock()
+    if not _is_finite_number(now):
+        raise ValueError("clock must return a finite number")
+    return float(now)
+
+
+def _read_clock_guarded(clock: Callable[[], float]) -> float:
+    try:
+        return _read_clock_raw(clock)
+    except ValueError as exc:
+        raise _ClockValueError(exc) from None
+
+
 class _DeadlineReader:
     """Pure-Python buffered socket reader enforcing an absolute monotonic deadline on every recv."""
 
@@ -208,12 +230,12 @@ class _DeadlineReader:
         self._closed = False
 
     def _recv_more(self, size: int = _READ_CHUNK_BYTES) -> bytes:
-        remaining = self._deadline - self._clock()
+        remaining = self._deadline - _read_clock_guarded(self._clock)
         if remaining <= 0:
             raise TimeoutError()
         self._sock.settimeout(remaining)
         data = self._sock.recv(size)
-        if self._deadline - self._clock() <= 0:
+        if self._deadline - _read_clock_guarded(self._clock) <= 0:
             raise TimeoutError()
         return data
 
@@ -303,7 +325,7 @@ class _DeadlineSocket:
         self._closed = False
 
     def _apply(self) -> None:
-        remaining = self._deadline - self._clock()
+        remaining = self._deadline - _read_clock_guarded(self._clock)
         if remaining <= 0:
             raise TimeoutError()
         self._sock.settimeout(remaining)
@@ -328,13 +350,13 @@ class _DeadlineSocket:
             if n <= 0:
                 raise OSError("socket connection broken")
             sent += n
-            if self._deadline - self._clock() <= 0:
+            if self._deadline - _read_clock_guarded(self._clock) <= 0:
                 raise TimeoutError()
 
     def send(self, data: Any, *args: Any) -> Any:
         self._apply()
         n = self._sock.send(data, *args)
-        if self._deadline - self._clock() <= 0:
+        if self._deadline - _read_clock_guarded(self._clock) <= 0:
             raise TimeoutError()
         return n
 
@@ -370,7 +392,7 @@ class LoopbackChatAdapter:
         )
 
     def _remaining(self, deadline: float) -> float:
-        remaining = deadline - self._clock()
+        remaining = deadline - _read_clock_raw(self._clock)
         if remaining <= 0:
             raise ModelError(TIMEOUT)
         return remaining
@@ -392,7 +414,9 @@ class LoopbackChatAdapter:
         if len(body) > self._config.max_request_bytes:
             raise ModelError(CONTEXT_EXCEEDED)
 
-        deadline = self._clock() + timeout_sec
+        deadline = _read_clock_raw(self._clock) + timeout_sec
+        if not _is_finite_number(deadline):
+            raise ValueError("clock deadline must be finite")
         remaining = self._remaining(deadline)
         conn = HTTPConnection(
             self._config.host,
@@ -412,7 +436,12 @@ class LoopbackChatAdapter:
             remaining = self._remaining(deadline)
             if raw_sock is not None:
                 raw_sock.settimeout(remaining)
-            response = conn.getresponse()
+            try:
+                response = conn.getresponse()
+            except _ClockValueError as exc:
+                raise exc.original from None
+            except ValueError:
+                raise ModelError(BAD_RESPONSE) from None
             self._remaining(deadline)
             status = response.status
             if status not in read_statuses:
@@ -443,7 +472,12 @@ class LoopbackChatAdapter:
                 if raw_sock is not None:
                     raw_sock.settimeout(remaining)
                 to_read = min(_READ_CHUNK_BYTES, max_bytes - len(buf) + 1)
-                chunk = response.read1(to_read)
+                try:
+                    chunk = response.read1(to_read)
+                except _ClockValueError as exc:
+                    raise exc.original from None
+                except ValueError:
+                    raise ModelError(BAD_RESPONSE) from None
                 if not chunk:
                     self._remaining(deadline)
                     break
@@ -453,11 +487,13 @@ class LoopbackChatAdapter:
             if expected_length is not None and len(buf) != expected_length:
                 raise ModelError(BAD_RESPONSE)
             return status, bytes(buf)
+        except _ClockValueError as exc:
+            raise exc.original from None
         except ModelError:
             raise
         except TimeoutError:
             raise ModelError(TIMEOUT) from None
-        except (HTTPException, ValueError):
+        except HTTPException:
             raise ModelError(BAD_RESPONSE) from None
         except OSError:
             raise ModelError(UNAVAILABLE) from None
