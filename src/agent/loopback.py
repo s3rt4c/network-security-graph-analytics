@@ -457,7 +457,7 @@ class LoopbackChatAdapter:
             raise
         except TimeoutError:
             raise ModelError(TIMEOUT) from None
-        except HTTPException:
+        except (HTTPException, ValueError):
             raise ModelError(BAD_RESPONSE) from None
         except OSError:
             raise ModelError(UNAVAILABLE) from None
