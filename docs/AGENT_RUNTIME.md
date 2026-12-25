@@ -69,13 +69,28 @@ window, is refused before any query.
 - Missing records are not proof that nothing happened.
 - Views are read in separate transactions, not from one snapshot.
 
+## Entry gates before any real model
+
+Each must be closed, and independently reviewed, before a real model adapter is added.
+
+1. **Coverage does not check the time window that was returned.** It takes the window's seed record
+   and half-width from the arguments of the call. A faulty database port that answered for another
+   window would still count, so with `low_priority_permitted=True` such a run can reach
+   `LOW_PRIORITY_REVIEW`. The command line cannot set that option. The same check is required before
+   low priority is enabled anywhere.
+2. **The 7A verifier does not check which alert Tool 2 was called for, nor the hosts, time window or
+   halts of Tool 4.** The runtime does not use that verifier: it ignores a diagnosis of another alert
+   or a window of another host for coverage, and aborts on a halt. The gap concerns the deterministic
+   dossier workflow, and any reuse of the verifier.
+3. **A faulty adapter can still crash a run instead of aborting it:** a malformed `ModelInfo`, a
+   `ModelError` subclass without a code, or a reply text type that raises. Model text cannot do this.
+4. A local-model hardware assessment, before any model is downloaded or used.
+
 ## Open items
 
-- The 7A verifier does not check which alert Tool 2 was called for, nor the hosts or halts of Tool 4.
-- Coverage takes the window's seed and half-width from the stored call arguments, because the returned
-  data does not name them.
 - An MCP protocol test has failed intermittently. The root cause is unresolved and it has not been
   reproduced. A longer read timeout is not a fix.
-- Review variants, real-model adapters and the Phase 7D study are not authorized. A local-model
-  assessment is required before any real model is used; the dataset study (F-07) blocks prompt tuning
-  and 7D.
+- The one-shot policy may not see the whole evidence bundle within its context budget. This must be
+  settled before the Phase 7D comparison.
+- Review variants, real-model adapters and the Phase 7D study are not authorized. The dataset
+  compatibility study blocks prompt tuning and 7D.
