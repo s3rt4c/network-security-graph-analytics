@@ -742,3 +742,297 @@ def test_database_reads_are_bounded() -> None:
     run(port, policy="scripted")
     session = port.sessions[0]
     assert (session.read_query_timeout_sec, session.max_persisted_edges) == (10.0, 10)
+
+
+# -- Phase 7C H1-1: Returned window/host/direction consistency ----------------
+
+
+@pytest.mark.parametrize("profile", ["metadata", "network"])
+@pytest.mark.parametrize(
+    "fault",
+    ["window_start", "window_end", "host_ip", "host_endpoint", "direction"],
+)
+def test_h1_1_faulty_window_port_cannot_reach_low_priority(profile: str, fault: str) -> None:
+    from src.investigation.models import FlowDirection
+
+    class FaultyWindowPort(FakePort):
+        def list_host_flows_window(self, host_ip, start_epoch_ns, end_epoch_ns, session, *, direction, limit=50):
+            payload = super().list_host_flows_window(
+                host_ip, start_epoch_ns, end_epoch_ns, session, direction=direction, limit=limit
+            )
+            if fault == "window_start":
+                return payload.model_copy(update={"window_start_epoch_ns": str(start_epoch_ns + 1)})
+            if fault == "window_end":
+                return payload.model_copy(update={"window_end_epoch_ns": str(end_epoch_ns + 1)})
+            if fault == "host_ip":
+                return payload.model_copy(update={"host_ip": "10.20.30.99"})
+            if fault == "host_endpoint":
+                ep = payload.host_endpoint.model_copy(update={"address": "10.20.30.99"})
+                return payload.model_copy(update={"host_endpoint": ep})
+            return payload.model_copy(update={"direction": FlowDirection.OUTBOUND})
+
+    result = run(
+        FaultyWindowPort(),
+        model=ScriptedModel(low_priority_replies()),
+        policy="tool-using",
+        profile=profile,
+        low_priority_permitted=True,
+    )
+    assert result.abort_reason == "INTEGRITY_ERROR"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+def test_h1_1_metadata_profile_still_omits_absolute_window_timestamps() -> None:
+    result = run(
+        FakePort(),
+        model=ScriptedModel(low_priority_replies()),
+        policy="tool-using",
+        profile="metadata",
+        low_priority_permitted=True,
+    )
+    assert result.abort_reason is None
+    window_views = [o.result["data"] for o in result.store.entries() if o.tool == WINDOW]
+    assert window_views
+    for view in window_views:
+        assert "window_start_epoch_ns" not in view
+        assert "window_end_epoch_ns" not in view
+
+
+# -- Phase 7C H1-2: Wrong-alert diagnosis link filtering ----------------------
+
+
+def test_h1_2_foreign_alert_diagnosis_links_excluded_from_claims_and_rule_triage() -> None:
+    store = ObservationStore()
+    seed_ref = "alert-0000000a-1"
+    other_ref = "alert-0000000a-2"
+    store.add(
+        GRAPH,
+        {},
+        fake_result({"alert": {"ref": seed_ref, "severity": 3, "protocol": "TCP"}, "correlations": []}),
+    )
+    store.add(
+        DIAGNOSE,
+        {},
+        fake_result(
+            {
+                "alert_ref": other_ref,
+                "persisted_correlations": [
+                    {"ref": "edge-0000000a-1", "alert_ref": other_ref, "flow_ref": "flow-0000000a-1"}
+                ],
+            },
+            tool=DIAGNOSE,
+            call_ref="0000000a:call-002",
+        ),
+    )
+    store.add(
+        GRAPH,
+        {},
+        fake_result(
+            {
+                "alert": {"ref": other_ref, "severity": 1},
+                "correlations": [{"ref": "edge-0000000a-2", "alert_ref": other_ref}],
+            },
+            tool=GRAPH,
+            call_ref="0000000a:call-003",
+        ),
+    )
+    store.add(
+        DETAIL,
+        {},
+        fake_result(
+            {"correlations": [{"ref": "edge-0000000a-3", "alert_ref": other_ref}]},
+            tool=DETAIL,
+            call_ref="0000000a:call-004",
+        ),
+    )
+    state = PolicyState(None, store, seed_ref, 6, 0, 0)
+    claims = evidence_claims(state)
+    assert not any(c["type"] == "link" for c in claims)
+    policy = make_policy("rule")
+    step = policy._finish(state)
+    assert step.submission.proposed_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+def test_h1_2_end_to_end_faulty_diagnosis_port_stays_insufficient_evidence() -> None:
+    class ForeignDiagnosisPort(FakePort):
+        def diagnose_alert_correlation(self, event_id, session):
+            payload = super().diagnose_alert_correlation(event_id, session)
+            return payload.model_copy(
+                update={
+                    "event_id": LINKED_ALERT_ID,
+                    "persisted_correlations": (self.edge(LINKED_ALERT_ID, FLOW_ID),),
+                }
+            )
+
+    result = run(ForeignDiagnosisPort(edge_count=0, overrides={"severity": 3}), policy="rule")
+    assert result.abort_reason == "INTEGRITY_ERROR"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+# -- Phase 7C H1-4: Faulty model adapter resilience ---------------------------
+
+
+class _ExplodingStr(str):
+    def __len__(self):
+        raise RuntimeError("SECRET-len-boom")
+
+    def encode(self, *args, **kwargs):
+        raise RuntimeError("SECRET-encode-boom")
+
+    def replace(self, *args, **kwargs):
+        raise RuntimeError("SECRET-replace-boom")
+
+    def strip(self, *args, **kwargs):
+        raise RuntimeError("SECRET-strip-boom")
+
+
+def test_h1_4_malformed_model_info_is_refused_without_leaking_text() -> None:
+    from src.agent.models_mock import ModelInfo
+
+    class BadInfoSubclass(ModelInfo):
+        def __init__(self):
+            pass
+
+        @property
+        def model_id(self):
+            raise RuntimeError("SECRET-prop-boom")
+
+    bad_infos = [
+        ModelInfo("", "IN_PROCESS", 8192),
+        ModelInfo("   ", "IN_PROCESS", 8192),
+        ModelInfo("a" * 201, "IN_PROCESS", 8192),
+        ModelInfo(123, "IN_PROCESS", 8192),  # type: ignore[arg-type]
+        ModelInfo(_ExplodingStr("SECRET-id"), "IN_PROCESS", 8192),
+        ModelInfo("bad\ud800id", "IN_PROCESS", 8192),
+        ModelInfo("bad\x00id", "IN_PROCESS", 8192),
+        ModelInfo("bad\x7fid", "IN_PROCESS", 8192),
+        ModelInfo("ok", _ExplodingStr("IN_PROCESS"), 8192),
+        ModelInfo("ok", "REMOTE", 8192),
+        ModelInfo("ok", "IN_PROCESS", "8192"),  # type: ignore[arg-type]
+        ModelInfo("ok", "IN_PROCESS", None),  # type: ignore[arg-type]
+        ModelInfo("ok", "IN_PROCESS", True),
+        ModelInfo("ok", "IN_PROCESS", 0),
+        ModelInfo("ok", "IN_PROCESS", -5),
+        BadInfoSubclass(),
+    ]
+    for bad in bad_infos:
+        class BrokenDescribe(ScriptedModel):
+            def describe(self):
+                return bad
+
+        with pytest.raises(RuntimeRefused) as exc_info:
+            run(FakePort(), model=BrokenDescribe([submit()]), policy="tool-using")
+        assert "SECRET" not in str(exc_info.value)
+
+
+def test_h1_4_hostile_model_error_subclasses_abort_cleanly() -> None:
+    class MissingCodeError(ModelError):
+        def __init__(self):
+            Exception.__init__(self, "SECRET-missing-code")
+
+    class RaisingCodeError(ModelError):
+        def __init__(self):
+            Exception.__init__(self, "SECRET-raising-code")
+
+        @property
+        def code(self):
+            raise RuntimeError("SECRET-code-prop")
+
+    hostile_errors = [
+        MissingCodeError(),
+        RaisingCodeError(),
+        ModelError(_ExplodingStr("TIMEOUT")),
+        RuntimeError("SECRET-arbitrary-adapter-error"),
+    ]
+    for err in hostile_errors:
+        result = run(FakePort(), model=ScriptedModel([err]), policy="tool-using")
+        assert result.abort_reason == "MODEL_BAD_RESPONSE"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+        assert "SECRET" not in json.dumps([result.brief, result.trace, result.claimcheck])
+
+
+def test_h1_4_hostile_model_response_objects_abort_cleanly() -> None:
+    class BadResponseSubclass(ModelResponse):
+        def __init__(self):
+            pass
+
+        @property
+        def text(self):
+            raise RuntimeError("SECRET-text-prop")
+
+    bad_responses = [
+        ModelResponse(_ExplodingStr(submit())),
+        ModelResponse(submit(), finish_reason=_ExplodingStr("stop")),
+        ModelResponse(submit(), finish_reason=None),  # type: ignore[arg-type]
+        ModelResponse(submit(), finish_reason=123),  # type: ignore[arg-type]
+        BadResponseSubclass(),
+    ]
+    for bad in bad_responses:
+        class ReturningBad(ScriptedModel):
+            def complete(self, request, timeout_sec):
+                return bad
+
+        result = run(FakePort(), model=ReturningBad([]), policy="tool-using")
+        assert result.abort_reason == "MODEL_BAD_RESPONSE"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+        assert "SECRET" not in json.dumps([result.brief, result.trace, result.claimcheck])
+
+
+def test_h1_4_parse_action_rejects_str_subclass_without_invoking_methods() -> None:
+    from src.agent.contracts import InvalidOutput, parse_action
+
+    with pytest.raises(InvalidOutput) as exc_info:
+        parse_action(_ExplodingStr(submit()))
+    assert exc_info.value.code == "OUTPUT_TOO_LARGE"
+
+
+def test_h1_4_invalid_model_output_and_timeout_aborts_still_hold() -> None:
+    # Exhaust repair budget -> INVALID_MODEL_OUTPUT
+    bad_model = ScriptedModel(["not json", "still not json", "still not json"])
+    res_invalid = run(FakePort(), model=bad_model, policy="tool-using")
+    assert res_invalid.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert res_invalid.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+    # Model timeout overrun -> MODEL_TIMEOUT
+    now = [0.0]
+
+    def overrun(request):
+        now[0] += 100.0
+        return submit()
+
+    res_timeout = run(
+        FakePort(),
+        model=ScriptedModel([overrun]),
+        clock=lambda: now[0],
+        policy="tool-using",
+        budgets=Budgets(model_timeout_sec=10.0),
+    )
+    assert res_timeout.abort_reason == "MODEL_TIMEOUT"
+    assert res_timeout.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    ("in_tokens", "out_tokens"),
+    [
+        pytest.param(10**5000, 10, id="huge-input-tokens"),
+        pytest.param(10, 10**5000, id="huge-output-tokens"),
+    ],
+)
+def test_h1_f04_huge_reported_token_counts_abort_cleanly(in_tokens: int, out_tokens: int) -> None:
+    model = ScriptedModel([ModelResponse(submit(), input_tokens=in_tokens, output_tokens=out_tokens)])
+    result = run(FakePort(), model=model, policy="tool-using")
+    assert result.abort_reason == "MODEL_BAD_RESPONSE"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    # Brief and trace must remain JSON-serializable without ValueError.
+    assert json.dumps([result.brief, result.trace, result.claimcheck])
+
+
+def test_h1_f04_huge_model_info_context_tokens_is_refused() -> None:
+    from src.agent.models_mock import ModelInfo
+
+    class HugeContextModel(ScriptedModel):
+        def describe(self):
+            return ModelInfo("huge", "IN_PROCESS", 10**5000)
+
+    with pytest.raises(RuntimeRefused):
+        run(FakePort(), model=HugeContextModel([submit()]), policy="tool-using")

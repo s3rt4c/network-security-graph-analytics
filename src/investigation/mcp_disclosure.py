@@ -734,13 +734,24 @@ class DisclosureGateway:
             start, end = max(0, anchor_ns - half), anchor_ns + half
         else:
             start, end = int(args["start_epoch_ns"]), int(args["end_epoch_ns"])
-        return (
-            self._toolset().list_host_flows_window(
-                host_ip,
-                start,
-                end,
-                direction=FlowDirection[args["direction"]],
-                limit=args["limit"],
-            ),
-            anchor_ns,
+        requested_direction = FlowDirection[args["direction"]]
+        envelope = self._toolset().list_host_flows_window(
+            host_ip,
+            start,
+            end,
+            direction=requested_direction,
+            limit=args["limit"],
         )
+        if envelope.status == "OK" and isinstance(envelope.payload, HostFlowsWindowPayload):
+            canonical_host = _address(host_ip.strip())
+            payload = envelope.payload
+            if (
+                canonical_host is None
+                or payload.host_ip != canonical_host
+                or payload.host_endpoint.address != canonical_host
+                or payload.direction != requested_direction
+                or payload.window_start_epoch_ns != str(start)
+                or payload.window_end_epoch_ns != str(end)
+            ):
+                raise _Refused("INTEGRITY_ERROR")
+        return envelope, anchor_ns

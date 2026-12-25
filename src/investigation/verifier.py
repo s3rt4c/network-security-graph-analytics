@@ -33,7 +33,7 @@ from pydantic import ValidationError
 
 from src.investigation.errors import InvestigationErrorCode, InvestigationInputError
 from src.investigation.ledger import InvestigationLedger
-from src.investigation.tools import validate_non_empty_id
+from src.investigation.tools import _validate_canonical_ip, validate_non_empty_id
 from src.investigation.models import (
     DOSSIER_SCHEMA_VERSION,
     FIELD_PATH_PATTERN,
@@ -43,6 +43,9 @@ from src.investigation.models import (
     AlertCorrelationDiagnosticPayload,
     DeterministicDossier,
     DossierToolCallSummary,
+    FlowDirection,
+    FlowObservationDetailPayload,
+    HostFlowsWindowPayload,
     InvestigationCaveat,
     ToolEnvelope,
     VerificationIssue,
@@ -197,7 +200,7 @@ def _derive_workflow_expectations_from_ledger(
                     seed_alert_ts_ns = int(ts_ns_str)
                     # R2-02: Require one Tool 4 call per distinct host IP for completeness.
                     expected_hosts = {
-                        ip
+                        _recorded_ip(ip)
                         for ip in (t1_entry.payload.alert.src_ip, t1_entry.payload.alert.dst_ip)
                         if isinstance(ip, str) and ip.strip()
                     }
@@ -232,12 +235,22 @@ def _recorded_id(raw: str) -> str:
         return "<invalid>"
 
 
-def _follows_workflow_sequence(entries: Tuple[ToolEnvelope, ...], max_flow_details: int) -> bool:
-    """R3-01 and R3-02: seed call first and once, stage order, and the Tool 3 rules.
+def _recorded_ip(raw: str) -> str:
+    """The form in which the toolset records a host_ip argument in the ledger."""
+    try:
+        return _validate_canonical_ip(raw)
+    except InvestigationInputError:
+        return "<invalid>"
 
-    Not a full replay of the workflow: the Tool 2 alert, the Tool 4 hosts and a halt
-    during Tool 4 are not checked here.
-    """
+
+def _follows_workflow_sequence(
+    entries: Tuple[ToolEnvelope, ...],
+    max_flow_details: int,
+    *,
+    target_domain: str,
+    window_half_width_sec: int,
+) -> bool:
+    """Verify fixed workflow call order, arguments, halt rules, and returned payload identity."""
     order = (
         "get_alert_centered_graph",
         "diagnose_alert_correlation",
@@ -249,21 +262,108 @@ def _follows_workflow_sequence(entries: Tuple[ToolEnvelope, ...], max_flow_detai
         return False
 
     seed = entries[0]
-    if seed.status != "OK" or not isinstance(seed.payload, AlertCenteredGraphPayload):
+    seed_arg_id = seed.arguments.get("event_id")
+    if seed.status != "OK":
         return len(entries) == 1
-    if any(entry.tool_name == order[1] and _is_halt(entry) for entry in entries):
+    if not isinstance(seed.payload, AlertCenteredGraphPayload):
+        return False
+    if (
+        seed.payload.alert.event_id != seed_arg_id
+        or seed.payload.alert.routing_domain_id != target_domain
+    ):
+        return False
+
+    if len(entries) == 1:
+        return False
+    if ranks.count(1) != 1:
+        return False
+    t2 = entries[1]
+    if t2.arguments.get("event_id") != seed_arg_id:
+        return False
+    if t2.status == "OK" and (
+        not isinstance(t2.payload, AlertCorrelationDiagnosticPayload)
+        or t2.payload.event_id != seed_arg_id
+        or t2.payload.routing_domain_id != target_domain
+    ):
+        return False
+    if _is_halt(t2):
         return len(entries) == 2
 
     details = [entry for entry in entries if entry.tool_name == order[2]]
+    for entry in details:
+        if entry.status == "OK" and (
+            not isinstance(entry.payload, FlowObservationDetailPayload)
+            or entry.payload.flow.observation_id != entry.arguments.get("observation_id")
+            or entry.payload.flow.routing_domain_id != target_domain
+        ):
+            return False
     # Same order as the workflow: de-duplicate and sort the stored IDs, then record them.
     raw_ids = sorted({edge.observation_id for edge in seed.payload.correlations})
     expected = [_recorded_id(raw) for raw in raw_ids[:max_flow_details]]
     called = [entry.arguments.get("observation_id") for entry in details]
     halts = [index for index, entry in enumerate(details) if _is_halt(entry)]
-    if not halts:
-        return called == expected
-    windows = any(entry.tool_name == order[3] for entry in entries)
-    return halts == [len(details) - 1] and called == expected[: len(called)] and not windows
+    t4_entries = [entry for entry in entries if entry.tool_name == order[3]]
+    if halts:
+        return halts == [len(details) - 1] and called == expected[: len(called)] and not t4_entries
+    if called != expected:
+        return False
+
+    ts_ns_str = seed.payload.alert.timestamp_epoch_ns
+    if ts_ns_str is None:
+        return len(t4_entries) == 0
+
+    expected_hosts = [
+        _recorded_ip(ip)
+        for ip in sorted(
+            {
+                ip
+                for ip in (seed.payload.alert.src_ip, seed.payload.alert.dst_ip)
+                if isinstance(ip, str) and ip.strip()
+            }
+        )
+    ]
+    called_hosts = [entry.arguments.get("host_ip") for entry in t4_entries]
+    t4_halts = [index for index, entry in enumerate(t4_entries) if _is_halt(entry)]
+    if not t4_halts:
+        if called_hosts != expected_hosts:
+            return False
+    elif t4_halts != [len(t4_entries) - 1] or called_hosts != expected_hosts[: len(t4_entries)]:
+        return False
+
+    half_ns = window_half_width_sec * 1_000_000_000
+    expected_start_str = str(max(0, int(ts_ns_str) - half_ns))
+    expected_end_str = str(int(ts_ns_str) + half_ns)
+    for entry in t4_entries:
+        if entry.arguments.get("host_ip") == "<invalid>":
+            if (
+                entry.status != "ERROR"
+                or entry.error_code != InvestigationErrorCode.INVALID_INPUT
+                or entry.arguments.get("direction") != "<invalid>"
+                or entry.arguments.get("start_epoch_ns") != "<invalid>"
+                or entry.arguments.get("end_epoch_ns") != "<invalid>"
+            ):
+                return False
+            continue
+        if (
+            entry.arguments.get("direction") != FlowDirection.BOTH.value
+            or entry.arguments.get("start_epoch_ns") != expected_start_str
+            or entry.arguments.get("end_epoch_ns") != expected_end_str
+        ):
+            return False
+        if entry.status == "OK" and (
+            not isinstance(entry.payload, HostFlowsWindowPayload)
+            or entry.payload.host_ip != entry.arguments.get("host_ip")
+            or entry.payload.host_endpoint.address != entry.arguments.get("host_ip")
+            or entry.payload.host_endpoint.routing_domain_id != target_domain
+            or entry.payload.direction != FlowDirection.BOTH
+            or entry.payload.window_start_epoch_ns != expected_start_str
+            or entry.payload.window_start_epoch_ns != entry.arguments.get("start_epoch_ns")
+            or entry.payload.window_end_epoch_ns != expected_end_str
+            or entry.payload.window_end_epoch_ns != entry.arguments.get("end_epoch_ns")
+        ):
+            return False
+
+    return True
 
 
 class DeterministicEvidenceVerifier:
@@ -455,6 +555,14 @@ class DeterministicEvidenceVerifier:
                 if entry.tool_name != "list_host_flows_window":
                     continue
                 if (
+                    entry.arguments.get("host_ip") == "<invalid>"
+                    and entry.status == "ERROR"
+                    and entry.error_code == InvestigationErrorCode.INVALID_INPUT
+                    and entry.arguments.get("start_epoch_ns") == "<invalid>"
+                    and entry.arguments.get("end_epoch_ns") == "<invalid>"
+                ):
+                    continue
+                if (
                     entry.arguments.get("start_epoch_ns") != expected_start_str
                     or entry.arguments.get("end_epoch_ns") != expected_end_str
                 ):
@@ -499,7 +607,17 @@ class DeterministicEvidenceVerifier:
             if expected_max_flow_details is None
             else expected_max_flow_details
         )
-        if not _follows_workflow_sequence(entries, sequence_cap):
+        effective_window_half_width_sec = (
+            validated_dossier.window_half_width_sec
+            if expected_window_half_width_sec is None
+            else expected_window_half_width_sec
+        )
+        if not _follows_workflow_sequence(
+            entries,
+            sequence_cap,
+            target_domain=target_domain,
+            window_half_width_sec=effective_window_half_width_sec,
+        ):
             issues.append(
                 VerificationIssue(
                     code=VerificationIssueCode.TOOL_CALLS_MISMATCH,

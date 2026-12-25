@@ -558,21 +558,108 @@ def test_formatted_values_with_trailing_text_are_dropped(profile: str, suffix: s
 
 @pytest.mark.parametrize("profile", ["metadata", "network"])
 def test_hostile_identifiers_and_addresses_never_leave(profile: str) -> None:
+    hostile_alert_id = f"{CANARY}_event_id"
+    hostile_flow_id = f"{CANARY}_observation_id"
     overrides = {
-        "event_id": f"{CANARY}_event_id",
-        "observation_id": f"{CANARY}_observation_id",
+        "event_id": hostile_alert_id,
+        "observation_id": hostile_flow_id,
         "src_ip": f"{CANARY}_src_ip",
         "dst_ip": "10.0.0.1\n",
         "definition_id": f"{CANARY}_definition_id",
     }
-    gateway, _ = make_gateway(profile, hostile=True, overrides=overrides)
+
+    class NonHexPort(FakePort):
+        def get_alert_centered_graph(self, event_id, session, *, max_correlations=25):
+            if event_id == hostile_alert_id:
+                return super().get_alert_centered_graph(ALERT_ID, session, max_correlations=max_correlations)
+            return None
+
+        def get_flow_observation_detail(self, observation_id, session, *, max_alert_links=25):
+            if observation_id == hostile_flow_id:
+                return super().get_flow_observation_detail(FLOW_ID, session, max_alert_links=max_alert_links)
+            return None
+
+    port = NonHexPort(hostile=True, overrides=overrides)
+    session = create_validated_session(port, DOMAIN)
+    gateway = d.DisclosureGateway(port, session, profile=profile, max_calls=20)
     results = [
-        call(gateway, TOOL_ALERT_GRAPH, {"event_ref": ALERT_ID}),
-        call(gateway, TOOL_FLOW_DETAIL, {"observation_ref": FLOW_ID}),
+        call(gateway, TOOL_ALERT_GRAPH, {"event_ref": hostile_alert_id}),
+        call(gateway, TOOL_FLOW_DETAIL, {"observation_ref": hostile_flow_id}),
     ]
     text = dump(results)
     assert [r["status"] for r in results] == ["OK", "OK"]
     assert CANARY not in text and "10.0.0.1\\n" not in text and DOMAIN not in text
+
+
+@pytest.mark.parametrize("profile", ["metadata", "network"])
+@pytest.mark.parametrize(
+    "fault",
+    ["window_start", "window_end", "host_ip", "host_endpoint", "direction"],
+)
+def test_h1_1_disclosure_gateway_rejects_mismatched_host_window_payload(
+    monkeypatch, profile: str, fault: str
+) -> None:
+    from src.investigation.models import FlowDirection
+
+    gateway, port = make_gateway(profile)
+    seed = call(gateway, TOOL_ALERT_GRAPH, {"event_ref": ALERT_ID})
+    assert seed["status"] == "OK"
+    alert_ref = seed["data"]["alert"]["ref"]
+    host_ref = seed["data"]["alert"]["src_host_ref"]
+
+    # Bypass InvestigationToolset check to verify DisclosureGateway._call_core defense-in-depth.
+    real_toolset = gateway._toolset
+
+    def patched_toolset():
+        ts = real_toolset()
+        real_list = ts.list_host_flows_window
+
+        def fake_list(host_ip, start_ns, end_ns, *, direction=FlowDirection.BOTH, limit=None):
+            env = real_list(host_ip, start_ns, end_ns, direction=direction, limit=limit)
+            payload = env.payload
+            if fault == "window_start":
+                mutated = payload.model_copy(update={"window_start_epoch_ns": str(start_ns + 1)})
+            elif fault == "window_end":
+                mutated = payload.model_copy(update={"window_end_epoch_ns": str(end_ns + 1)})
+            elif fault == "host_ip":
+                mutated = payload.model_copy(update={"host_ip": "10.20.30.99"})
+            elif fault == "host_endpoint":
+                ep = payload.host_endpoint.model_copy(update={"address": "10.20.30.99"})
+                mutated = payload.model_copy(update={"host_endpoint": ep})
+            else:
+                mutated = payload.model_copy(update={"direction": FlowDirection.OUTBOUND})
+            return env.model_copy(update={"payload": mutated})
+
+        ts.list_host_flows_window = fake_list
+        return ts
+
+    monkeypatch.setattr(gateway, "_toolset", patched_toolset)
+    res = call(
+        gateway,
+        TOOL_HOST_WINDOW,
+        {"host_ref": host_ref, "around_ref": alert_ref, "half_width_sec": 300},
+    )
+    assert res["status"] == "ERROR"
+    assert res["error"]["code"] == "INTEGRITY_ERROR"
+    assert res["data"] is None
+
+
+def test_h1_r2_literal_host_ref_with_whitespace_succeeds_in_network_profile() -> None:
+    gateway, _ = make_gateway("network")
+    res = call(
+        gateway,
+        TOOL_HOST_WINDOW,
+        {
+            "host_ref": f"  {DST_IP}  ",
+            "start_epoch_ns": "5",
+            "end_epoch_ns": "9",
+            "direction": "BOTH",
+            "limit": 2,
+        },
+    )
+    assert res["status"] == "OK"
+    assert res["error"] is None
+    assert res["data"]["host"]["ip"] == DST_IP
 
 
 def test_every_argument_reaches_the_core() -> None:

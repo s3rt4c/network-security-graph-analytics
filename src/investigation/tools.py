@@ -27,6 +27,7 @@ from src.investigation.errors import (
     InvestigationError,
     InvestigationErrorCode,
     InvestigationInputError,
+    InvestigationIntegrityError,
     normalize_error_code,
 )
 from src.investigation.ledger import InvestigationLedger
@@ -411,6 +412,12 @@ class InvestigationToolset:
                 max_correlations=bounded_max,
             )
             self._session.require_remaining_deadline_sec()
+            if payload is not None and (
+                not isinstance(payload, AlertCenteredGraphPayload)
+                or payload.alert.event_id != cleaned_id
+                or payload.alert.routing_domain_id != self._session.routing_domain_id
+            ):
+                raise InvestigationIntegrityError()
         except (InvestigationDeadlineExceededError, InvestigationError, Exception) as exc:
             return self._record_error(
                 call_id=call_id,
@@ -459,6 +466,12 @@ class InvestigationToolset:
             self._session.require_remaining_deadline_sec()
             payload = self._port.diagnose_alert_correlation(cleaned_id, self._session)
             self._session.require_remaining_deadline_sec()
+            if payload is not None and (
+                not isinstance(payload, AlertCorrelationDiagnosticPayload)
+                or payload.event_id != cleaned_id
+                or payload.routing_domain_id != self._session.routing_domain_id
+            ):
+                raise InvestigationIntegrityError()
         except (InvestigationError, Exception) as exc:
             return self._record_error(
                 call_id=call_id,
@@ -514,6 +527,12 @@ class InvestigationToolset:
                 max_alert_links=bounded_max,
             )
             self._session.require_remaining_deadline_sec()
+            if payload is not None and (
+                not isinstance(payload, FlowObservationDetailPayload)
+                or payload.flow.observation_id != cleaned_id
+                or payload.flow.routing_domain_id != self._session.routing_domain_id
+            ):
+                raise InvestigationIntegrityError()
         except (InvestigationError, Exception) as exc:
             return self._record_error(
                 call_id=call_id,
@@ -592,6 +611,16 @@ class InvestigationToolset:
                 limit=bounded_limit,
             )
             self._session.require_remaining_deadline_sec()
+            if payload is not None and (
+                not isinstance(payload, HostFlowsWindowPayload)
+                or payload.host_ip != canon_ip
+                or payload.host_endpoint.address != canon_ip
+                or payload.host_endpoint.routing_domain_id != self._session.routing_domain_id
+                or payload.direction != direction
+                or payload.window_start_epoch_ns != str(start_ns)
+                or payload.window_end_epoch_ns != str(end_ns)
+            ):
+                raise InvestigationIntegrityError()
         except (InvestigationError, Exception) as exc:
             return self._record_error(
                 call_id=call_id,

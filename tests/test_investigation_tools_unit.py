@@ -312,14 +312,14 @@ def test_tool4_window_caveat_null_counts_and_invalid_bounds() -> None:
     tools = InvestigationToolset(port, session, ledger)
 
     # Host with zero excluded timestamps still ALWAYS emits WINDOW_START_TIME_ONLY_LONG_FLOWS_EXCLUDED (R-04).
-    env_clean = tools.list_host_flows_window("10.0.0.5", 100, 200)
+    env_clean = tools.list_host_flows_window("10.0.0.5", 1795299810000000000, 1795300410000000000)
     assert env_clean.status == "OK"
     assert env_clean.is_complete is True
     assert InvestigationCaveat.WINDOW_START_TIME_ONLY_LONG_FLOWS_EXCLUDED in env_clean.caveats
     assert InvestigationCaveat.NULL_OR_NON_NS_TIMESTAMPS_EXCLUDED not in env_clean.caveats
 
     # Host with missing/non-ns excluded timestamps sets is_complete=False + NULL_OR_NON_NS_TIMESTAMPS_EXCLUDED.
-    env_excl = tools.list_host_flows_window("10.0.0.20", 100, 200)
+    env_excl = tools.list_host_flows_window("10.0.0.20", 1795299810000000000, 1795300410000000000)
     assert env_excl.status == "OK"
     assert env_excl.is_complete is False
     assert InvestigationCaveat.WINDOW_START_TIME_ONLY_LONG_FLOWS_EXCLUDED in env_excl.caveats
@@ -329,6 +329,76 @@ def test_tool4_window_caveat_null_counts_and_invalid_bounds() -> None:
     env_bad_win = tools.list_host_flows_window("10.0.0.5", 0, 90000 * 1_000_000_000)
     assert env_bad_win.status == "ERROR"
     assert env_bad_win.error_code == InvestigationErrorCode.INVALID_INPUT
+
+    # H1-1: Faulty port returning a different window fails closed with INTEGRITY_ERROR.
+    env_wrong_win = tools.list_host_flows_window("10.0.0.5", 100, 200)
+    assert env_wrong_win.status == "ERROR"
+    assert env_wrong_win.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+    assert env_wrong_win.is_complete is False
+    assert env_wrong_win.payload is None
+
+
+def test_h1_1_toolset_payload_identity_and_domain_mismatch_fail_closed() -> None:
+    port = _FakeInvestigationPort()
+    session = create_validated_session(port, "corp")
+    _seed_standard_fixture(port, session)
+    ledger = InvestigationLedger("corp")
+    tools = InvestigationToolset(port, session, ledger)
+
+    # Tool 1: wrong event_id and wrong routing_domain_id
+    base_alert_payload = port.alerts[("corp", "evt-corp-1")]
+    port.alerts[("corp", "evt-wrong-id")] = base_alert_payload
+    e1_id = tools.get_alert_centered_graph("evt-wrong-id")
+    assert e1_id.status == "ERROR" and e1_id.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+    assert e1_id.payload is None and e1_id.is_complete is False
+
+    wrong_domain_alert = base_alert_payload.alert.model_copy(update={"routing_domain_id": "branch"})
+    port.alerts[("corp", "evt-corp-1")] = base_alert_payload.model_copy(update={"alert": wrong_domain_alert})
+    e1_dom = tools.get_alert_centered_graph("evt-corp-1")
+    assert e1_dom.status == "ERROR" and e1_dom.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+
+    # Tool 2: wrong event_id and wrong routing_domain_id
+    base_diag = port.diagnostics[("corp", "evt-corp-1")]
+    port.diagnostics[("corp", "evt-wrong-id")] = base_diag
+    e2_id = tools.diagnose_alert_correlation("evt-wrong-id")
+    assert e2_id.status == "ERROR" and e2_id.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+
+    port.diagnostics[("corp", "evt-corp-1")] = base_diag.model_copy(update={"routing_domain_id": "branch"})
+    e2_dom = tools.diagnose_alert_correlation("evt-corp-1")
+    assert e2_dom.status == "ERROR" and e2_dom.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+
+    # Tool 3: wrong observation_id and wrong routing_domain_id
+    base_flow_payload = port.flows[("corp", "obs-corp-1")]
+    port.flows[("corp", "obs-wrong-id")] = base_flow_payload
+    e3_id = tools.get_flow_observation_detail("obs-wrong-id")
+    assert e3_id.status == "ERROR" and e3_id.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+
+    wrong_domain_flow = base_flow_payload.flow.model_copy(update={"routing_domain_id": "branch"})
+    port.flows[("corp", "obs-corp-1")] = base_flow_payload.model_copy(update={"flow": wrong_domain_flow})
+    e3_dom = tools.get_flow_observation_detail("obs-corp-1")
+    assert e3_dom.status == "ERROR" and e3_dom.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+
+    # Tool 4: wrong host_ip, wrong host_endpoint.address, wrong domain, wrong direction, wrong bounds
+    base_win = port.host_windows[("corp", "10.0.0.5")]
+    start_ns, end_ns = 1795299810000000000, 1795300410000000000
+    for mutated in (
+        base_win.model_copy(update={"host_ip": "10.0.0.99"}),
+        base_win.model_copy(
+            update={"host_endpoint": base_win.host_endpoint.model_copy(update={"address": "10.0.0.99"})}
+        ),
+        base_win.model_copy(
+            update={"host_endpoint": base_win.host_endpoint.model_copy(update={"routing_domain_id": "branch"})}
+        ),
+        base_win.model_copy(update={"direction": FlowDirection.OUTBOUND}),
+        base_win.model_copy(update={"window_start_epoch_ns": str(start_ns + 1)}),
+        base_win.model_copy(update={"window_end_epoch_ns": str(end_ns - 1)}),
+    ):
+        port.host_windows[("corp", "10.0.0.5")] = mutated
+        env = tools.list_host_flows_window("10.0.0.5", start_ns, end_ns, direction=FlowDirection.BOTH)
+        assert env.status == "ERROR"
+        assert env.error_code == InvestigationErrorCode.INTEGRITY_ERROR
+        assert env.is_complete is False
+        assert env.payload is None
 
 
 def test_deadline_expiry_propagates_deadline_exceeded_caveat() -> None:
