@@ -69,13 +69,29 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         "state": "ACCEPTED",
         "date": "2026-12-25",
         "scope": "Phase 7C H1 only (PR #49, merge commit 9240b165013e86529892d8f67ecd1f94e826f668): entry gates 1-3 hardening and gate 4a paper-based hardware assessment.",
-        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C H1 only; M5a is in progress against an isolated mock server only, and M5b/Stage B, review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C H1 only; M5b/Stage B, review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+      }
+    },
+    {
+      "id": "v2-7C-M5a",
+      "implementation": "COMPLETE",
+      "prs": [50],
+      "reviews": [
+        {"pr": 50, "verdict": "PASS", "scope": "UNSPECIFIED", "revision_state": "COMMITTED", "revision": "58e3b2d369aa6793798f598b0ba47906b057a3ad"},
+        {"pr": 50, "verdict": "FAIL", "scope": "DELTA", "revision_state": "COMMITTED", "revision": "9fa2f82ff8ecdc9487546c95a191a38bc453f780", "base_revision": "58e3b2d369aa6793798f598b0ba47906b057a3ad"},
+        {"pr": 50, "verdict": "PASS", "scope": "DELTA", "revision_state": "COMMITTED", "revision": "62af35906d8881c07b1ef642aae8faa6518d54d2", "base_revision": "58e3b2d369aa6793798f598b0ba47906b057a3ad"}
+      ],
+      "owner_acceptance": {
+        "state": "ACCEPTED",
+        "date": "2026-12-25",
+        "scope": "Phase 7C M5a only (PR #50, accepted HEAD 62af35906d8881c07b1ef642aae8faa6518d54d2, merge commit 11eb36ef81f25181ab18c12d9641c5b1ae54d1a4): minimal opt-in local loopback OpenAI-compatible HTTP model adapter verified exclusively against an isolated stdlib mock server, with no real model downloads or CLI exposure.",
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M5a only; Stage B measured hardware assessment planning and artifact pinning are authorized without downloads or installations; model downloads, runtime installations, M5b execution, review variants (M4), public dataset study (DS), and Phase 7D remain unauthorized."
       }
     },
     {
       "id": "v2-7C",
       "implementation": "IN_PROGRESS",
-      "open_scope": "M5a local loopback adapter in progress against an isolated mock server only (unselectable from CLI; no real model downloaded). M5b/Stage B, review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
+      "open_scope": "Stage B / M5b planning and artifact pinning in progress with zero downloads or installations. Model downloads, runtime installations, Stage B execution, M5b, review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
       "prs": [],
       "reviews": [],
       "owner_acceptance": {"state": "PENDING"}
@@ -121,16 +137,28 @@ paper-based hardware assessment. See
 `9240b165013e86529892d8f67ecd1f94e826f668`) and [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Explicit
 owner acceptance on `2026-12-25` covers H1 (`PR #49`) only.
 
+### v2-7C-M5a
+
+Minimal provider-neutral, opt-in local loopback HTTP model adapter (`src/agent/loopback.py`),
+strictly verified against an isolated stdlib mock server (`tests/loopback_mock_server.py`) with
+no real model downloads, no runtime installations, and no CLI exposure. See
+[PR #50](https://github.com/s3rt4c/network-security-graph-analytics/pull/50) (accepted HEAD
+`62af35906d8881c07b1ef642aae8faa6518d54d2`, merge commit `11eb36ef81f25181ab18c12d9641c5b1ae54d1a4`)
+and [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Local loopback transport does not prove that a local
+server performs inference on-device. Explicit owner acceptance on `2026-12-25` covers M5a (`PR #50`)
+only.
+
 ### v2-7C
 
-Remaining Phase 7C work beyond M0–M3 and H1. M5a (local loopback model adapter, tested against an
-isolated stdlib mock HTTP server only, unselectable from the CLI, with no real model downloaded) is
-in progress; see [AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved limitations and deferred
-gates remain in effect: the intermittent MCP protocol test failure has no resolved root cause (a
-longer timeout is not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the CLI, only synthetic
-datasets are served, one-shot context eviction must be settled before Phase 7D, and real-model
-Stage B evaluation (M5b / Gate 4b), review variants (M4), the public dataset study (DS), and
-Phase 7D are not authorized or started.
+Remaining Phase 7C work beyond M0–M3, H1, and M5a. Stage B measured hardware assessment planning
+and artifact pinning are underway with zero downloads or runtime installations; see
+[AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved limitations and deferred gates remain in
+effect: the intermittent MCP protocol test failure has no resolved root cause (a longer timeout is
+not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the CLI, only synthetic datasets are served,
+one-shot context eviction must be settled before Phase 7D, Stage A hardware figures remain
+unvalidated paper hypotheses, and model downloads, runtime installations, Stage B execution (Gate
+4b / M5b), review variants (M4), the public dataset study (DS), and Phase 7D are not authorized or
+started.
 
 ## Field Vocabulary
 
