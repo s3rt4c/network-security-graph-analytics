@@ -157,7 +157,7 @@ def _too_deep(value: Any, depth: int = 0) -> bool:
 
 def parse_action(text: str) -> Union[CallTool, Submit]:
     """Parse one model reply. The whole reply must be one JSON action object."""
-    if not isinstance(text, str) or len(text) > MAX_SUBMISSION_CHARS:
+    if type(text) is not str or len(text) > MAX_SUBMISSION_CHARS:
         raise InvalidOutput("OUTPUT_TOO_LARGE")
     try:
         raw = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constants)

@@ -102,6 +102,7 @@ SHARED_PAGE_LIMITS = {
 }
 # Room a later prompt needs beyond the newest view: its call header and one hypothesis.
 PROMPT_GROWTH_BYTES = 4096
+MAX_REPORTED_TOKENS = 10_000_000
 _MODEL_CODES = frozenset({TIMEOUT, UNAVAILABLE, CONTEXT_EXCEEDED, BAD_RESPONSE})
 
 SYSTEM_PROMPT = (
@@ -159,16 +160,29 @@ class RuntimeRefused(Exception):
 
 def _describe(model: Optional[ModelAdapter]) -> ModelInfo:
     """The adapter's own description, asked once. A failure carries no adapter text."""
-    info = None
     if model is not None:
         try:
             info = model.describe()
+            if type(info) is ModelInfo:
+                model_id = info.model_id
+                locality = info.locality
+                context_tokens = info.context_tokens
+                if (
+                    type(model_id) is str
+                    and len(model_id) <= 200
+                    and len(model_id.strip()) >= 1
+                    and not any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in model_id)
+                    and type(locality) is str
+                    and locality == "IN_PROCESS"
+                    and type(context_tokens) is int
+                    and 0 < context_tokens <= MAX_REPORTED_TOKENS
+                ):
+                    model_id.encode("utf-8")
+                    return ModelInfo(model_id, locality, context_tokens)
         except Exception:
-            info = None
+            pass
     # Phase 7C builds no loopback or remote adapter.
-    if not isinstance(info, ModelInfo) or info.locality != "IN_PROCESS":
-        raise RuntimeRefused("this policy needs an in-process model adapter")
-    return info
+    raise RuntimeRefused("this policy needs an in-process model adapter")
 
 
 class _Abort(Exception):
@@ -473,26 +487,39 @@ class _Run:
         asked = self.clock()
         try:
             response = self.model.complete(request, timeout)
-            if not isinstance(response, ModelResponse) or not isinstance(response.text, str):
+            if type(response) is not ModelResponse:
+                raise ModelError(BAD_RESPONSE)
+            raw_text = response.text
+            used_in = response.input_tokens
+            used_out = response.output_tokens
+            finish_reason = response.finish_reason
+            if (
+                type(raw_text) is not str
+                or type(finish_reason) is not str
+                or (type(used_in) is int and used_in > MAX_REPORTED_TOKENS)
+                or (type(used_out) is int and used_out > MAX_REPORTED_TOKENS)
+            ):
                 raise ModelError(BAD_RESPONSE)
         except ModelError as error:
-            known = isinstance(error.code, str) and error.code in _MODEL_CODES
-            code = error.code if known else BAD_RESPONSE
+            try:
+                raw_code = error.code
+                code = raw_code if type(raw_code) is str and raw_code in _MODEL_CODES else BAD_RESPONSE
+            except Exception:
+                code = BAD_RESPONSE
             raise _Abort(f"MODEL_{code}") from None
         except Exception:
             raise _Abort(f"MODEL_{BAD_RESPONSE}") from None
         if self.clock() - asked > timeout:
             raise _Abort(f"MODEL_{TIMEOUT}")
-        used_in, used_out = response.input_tokens, response.output_tokens
         reported = type(used_in) is int and type(used_out) is int and used_in >= 0 and used_out >= 0
         if not reported:
-            used_in, used_out = estimate, len(response.text) // 4 + 1
+            used_in, used_out = estimate, len(raw_text) // 4 + 1
             self.tokens_estimated = True
         self.tokens += used_in + used_out
         # A lone surrogate cannot be hashed or parsed.
         try:
-            response.text.encode("utf-8")
-            text: Optional[str] = response.text
+            raw_text.encode("utf-8")
+            text: Optional[str] = raw_text
         except UnicodeEncodeError:
             text = None
         self._note(
@@ -505,12 +532,12 @@ class _Run:
             output_tokens=used_out,
         )
         try:
-            if response.finish_reason != "stop":
+            if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
             if reported and used_out > output_limit:
                 raise InvalidOutput("OUTPUT_TOO_LARGE")
-            action = parse_action(response.text)
+            action = parse_action(raw_text)
         except InvalidOutput as invalid:
             return self._invalid(invalid.code)
         if isinstance(action, Submit):

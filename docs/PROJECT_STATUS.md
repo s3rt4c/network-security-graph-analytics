@@ -38,9 +38,8 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
       "owner_acceptance": {"state": "PENDING"}
     },
     {
-      "id": "v2-7C",
-      "implementation": "IN_PROGRESS",
-      "open_scope": "M0 to M3 implemented in PR 48. Review variants (M4) and any real model (M5) are not authorized or started.",
+      "id": "v2-7C-M0-M3",
+      "implementation": "COMPLETE",
       "prs": [48],
       "reviews": [
         {"pr": 48, "verdict": "CONDITIONAL_PASS", "scope": "DELTA", "revision_state": "COMMITTED", "revision": "6696ac6fead8a1ae4900557cb3e10047caafdfd9", "base_revision": "1c30eaeb893e1640a02ca8807217e344025fe62a"},
@@ -52,6 +51,19 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         {"pr": 48, "verdict": "PASS", "scope": "DELTA", "revision_state": "COMMITTED", "revision": "1b43b3814eef166927e726db5ddc6b908419ccab", "base_revision": "e9592644cad67418d3128d0e2e82825578780edb"},
         {"pr": 48, "verdict": "PASS", "scope": "DELTA", "revision_state": "COMMITTED", "revision": "d2db40f8b07475551db65eae6390a7eefffc6d7b", "base_revision": "1b43b3814eef166927e726db5ddc6b908419ccab"}
       ],
+      "owner_acceptance": {
+        "state": "ACCEPTED",
+        "date": "2026-12-25",
+        "scope": "Phase 7C M0-M3 only (PR #48, merge commit 646da4c6093521bcda0a5c8b2ea2ae37261b99c4): bounded read-only runtime, scripted/rule/trivial/stand-in policies, claim checker, gates, and CLI over synthetic data with no real model.",
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M0-M3 only; real-model integration (M5a/M5b), review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+      }
+    },
+    {
+      "id": "v2-7C",
+      "implementation": "IN_PROGRESS",
+      "open_scope": "H1 hardening in progress (entry gates 1-3 and gate 4a paper hardware assessment). Real-model integration (M5a/M5b), review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
+      "prs": [],
+      "reviews": [],
       "owner_acceptance": {"state": "PENDING"}
     }
   ]
@@ -70,12 +82,12 @@ The local stdio MCP server. See [PR #45](https://github.com/s3rt4c/network-secur
 
 According to PR #45, the first source review returned CONDITIONAL PASS and a targeted re-review returned PASS. The PR also states that four minor findings from the re-review were then fixed and mutation-checked, without a third review. The recorded PASS therefore does not cover those later fixes.
 
-### v2-7C
+### v2-7C-M0-M3
 
 A bounded investigation runtime over the four read-only tools, with code-checked claims and code-set
 dispositions. Only scripted stand-in models exist and only datasets declared synthetic are served. See
-[PR #48](https://github.com/s3rt4c/network-security-graph-analytics/pull/48) and
-[AGENT_RUNTIME.md](AGENT_RUNTIME.md), which lists the entry gates that apply before any real model.
+[PR #48](https://github.com/s3rt4c/network-security-graph-analytics/pull/48) (merge commit
+`646da4c6093521bcda0a5c8b2ea2ae37261b99c4`) and [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
 
 Reviews were made per milestone, and their results are listed in PR #48. The review of `1b43b38`
 passed the acceptance conditions and M0 to M3 overall, reading the changes since the previous one; for
@@ -83,6 +95,17 @@ unchanged modules it relied on the earlier reviews. The last listed review cover
 `main` and the documentation up to its revision. It reported four low documentation findings, fixed
 afterwards without a further review. A structural review with scripted models says nothing about investigation quality or
 a real model's resistance to manipulation. One review was stopped before it reported and is not listed.
+Explicit owner acceptance on `2026-12-25` covers M0–M3 (`PR #48`) only.
+
+### v2-7C
+
+Remaining Phase 7C work beyond M0–M3. H1 hardening (entry gates 1–3 and the gate 4a paper-based
+hardware assessment) is in progress; see [AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved
+limitations and deferred gates remain in effect: the intermittent MCP protocol test failure has no
+resolved root cause (a longer timeout is not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the
+CLI, only synthetic datasets are served, one-shot context eviction must be settled before Phase 7D,
+and real-model integration (M5a/M5b), review variants (M4), the public dataset study (DS), and
+Phase 7D are not authorized or started.
 
 ## Field Vocabulary
 

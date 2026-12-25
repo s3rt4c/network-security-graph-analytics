@@ -160,8 +160,15 @@ def evidence_claims(state: PolicyState) -> List[Dict[str, Any]]:
                 for path in ("severity", "protocol")
                 if alert.get(path) is not None
             )
+        tool = observation.tool
+        if tool == TOOL_DIAGNOSE and data.get("alert_ref") != state.seed_alert_ref:
+            continue
+        if tool == TOOL_ALERT_GRAPH and alert is not None and alert.get("ref") != state.seed_alert_ref:
+            continue
         for name in ("correlations", "persisted_correlations"):
             for edge in data.get(name, []):
+                if "alert_ref" in edge and edge["alert_ref"] != state.seed_alert_ref:
+                    continue
                 if edge["ref"] not in seen:
                     seen.add(edge["ref"])
                     links.append({"type": "link", "call_ref": call_ref, "edge": edge["ref"]})

@@ -2,7 +2,7 @@
 
 # Application Architecture & System Design
 
-This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics, V2 Zeek–Suricata correlation and investigation, Phase 6/6B read-only prequential anomaly analytics, and the Phase 7A/7B read-only deterministic investigation core with its optional local MCP server).
+This document details the internal architecture, component interactions, data flows, and codebase layout for the **Network Security Graph Analytics** platform (V1 traffic/alert analytics, V2 Zeek–Suricata correlation and investigation, Phase 6/6B read-only prequential anomaly analytics, the Phase 7A/7B read-only deterministic investigation core with its optional local MCP server, and the Phase 7C bounded investigation runtime).
 
 ---
 
@@ -265,6 +265,11 @@ frontend/src/
 - **Dossier and verification (`workflow.py`, `verifier.py`, `models.py`):** A deterministic, LLM-free workflow builds a dossier for one Suricata `event_id` and checks its structured citations against the ledger, producing a separate verification report. CLI: `python -m scripts.run_deterministic_dossier --routing-domain-id <domain> --event-id <id>`.
 - **Optional MCP server (`mcp_server.py`, `mcp_contracts.py`, `mcp_disclosure.py`):** A local stdio server exposing the same four tools. It needs Python 3.11+ and `requirements-agent.lock`, and starts only for datasets the operator declares `SYNTHETIC` (a declaration it cannot verify). Its results are not passed through the verifier (`verification: "NOT_PERFORMED"`). See [MCP_SERVER.md](MCP_SERVER.md).
 
+### 9. Bounded Investigation Runtime — Phase 7C (`src/agent/`)
+- **Strict read-only boundary:** `src/agent/` never imports Neo4j, Cypher, network, filesystem, or subprocess modules; it reaches telemetry exclusively through `DisclosureGateway` (`src/investigation/mcp_disclosure.py`) and is audited symbol-by-symbol by `tests/test_agent_security_ast.py`.
+- **State machine, policies, claim checking, and gates (`runtime.py`, `policies.py`, `claims.py`, `gates.py`, `brief.py`, `budget.py`, `context.py`, `contracts.py`, `observations.py`, `models_mock.py`):** Runs one bounded investigation over a dataset declared `SYNTHETIC` (refusing `RESTRICTED` and `PUBLIC`), checks every structured claim against disclosed tool views, and sets the final advisory disposition in code.
+- **No real model:** Only scripted, placeholder rule, trivial, and stand-in mock policies are implemented; no real model adapter is included or authorized. CLI: `python -m scripts.run_agent_investigation --routing-domain-id <domain> --event-id <id> --dataset-classification SYNTHETIC` (`LOW_PRIORITY_REVIEW` is disabled in the CLI). See [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
+
 ---
 
 ## Codebase Directory Layout
@@ -294,11 +299,13 @@ network-security-graph-analytics/
 │   ├── NEO4J_PERFORMANCE.md       # Phase 5D.2 Neo4j 5.26.29 EXPLAIN/PROFILE index validation
 │   ├── BENCHMARK_V2.md            # Phase 5D.4 10k & 50k Neo4j 5.26.29 benchmark measurements
 │   ├── MCP_SERVER.md              # Optional local stdio MCP server setup, disclosure profiles & limits
+│   ├── AGENT_RUNTIME.md           # Phase 7C bounded investigation runtime, policies, gates & entry gates
 │   ├── PROJECT_STATUS.md          # Declared implementation, review & owner acceptance per milestone
 │   └── images/                    # UI visuals (legacy V1 + v2/ real-stack screenshots)
 ├── scripts/
 │   ├── benchmark_neo4j_v2.py      # Phase 5D.4 reproducible 10k/50k/100k Neo4j V2 benchmark harness
 │   ├── profile_neo4j_queries.py   # Phase 5D.2 Neo4j EXPLAIN/PROFILE index validation profiler
+│   ├── run_agent_investigation.py # Phase 7C bounded synthetic-only investigation runtime CLI (no real model)
 │   ├── run_anomaly_pilot.py       # Phase 6/6B reproducible pilot evaluation & streaming benchmark CLI
 │   ├── run_deterministic_dossier.py # Phase 7A read-only deterministic dossier CLI
 │   ├── v2_demo.py                 # Phase 5A safe interactive V2 demo lifecycle CLI (seed/status/cleanup)
@@ -318,6 +325,17 @@ network-security-graph-analytics/
 ├── src/
 │   ├── config.py                  # Environment-based configuration with lazy loading
 │   ├── main.py                    # Legacy V1 CLI entry point (--migrate support)
+│   ├── agent/                     # Phase 7C bounded read-only investigation runtime (no real model)
+│   │   ├── brief.py               # Advisory brief, narrative checks & claimcheck report
+│   │   ├── budget.py              # Validated call, turn, token, context & wall-clock budgets
+│   │   ├── claims.py              # Structured claim checker against disclosed views
+│   │   ├── context.py             # Bounded view compaction & prompt rendering
+│   │   ├── contracts.py           # Strict action, hypothesis & claim parsers
+│   │   ├── gates.py               # Disposition gates & coverage checks
+│   │   ├── models_mock.py         # In-process scripted stand-in model adapter contract
+│   │   ├── observations.py        # Disclosed observation store & ledger integrity checks
+│   │   ├── policies.py            # Scripted, rule, trivial & stand-in model policies
+│   │   └── runtime.py             # Bounded investigation state machine via DisclosureGateway
 │   ├── anomaly/                   # Phase 6/6B strictly read-only prequential anomaly analytics
 │   │   ├── __init__.py            # Public package exports
 │   │   ├── models.py              # AnalyticsConfig, AnomalyFinding (anomaly.finding.v1), StreamingRunStats
@@ -371,6 +389,7 @@ network-security-graph-analytics/
     ├── fixtures/
     │   └── demo_v2/               # Deterministic RFC 5737 synthetic Zeek & Suricata demo fixtures
     ├── conftest.py                # Pytest fixtures and mock factories
+    ├── test_agent_*.py            # Phase 7C runtime, policies, claims, gates, CLI, hostile & AST security tests
     ├── test_alert_parser.py       # V1 alert parsing tests
     ├── test_anomaly_*.py          # Phase 6/6B temporal, detector, evaluation & live Neo4j streaming parity tests
     ├── test_api_*.py              # API endpoint unit & live Neo4j tests

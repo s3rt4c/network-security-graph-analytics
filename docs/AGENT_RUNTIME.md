@@ -71,23 +71,42 @@ window, is refused before any query.
 
 ## Entry gates before any real model
 
-Each must be closed, and independently reviewed, before a real model adapter is added.
+Gates 1–3 must be closed and independently reviewed before a real model adapter is added against a
+fake local server. Gate 4 is split with owner approval: Gate 4a (paper assessment) precedes any model
+download, and Gate 4b (measured evaluation) precedes any use beyond the assessment itself. Each model
+download and subsequent phase remains subject to separate explicit owner authorization.
 
-1. **Coverage does not check the time window that was returned.** It takes the window's seed record
-   and half-width from the arguments of the call. A faulty database port that answered for another
-   window would still count, so with `low_priority_permitted=True` such a run can reach
-   `LOW_PRIORITY_REVIEW`. The command line cannot set that option. The same check is required before
-   low priority is enabled anywhere.
-2. **Some returned data is not checked against what was asked.**
-   - The 7A verifier does not check which alert Tool 2 was called for. For Tool 4 it checks the window
-     arguments of each call and that each expected host was queried, but not the window or host in the
-     returned data, extra or wrong hosts, or calls made after a halt. The runtime does not use it.
-   - In the runtime, a diagnosis of another alert does not count for coverage, but its stored links
-     are still collected as claims. With the placeholder `rule` policy a faulty port can therefore
-     raise `INSUFFICIENT_EVIDENCE` to `INVESTIGATE_FURTHER`. Close this before the 7D rule is defined.
-3. **A faulty adapter can still crash a run instead of aborting it:** a malformed `ModelInfo`, a
-   `ModelError` subclass without a code, or a reply text type that raises. Model text cannot do this.
-4. A local-model hardware assessment, before any model is downloaded or used.
+1. **Returned window, host, direction, and payload identity checks (addressed in H1, pending independent H1 review and merge).**
+   `InvestigationToolset` now verifies returned payload type, identifier, routing domain, and (for
+   `list_host_flows_window`) `host_ip`, `host_endpoint.address`, `direction`, `window_start_epoch_ns`,
+   and `window_end_epoch_ns`, failing closed with `INTEGRITY_ERROR` on mismatch. `DisclosureGateway`
+   re-checks the same Tool 4 payload invariants as defense in depth without disclosing absolute
+   timestamps in `metadata`. A faulty port answering for another window, host, or direction now aborts
+   to `INSUFFICIENT_EVIDENCE` and cannot reach `LOW_PRIORITY_REVIEW` even when
+   `low_priority_permitted=True` (the command line still cannot set that option).
+2. **Verifier and runtime wrong-alert checks (addressed in H1, pending independent H1 review and merge).**
+   - The 7A verifier (`DeterministicEvidenceVerifier` / `_follows_workflow_sequence`) now checks Tool 2
+     alert identity (argument and OK payload), Tool 1 and Tool 3 payload identity/domain, and Tool 4
+     host list (missing, extra, duplicate, wrong, or reordered hosts), direction, window bounds, returned
+     payload identity, calls after a Tool 4 halt, and zero Tool 4 calls when the seed timestamp is `None`.
+     The runtime does not use the 7A verifier.
+   - In the runtime (`src/agent/policies.py`), `evidence_claims` now filters out `diagnose_alert_correlation`
+     and `get_alert_centered_graph` views whose alert handle does not match `state.seed_alert_ref`, as
+     well as edges carrying a foreign `alert_ref`. Combined with `InvestigationToolset` identity checks,
+     a faulty port returning another alert's diagnosis cannot raise `INSUFFICIENT_EVIDENCE` to
+     `INVESTIGATE_FURTHER` under the placeholder `rule` policy.
+3. **Faulty adapter validation and containment (addressed in H1, pending independent H1 review and merge).**
+   `_describe` and `_model_turn` in `src/agent/runtime.py` and `parse_action` in `src/agent/contracts.py`
+   now validate exact types (`ModelInfo`, `ModelResponse`, `str`, `int`), reject hostile subclasses,
+   control characters, surrogates, and non-positive context limits, and contain malformed `ModelError`
+   subclasses or raising properties so faulty adapters fail closed (`RuntimeRefused` at start or
+   `MODEL_BAD_RESPONSE` / `INSUFFICIENT_EVIDENCE` mid-run) with no leaked adapter text.
+4. **Local-model hardware assessment (split into 4a and 4b with owner approval):**
+   - **4a (Stage A — paper-based hardware & model compatibility assessment):** Required before any
+     model download. All memory, quantization, and context figures in Stage A are unvalidated
+     hypotheses, not measured benchmarks.
+   - **4b (Stage B — measured hardware evaluation):** Required with an explicitly owner-authorized
+     local model and controlled synthetic workload before any use beyond the assessment itself.
 
 ## Open items
 
@@ -95,5 +114,5 @@ Each must be closed, and independently reviewed, before a real model adapter is 
   reproduced. A longer read timeout is not a fix.
 - The one-shot policy may not see the whole evidence bundle within its context budget. This must be
   settled before the Phase 7D comparison.
-- Review variants, real-model adapters and the Phase 7D study are not authorized. The dataset
-  compatibility study blocks prompt tuning and 7D.
+- Review variants (M4), real-model adapters (M5a/M5b), the public dataset study (DS), and the
+  Phase 7D study are not authorized. The dataset compatibility study blocks prompt tuning and 7D.

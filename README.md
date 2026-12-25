@@ -295,15 +295,15 @@ Every pull request and push to `main` runs a [GitHub Actions CI workflow](.githu
 
 | CI Job | Environment | Scope & Verified Baseline |
 |---|---|---|
-| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `1,179` unit, API & anomaly tests (`pytest -m "not integration"`) + `pip check` + `compileall` |
-| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `1,179` unit, API & anomaly tests verified on Python 3.14 + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `1,663` unit, API, anomaly, investigation & agent tests in the configured CI matrix (`pytest -m "not integration"`) + `pip check` + `compileall` |
+| **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `1,663` unit, API, anomaly, investigation & agent tests in the configured CI matrix (`pytest -m "not integration"`) + `pip check` + `compileall` |
 | **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
-| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `104` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, and read-only anomaly streaming parity |
+| **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `116` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, read-only anomaly streaming parity, Phase 7A investigation core, and Phase 7C agent runtime |
 | **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
 
 Additional jobs test the optional MCP server on Ubuntu (Python 3.11 and 3.14, with live Neo4j) and Windows (Python 3.14, without Neo4j).
 
-> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`1,527`** (`1,179` backend unit/API/anomaly tests + `104` live Neo4j integration tests + `41` MCP protocol tests + `10` MCP live tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
+> Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`2,024`** (`1,663` backend non-integration tests + `116` live Neo4j integration tests + `42` MCP protocol tests + `10` MCP live tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
 
 ---
 
@@ -342,6 +342,7 @@ See [Traffic Ingestion & Graph Model](docs/TRAFFIC_MODEL.md) and [Migration Guid
 | [V2 End-to-End Demo & Validation](docs/V2_END_TO_END_DEMO.md) | Disposable Neo4j workflow, `scripts/v2_demo.py` lifecycle, Scenario A–F details, and browser smoke steps |
 | [Architecture & System Design](docs/ARCHITECTURE.md) | System architecture, component responsibilities, V1/V2 repositories, and repository directory layout |
 | [Project Status](docs/PROJECT_STATUS.md) | Declared implementation, independent review and owner acceptance per milestone |
+| [Bounded Investigation Runtime (Phase 7C)](docs/AGENT_RUNTIME.md) | Bounded synthetic-only investigation runtime, policies, claim checking, gates, and entry gates |
 | [MCP Server](docs/MCP_SERVER.md) | Optional local stdio MCP server: setup, tested clients, disclosure profiles and limitations |
 | [REST API Reference](docs/API.md) | Complete V1 and V2 endpoint specifications, validation bounds, pagination, and HTTP 409 ambiguity handling |
 | [Correlation Model (Phase 4A–4C)](docs/CORRELATION_MODEL.md) | Seven-gate evaluation rules, dual-path retrieval completeness, reconciliation, and persisted evidence contract |

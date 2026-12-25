@@ -260,3 +260,52 @@ def test_an_aborted_run_exits_with_one(monkeypatch, capsys) -> None:
     arguments = [*SYNTHETIC]
     arguments[arguments.index(ALERT_ID)] = "no-such-alert"
     assert cli.main(arguments) == 1
+
+
+# -- H1-5: Closeout low findings ----------------------------------------------
+
+
+def test_h1_5_handle_map_never_enters_stdout_on_output_write_failed(opened, capsys, outside, monkeypatch) -> None:
+    from tests.mcp_fakes import DST_IP, FLOW_ID, SRC_IP
+
+    def fail_write(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_write_new", fail_write)
+    mapping = outside / "map.json"
+    assert cli.main([*SYNTHETIC, "--handle-map-file", str(mapping)]) == 2
+    out = capsys.readouterr().out
+    output = json.loads(out)
+    assert output["error_code"] == "OUTPUT_WRITE_FAILED"
+    assert "handle_map" not in output
+    for secret in (ALERT_ID, FLOW_ID, SRC_IP, DST_IP, DOMAIN):
+        assert secret not in out
+
+
+def test_h1_5_invalid_utf8_existing_trace_file_triggers_output_write_failed(opened, capsys, outside) -> None:
+    arguments = [*SYNTHETIC, "--trace-dir", str(outside)]
+    assert cli.main(arguments) == 0
+    name = json.loads(capsys.readouterr().out)["trace_file"]
+    (outside / name).write_bytes(b"\xff\xfe")
+    assert cli.main(arguments) == 2
+    output = json.loads(capsys.readouterr().out)
+    assert output["error_code"] == "OUTPUT_WRITE_FAILED"
+    assert "trace_file" not in output
+    assert output["brief"]["final_disposition"] == "INVESTIGATE_FURTHER"
+
+
+@pytest.mark.parametrize(
+    ("option", "target"),
+    [
+        ("--handle-map-file", "repo_ads"),
+        ("--trace-dir", "repo_ads"),
+        ("--handle-map-file", "outside_ads"),
+    ],
+)
+def test_h1_5_ads_dollar_data_paths_refused_without_traceback(opened, capsys, outside, option, target) -> None:
+    path = f"{cli.REPO_ROOT}::$DATA" if target == "repo_ads" else f"{outside / 'a.json'}::$DATA"
+    assert cli.main([*SYNTHETIC, option, path]) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["error_code"] == "INVALID_INPUT"
+    assert "Traceback" not in captured.out + captured.err
+    assert opened == []

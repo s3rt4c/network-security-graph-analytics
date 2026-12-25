@@ -57,6 +57,14 @@ def _refuse(code: str, message: str) -> int:
     return 2
 
 
+def _has_unsafe_path_syntax(raw: str) -> bool:
+    """Reject null bytes and colons outside a valid Windows drive prefix (e.g. NTFS streams)."""
+    if "\x00" in raw:
+        return True
+    rest = raw[2:] if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" else raw
+    return ":" in rest
+
+
 def _inside_repository(path: Path) -> bool:
     """Compare real directories, so case, links and short names cannot hide the repository."""
     resolved = path.resolve()
@@ -113,14 +121,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except DisclosureGateError:
         return _refuse("DATASET_NOT_PERMITTED", "Only a dataset declared SYNTHETIC is served.")
 
-    trace_dir = None if args.trace_dir is None else Path(args.trace_dir)
-    handle_map = None if args.handle_map_file is None else Path(args.handle_map_file)
-    if trace_dir is not None and (not trace_dir.is_dir() or _inside_repository(trace_dir)):
-        return _refuse("INVALID_INPUT", "--trace-dir must be an existing directory outside the repository.")
-    if handle_map is not None and (
-        handle_map.exists() or not handle_map.parent.is_dir() or _inside_repository(handle_map)
-    ):
-        return _refuse("INVALID_INPUT", "--handle-map-file must be a new file outside the repository.")
+    if args.trace_dir is not None:
+        if _has_unsafe_path_syntax(args.trace_dir):
+            return _refuse("INVALID_INPUT", "--trace-dir must be an existing directory outside the repository.")
+        trace_dir = Path(args.trace_dir)
+        try:
+            invalid_trace = not trace_dir.is_dir() or _inside_repository(trace_dir)
+        except (OSError, ValueError):
+            invalid_trace = True
+        if invalid_trace:
+            return _refuse("INVALID_INPUT", "--trace-dir must be an existing directory outside the repository.")
+    else:
+        trace_dir = None
+
+    if args.handle_map_file is not None:
+        if _has_unsafe_path_syntax(args.handle_map_file):
+            return _refuse("INVALID_INPUT", "--handle-map-file must be a new file outside the repository.")
+        handle_map = Path(args.handle_map_file)
+        try:
+            invalid_map = (
+                handle_map.exists() or not handle_map.parent.is_dir() or _inside_repository(handle_map)
+            )
+        except (OSError, ValueError):
+            invalid_map = True
+        if invalid_map:
+            return _refuse("INVALID_INPUT", "--handle-map-file must be a new file outside the repository.")
+    else:
+        handle_map = None
 
     policy = make_policy(args.policy)
     config = RunConfig(
