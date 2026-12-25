@@ -10,6 +10,14 @@ This record does not authorize new work. Ask the project owner before starting a
 
 Earlier milestones are summarised historically in the [README](../README.md#project-origin-and-evolution) and are not recorded here.
 
+## Current
+
+- **As of:** `2026-12-25`, inspected revision `017f6e90e8d1ac2f53e6e1c46a9762760849a666` (`main`)
+- **Active objective:** `v2-7C` (remaining scope beyond `v2-7C-M0-M3`, `v2-7C-H1`, and `v2-7C-M5a`; see `Record` below and [AGENT_RUNTIME.md](AGENT_RUNTIME.md))
+- **Completed external evaluation activities (outside tracked repo, no product-code changes):** A bounded, owner-authorized Stage B hardware assessment and synthetic real-model smoke tests (`S1`–`S4`) were completed outside the repository over synthetic telemetry only, with no new PR or owner acceptance recorded in `Record`. Those historical activities do not grant standing authorization for further Stage B / M5b execution, additional model downloads, or runtime installations.
+- **Blockers and open holds:** The intermittent MCP protocol test failure has no resolved root cause (a longer timeout is not a fix); `LOW_PRIORITY_REVIEW` remains disabled in the CLI; only synthetic datasets are served; one-shot context eviction must be settled before Phase 7D; Stage A hardware figures remain unvalidated paper hypotheses. Further Stage B / M5b execution, additional model downloads or runtime installations, review variants (`M4`), public dataset study (`DS`), and Phase 7D remain unauthorized without separate explicit owner approval (`M4`, `DS`, and Phase 7D remain unstarted).
+- **Pending owner decisions:** Owner acceptance decisions for `v2-7A` and `v2-7B` (see `Record`); explicit owner authorization is required before any further Stage B / M5b execution, model download, runtime installation, `M4`, `DS`, or Phase 7D work.
+
 ## Record
 
 ```json
@@ -99,6 +107,13 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
   ]
 }
 ```
+
+## Commit Evidence
+
+For review or validation evidence not tied to a pull request. Pull-request-backed review verdicts remain only in `Record` above and are not repeated here.
+
+| Milestone | Kind (review / local check / CI) | Base..revision or revision (full SHA) | Result | Scope and environment | Evidence |
+| --- | --- | --- | --- | --- | --- |
 
 ## Notes on the Record
 

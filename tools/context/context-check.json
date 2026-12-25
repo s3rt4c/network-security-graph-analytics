@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "checker": {
+    "path": "tools/context/check_context.py",
+    "version": "1.0.0",
+    "blob": "97c0a4c10d93b21112f52615c2f9447d0cf0f9f4"
+  },
+  "status_path": "docs/PROJECT_STATUS.md",
+  "merge_styles": ["github-merge"],
+  "impact_paths": [
+    "src/",
+    "frontend/src/api/types.ts",
+    "compose.yaml",
+    ".env.example",
+    "requirements.txt",
+    "requirements-agent.txt",
+    "requirements-agent.lock"
+  ],
+  "non_documentation": ["AGENTS.md"]
+}

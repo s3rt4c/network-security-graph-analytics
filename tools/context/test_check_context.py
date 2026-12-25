@@ -1,6 +1,7 @@
 """Hermetic tests for check_context.py: temporary Git repositories, no network."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -25,6 +26,34 @@ STATUS = "docs/PROJECT_STATUS.md"
 ZERO = "0" * 40
 ABSENT = "1" * 40
 ENVIRONMENT = None
+CHECKER_PATH = "tools/context/check_context.py"
+CONFIG_PATH = "tools/context/context-check.json"
+# The committed copy has LF endings whatever the checkout did to the script.
+CHECKER_TEXT = SCRIPT.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+
+
+def blob_id(text):
+    data = text.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def configuration(pin=None, **changes):
+    """The fixture configuration; pin changes the checker entry, changes the rest."""
+    config = {
+        "schema": 1,
+        "checker": {"path": CHECKER_PATH, "version": checker.VERSION, "blob": blob_id(CHECKER_TEXT),
+                    **(pin or {})},
+        "status_path": STATUS,
+        "merge_styles": ["github-merge"],
+        "impact_paths": ["src/", "frontend/src/api/types.ts", "compose.yaml", ".env.example",
+                         "requirements.txt", "requirements-agent.txt", "requirements-agent.lock"],
+        "non_documentation": ["AGENTS.md"],
+    }
+    config.update(changes)
+    return json.dumps(config, indent=2) + "\n"
+
+
+TRIGGER_FILES = [p for p in json.loads(configuration())["impact_paths"] if not p.endswith("/")]
 
 
 def setUpModule():
@@ -88,7 +117,8 @@ class Repo:
         test.addCleanup(remove_tree, self.path)
         self.git("init", "-q")
         self.git("symbolic-ref", "HEAD", "refs/heads/main")
-        self.root = self.commit("root", {"README.md": "# Root\n"})
+        self.root = self.commit("root", {"README.md": "# Root\n", CHECKER_PATH: CHECKER_TEXT,
+                                          CONFIG_PATH: configuration()})
 
     def git(self, *args, data=None):
         done = subprocess.run(["git", *args], cwd=self.path, input=data, capture_output=True, check=True)
@@ -122,6 +152,9 @@ class Repo:
         shas = self.branch(name, *(changes or ({f"src/f{number}.py": "x = 1\n"},)))
         self.merge(number, name)
         return shas
+
+    def configure(self, pin=None, **changes):
+        return self.commit("chore: configure", {CONFIG_PATH: configuration(pin, **changes)})
 
     def status(self, *milestones, text=None):
         return self.commit("docs: status", {STATUS: document(*milestones) if text is None else text})
@@ -497,7 +530,7 @@ class ImpactTests(Case):
         self.assertIn("0 integrations evaluated", self.impact([], base=self.repo.head()))
 
     def test_trigger_files(self):
-        for path in ["src/deep/x.py", *sorted(checker.TRIGGER_FILES)]:
+        for path in ["src/deep/x.py", *sorted(TRIGGER_FILES)]:
             with self.subTest(path):
                 base = self.repo.head()
                 head = self.repo.commit("change", {path: "v\n"})
@@ -723,6 +756,324 @@ class CommandLineTests(Case):
         for phrase in ("uncommitted edits", "Milestone closure procedure", "documentation needed",
                        "not owner acceptance"):
             self.assertIn(phrase, done.stdout)
+
+
+class ConfigurationTests(Case):
+    def assert_error(self, expected, *args):
+        code, output = self.run_checker(*args)
+        self.assertEqual(2, code, output)
+        self.assertIn(f"CHECKER_ERROR: {expected}", output)
+        self.assertNotIn("FINDING:", output)
+        self.assertNotIn("CHECK COMPLETE", output)
+        self.assertNotIn(str(self.repo.path), output)
+        return output
+
+    def test_missing_configuration(self):
+        self.repo.git("rm", "-q", CONFIG_PATH)
+        self.repo.commit("remove")
+        (self.repo.path / "tools/context").mkdir(parents=True, exist_ok=True)
+        (self.repo.path / CONFIG_PATH).write_text(configuration(), encoding="utf-8")  # uncommitted only
+        self.assert_error("configuration is missing or not a regular file")
+
+    def test_non_regular_configuration(self):
+        self.repo.git("rm", "-q", CONFIG_PATH)
+        self.repo.index_entry("120000", CONFIG_PATH, content="../../README.md")
+        self.assert_error("configuration is missing or not a regular file")
+
+    def test_unreadable_oversized_or_unparsable(self):
+        for text, expected in (
+            ("x" * (checker.MAX_FILE_BYTES + 1), "configuration is over the size cap"),
+            ("{", "configuration is not valid JSON"),
+            ('{"schema": NaN}', "configuration is not valid JSON"),
+            ("[" * 100000, "configuration is not valid JSON"),
+            ('{"schema": 1, "schema": 1}', "configuration has a duplicate key"),
+            (configuration().replace('"path"', '"path": "a", "path"'), "configuration has a duplicate key"),
+            ("[]", "configuration is invalid: configuration: must be an object"),
+        ):
+            with self.subTest(expected, text=text[:30]):
+                self.repo.commit("config", {CONFIG_PATH: text})
+                self.assert_error(expected)
+
+    def test_invalid_entries_are_located_without_content(self):
+        extra = json.loads(configuration())
+        extra["SECRET"] = 1
+        missing = json.loads(configuration())
+        del missing["merge_styles"]
+        cases = {
+            "configuration: has an unknown key": json.dumps(extra),
+            "configuration: is missing merge_styles": json.dumps(missing),
+            "schema: is not a supported version": configuration(schema=2),
+            "schema: is not": configuration(schema=True),
+            "checker: must be an object": configuration(checker="SECRET"),
+            "checker: has an unknown key": configuration(pin={"SECRET": 1}),
+            "checker.path: must be": configuration(pin={"path": "/SECRET"}),
+            "checker.version: must be": configuration(pin={"version": 1}),
+            "checker.blob: must be": configuration(pin={"blob": "SECRET"}),
+            "status_path: must be": configuration(status_path="docs/"),
+            "merge_styles: must be a list": configuration(merge_styles="github-merge"),
+            "merge_styles[1]: is not a known": configuration(merge_styles=["github-merge", "SECRET .*"]),
+            "merge_styles[0]: is not a known": configuration(merge_styles=[[]]),
+            "non_documentation[0]: must be": configuration(non_documentation=["SECRET/"]),
+        }
+        paths = ["", "/SECRET", "C:/SECRET", "a\\SECRET", "a\0b", "a//b", "./a", "a/../b", "..", "a//", 5]
+        rows = [*cases.items(), *(("impact_paths[0]: must be", configuration(impact_paths=[p])) for p in paths)]
+        for expected, text in rows:
+            with self.subTest(expected, text=text[-200:]):
+                self.repo.commit("config", {CONFIG_PATH: text})
+                output = self.assert_error("configuration is invalid: " + expected)
+                self.assertNotIn("SECRET", output)
+
+    def test_config_argument(self):
+        self.repo.status()
+        self.repo.commit("other", {"config/other.json": configuration(status_path="missing.md")})
+        self.assert_results([])
+        self.assert_results(["FINDING C1", "UNAVAILABLE C4/C5", "UNAVAILABLE C6"], "--config", "config/other.json")
+        self.assert_error("configuration is missing", "--config", "config/none.json")
+        for value in ("", "../x.json", "/x.json", "C:\\x.json", "tools\\context\\context-check.json"):
+            with self.subTest(value):
+                self.assert_error("--config must be", "--config", value)
+
+    def test_uncommitted_configuration_edit_is_ignored(self):
+        self.repo.status()
+        (self.repo.path / CONFIG_PATH).write_text("broken", encoding="utf-8")
+        self.assert_results([])
+
+    def test_example_configuration_is_valid_but_pins_nothing(self):
+        example = (SCRIPT.parent / "context-check.example.json").read_text(encoding="utf-8")
+        parsed = json.loads(example)
+        self.assertEqual([], checker.validate_config(parsed))
+        self.assertEqual(checker.VERSION, parsed["checker"]["version"])
+        self.repo.commit("config", {CONFIG_PATH: example})
+        self.assert_error("committed checker file differs from the pinned blob")
+
+
+class IntegrityTests(Case):
+    assert_error = ConfigurationTests.assert_error
+
+    def script(self, *args):
+        return subprocess.run([sys.executable, "-B", CHECKER_PATH, *args], cwd=self.repo.path,
+                              capture_output=True, encoding="utf-8")
+
+    def test_version(self):
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), "--version"], capture_output=True,
+                              encoding="utf-8")
+        self.assertEqual((0, checker.VERSION + "\n"), (done.returncode, done.stdout))
+
+    def test_pinned_version_differs(self):
+        self.repo.configure(pin={"version": "0.9.0"})
+        self.assert_error("pinned version differs")
+
+    def test_pinned_path_missing_or_not_regular(self):
+        self.repo.configure(pin={"path": "tools/none.py"})
+        self.assert_error("pinned checker path is missing")
+        self.repo.index_entry("120000", "tools/link.py", content="context/check_context.py")
+        self.repo.configure(pin={"path": "tools/link.py"})
+        self.assert_error("pinned checker path is missing")
+
+    def test_committed_checker_differs(self):
+        self.repo.commit("edit", {CHECKER_PATH: CHECKER_TEXT + "# local edit\n"})
+        self.assert_error("committed checker file differs")
+
+    def test_running_checker_differs(self):
+        edited = CHECKER_TEXT + "# local edit\n"
+        self.repo.commit("edit", {CHECKER_PATH: edited})
+        self.repo.configure(pin={"blob": blob_id(edited)})
+        self.assert_error("running checker file differs")
+
+    def test_uncommitted_edit_of_the_running_file(self):
+        self.repo.status()
+        self.assertEqual(0, self.script().returncode)
+        with open(self.repo.path / CHECKER_PATH, "a", encoding="utf-8") as copy:
+            copy.write("# uncommitted\n")
+        done = self.script()
+        self.assertEqual(2, done.returncode, done.stdout)
+        self.assertEqual("CHECKER_ERROR: running checker file differs from the pinned blob\n", done.stdout)
+
+    def test_crlf_working_copy_is_accepted(self):
+        self.repo.status()
+        (self.repo.path / CHECKER_PATH).write_bytes(CHECKER_TEXT.replace("\n", "\r\n").encode("utf-8"))
+        done = self.script()
+        self.assertEqual(0, done.returncode, done.stdout)
+        self.assertIn("CHECK COMPLETE", self.script("--base", self.repo.root, "--head", self.repo.head()).stdout)
+
+
+class MergeStyleTests(Case):
+    def merged(self, number, subject):
+        head, = self.repo.branch(f"b{number}", {f"src/f{number}.py": "x\n"})
+        self.repo.git("merge", "-q", "--no-ff", "-m", subject, f"b{number}")
+        return head
+
+    def test_named_styles_only(self):
+        github = self.merged(1, "Merge pull request #1 from owner/b1")
+        colon = self.merged(2, "Merge PR #2: title")
+        record = [milestone(prs=[1, 2], reviews=[review(1, revision=github), review(2, revision=colon)])]
+        for styles, expected in (
+            (["github-merge"], ["UNAVAILABLE C5a"]),
+            (["merge-pr-colon"], ["UNAVAILABLE C5a"]),
+            (["github-merge", "merge-pr-colon"], []),
+            ([], ["UNAVAILABLE C5a", "UNAVAILABLE C5a"]),
+        ):
+            with self.subTest(styles):
+                self.repo.configure(merge_styles=styles)
+                self.repo.status(*record)
+                self.assert_results(expected)
+
+    def test_colon_style_labels_c6(self):
+        self.repo.configure(merge_styles=["merge-pr-colon"])
+        base = self.repo.status()
+        self.merged(7, "Merge PR #7: title")
+        output = self.assert_results(["FINDING C6"], "--base", base, "--head", self.repo.head())
+        self.assertIn("PR #7]", output)
+
+    def test_project_without_pull_requests(self):
+        self.repo.configure(merge_styles=[])
+        base = self.repo.head()
+        self.merged(3, "Merge pull request #3 from owner/b3")
+        self.repo.commit("docs: notes", {"notes.md": "n\n"})
+        self.repo.status(milestone(prs=[], implementation="COMPLETE"))
+        output = self.assert_results(["FINDING C6"], "--base", base, "--head", self.repo.head())
+        self.assertNotRegex(output, r"C4|C5|not in the record")
+
+    def test_merge_commit_needs_two_parents(self):
+        self.repo.commit("Merge pull request #1 from owner/flat", {"src/a.py": "a\n"})
+        self.repo.status(milestone())
+        self.assertIn("no merge commit found", self.assert_results(["UNAVAILABLE C5a"]))
+
+    def test_octopus_is_not_a_pull_request_merge(self):
+        self.repo.branch("one", {"src/one.py": "1\n"})
+        self.repo.branch("two", {"src/two.py": "2\n"})
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge pull request #1 from owner/two", "one", "two")
+        self.assertEqual(3, len(self.repo.git("log", "-1", "--format=%P").split()))
+        self.repo.status(milestone())
+        self.assertIn("no merge commit found", self.assert_results(["UNAVAILABLE C5a"]))
+
+    def test_candidate_needs_one_parent(self):
+        self.merged(1, "feat: merged by hand (#1)")
+        self.repo.status(milestone())
+        self.assertIn("no merge commit found", self.assert_results(["UNAVAILABLE C5a"]))
+
+
+class ImpactConfigurationTests(Case):
+    def impact(self, expected, files):
+        base = self.repo.head()
+        self.repo.commit("change", files)
+        return self.assert_results(expected, "--base", base, "--head", self.repo.head())
+
+    def test_prefix_and_exact_path_rules(self):
+        self.repo.configure(impact_paths=["lib/", "setup.cfg"])
+        self.repo.status()
+        for path in ("lib/a/b.py", "setup.cfg"):
+            with self.subTest(path):
+                self.impact(["FINDING C6"], {path: "v\n"})
+        for path in ("libx/a.py", "a/lib/a.py", "setup.cfg.bak", "a/setup.cfg", "src/a.py"):
+            with self.subTest(path):
+                self.impact([], {path: "v\n"})
+
+    def test_no_impact_paths(self):
+        self.repo.configure(impact_paths=[])
+        self.repo.status()
+        self.impact([], {"src/a.py": "a\n"})
+
+    def test_configured_non_documentation(self):
+        self.repo.configure(non_documentation=["CHANGELOG.md"])
+        self.repo.status()
+        self.impact(["FINDING C6"], {"src/a.py": "a\n", "CHANGELOG.md": "c\n"})
+        self.impact([], {"src/a.py": "b\n", "AGENTS.md": "a\n"})
+
+    def test_custom_status_path(self):
+        custom = "management/STATE.md"
+        self.repo.configure(status_path=custom, non_documentation=[])
+        self.assertIn("FINDING C1 management/STATE.md",
+                      self.assert_results(["FINDING C1", "UNAVAILABLE C4/C5"]))
+        self.repo.commit("docs: state", {custom: document()})
+        self.assert_results([])
+        self.impact(["FINDING C6"], {"src/a.py": "a\n", custom: document() + "\nmore\n"})
+
+    def test_head_differs_from_checkout(self):
+        base = self.repo.status()
+        head = self.repo.commit("first", {"src/a.py": "a\n"})
+        later = self.repo.commit("second", {"src/b.py": "b\n"})
+        output = self.assert_results(["FINDING C6"], "--base", base, "--head", head)
+        self.assertIn("1 integrations evaluated", output)
+        self.assertIn(head[:7], output)
+        self.assertNotIn(later[:7], output)
+
+
+class AddedEvidenceTests(Case):
+    def test_last_full_record_starts_the_chain(self):
+        a, b, c = self.repo.pull_request(1, *[{"src/a.py": f"{n}\n"} for n in range(3)])
+        self.repo.status(milestone(reviews=[
+            review(1, "FAIL", a), review(1, "FAIL", b), review(1, revision=c, scope="DELTA", base=b)]))
+        self.assertIn("chain continuous", self.assert_results([]))
+        self.repo.status(milestone(reviews=[
+            review(1, "FAIL", a), review(1, "FAIL", b), review(1, revision=c, scope="DELTA", base=a)]))
+        self.assert_results(["UNAVAILABLE C5d"])
+
+    def test_intermediate_pending_delta_breaks_the_chain(self):
+        a, b, c = self.repo.pull_request(1, *[{"src/a.py": f"{n}\n"} for n in range(3)])
+        self.repo.status(milestone(reviews=[
+            review(1, revision=a), review(1, "PENDING", b, scope="DELTA", base=a),
+            review(1, revision=c, scope="DELTA", base=b)]))
+        self.assertIn("not a performed, committed DELTA", self.assert_results(["UNAVAILABLE C5d"]))
+
+    def test_rejected_is_not_c4b(self):
+        self.repo.status(milestone(prs=[], implementation="IN_PROGRESS", state="REJECTED",
+                                   acceptance={"date": "2000-01-01", "scope": "s", "evidence": "e"}))
+        self.assert_results([])
+
+
+class AddedShallowTests(Case):
+    def clone(self, depth):
+        clone = Path(tempfile.mkdtemp(prefix="context-shallow-"))
+        self.addCleanup(remove_tree, clone)
+        self.repo.git("clone", "-q", "--depth", str(depth), self.repo.path.as_uri(), str(clone))
+        return clone
+
+    def test_not_started(self):
+        self.repo.pull_request(1)
+        self.repo.status(milestone(implementation="NOT_STARTED"))
+        output = self.assert_results(["UNAVAILABLE C4a", "UNAVAILABLE C5a"], path=self.clone(1))
+        self.assertIn("listed pull request is merged (history is shallow)", output)
+
+    def test_visible_merge_is_not_certain(self):
+        reviewed, _ = self.repo.pull_request(1, {"src/a.py": "a\n"}, {"src/a.py": "b\n"})
+        head = self.repo.git("rev-parse", "HEAD^2")
+        merge = self.repo.head()
+        cases = {
+            "C4a not started": (milestone(implementation="NOT_STARTED", reviews=[review(1, revision=head)]),
+                                ["FINDING C4a"], ["UNAVAILABLE C4a"]),
+            "C4a in progress": (milestone(implementation="IN_PROGRESS", reviews=[review(1, revision=head)]),
+                                ["FINDING C4a"], ["UNAVAILABLE C4a"]),
+            "C4c": (milestone(reviews=[review(1, "FAIL", head)]), ["FINDING C4c"], []),
+            "C5b": (milestone(reviews=[review(1, revision=reviewed)]),
+                    ["FINDING C5b", "UNAVAILABLE C5d"], []),
+        }
+        for name, (value, full, shallow) in cases.items():
+            with self.subTest(name):
+                self.repo.status(value)
+                self.assert_results(full)
+                # Deep enough to show the merge commit, both parents and the reviewed commit.
+                clone = self.clone(int(self.repo.git("rev-list", "--count", f"{merge}..HEAD")) + 3)
+                merges = self.repo.git("-C", str(clone), "log", "--first-parent", "--merges", "--format=%s")
+                self.assertIn("Merge pull request #1", merges)
+                output = self.assert_results([*shallow, "UNAVAILABLE C5a"], path=clone)
+                self.assertIn("matched by commit subject only (history is shallow)", output)
+
+
+class FsmonitorTests(Case):
+    def test_configured_fsmonitor_command_is_not_run(self):
+        base = self.repo.status()
+        self.repo.commit("change", {"src/a.py": "a\n"})
+        hook = self.repo.path / ".git" / "fsm.sh"
+        hook.write_bytes(b"#!/bin/sh\necho ran > .git/fsm-ran\nexit 1\n")
+        hook.chmod(0o755)
+        self.repo.git("config", "core.fsmonitor", "./.git/fsm.sh")
+        marker = self.repo.path / ".git" / "fsm-ran"
+        self.repo.git("status")
+        self.assertTrue(marker.exists(), "control: git itself runs the configured command")
+        marker.unlink()
+        self.assert_results(["FINDING C6"], "--base", base, "--head", self.repo.head())
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
