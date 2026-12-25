@@ -1,0 +1,63 @@
+name: Context Check
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - AGENTS.md
+      - docs/PROJECT_STATUS.md
+      - tools/context/**
+      - .github/workflows/context-check.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  context-check:
+    name: Project Context Report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Test the checker
+        run: python -m unittest -v tools/context/test_check_context.py
+
+      - name: Resolve the commit range
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          base=""
+          head=""
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            base="$(git rev-parse --verify 'HEAD^1')"
+            head="$(git rev-parse --verify HEAD)"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            base="$PUSH_BEFORE"
+            head="$PUSH_AFTER"
+          fi
+          {
+            echo "RANGE_BASE=$base"
+            echo "RANGE_HEAD=$head"
+          } >> "$GITHUB_ENV"
+
+      - name: Report annotations
+        run: python tools/context/check_context.py --base "$RANGE_BASE" --head "$RANGE_HEAD" --format github
+
+      - name: Report job summary
+        run: >-
+          python tools/context/check_context.py --base "$RANGE_BASE" --head "$RANGE_HEAD" --format markdown
+          >> "$GITHUB_STEP_SUMMARY"
