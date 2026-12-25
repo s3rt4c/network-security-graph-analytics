@@ -1,6 +1,7 @@
 """Read-only report on the project status record, Markdown links and documentation impact."""
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -11,7 +12,8 @@ import sys
 from datetime import date
 from urllib.parse import unquote
 
-STATUS_PATH = "docs/PROJECT_STATUS.md"
+VERSION = "1.0.0"
+CONFIG_PATH = "tools/context/context-check.json"
 GIT_TIMEOUT = 30
 MAX_FILE_BYTES = 1024 * 1024
 MAX_SHOWN = 50
@@ -19,7 +21,10 @@ MAX_LINE = 300
 MAX_PR = 1_000_000_000
 
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-MERGE_SUBJECT_RE = re.compile(r"Merge pull request #([0-9]{1,9}) from ")
+MERGE_STYLES = {
+    "github-merge": re.compile(r"Merge pull request #([0-9]{1,9}) from "),
+    "merge-pr-colon": re.compile(r"Merge PR #([0-9]{1,9}):"),
+}
 CANDIDATE_SUBJECT_RE = re.compile(r"\(#([0-9]{1,9})\)\Z")
 
 PERFORMED = ("PASS", "CONDITIONAL_PASS", "FAIL")
@@ -29,19 +34,16 @@ REVISION_STATES = ("COMMITTED", "UNCOMMITTED", "NOT_RECORDED")
 IMPLEMENTATIONS = ("NOT_STARTED", "IN_PROGRESS", "COMPLETE")
 ACCEPTANCE = ("PENDING", "ACCEPTED", "REJECTED")
 
-TRIGGER_FILES = {
-    "frontend/src/api/types.ts",
-    "compose.yaml",
-    ".env.example",
-    "requirements.txt",
-    "requirements-agent.txt",
-    "requirements-agent.lock",
-}
-NOT_DOCUMENTATION = {"AGENTS.md", STATUS_PATH}
-
 HELP = """\
 Report only. Reads the committed HEAD tree and history; uncommitted edits are
 NOT checked. Never writes files, uses the network or runs project code.
+
+Configuration is a JSON file read from HEAD (--config, default
+tools/context/context-check.json). It pins this checker's version and the Git
+blob ID of its file. An invalid configuration, or a version or blob mismatch of
+the committed or the running checker, is a CHECKER_ERROR and nothing is checked.
+The pin detects drift, not a deliberately altered checker: compare the committed
+blob with the release record independently.
 
 Outcomes are FINDING, UNAVAILABLE (could not be checked) and CHECKER_ERROR.
 The exit code is 0 when the check completes, whatever it reports, and 2 on
@@ -100,7 +102,7 @@ def git(*args, ok=(0,)):
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     try:
         done = subprocess.run(
-            ["git", "--no-replace-objects", *args],
+            ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             env=env,
@@ -465,13 +467,13 @@ def validate(record):
     return problems
 
 
-def load_record(report, files):
+def load_record(report, files, status_path):
     """The validated status record, or None after reporting C1 findings."""
-    here = {"path": STATUS_PATH}
-    if STATUS_PATH not in files:
+    here = {"path": status_path}
+    if status_path not in files:
         report.finding("C1", "status document is missing or not a regular file", **here)
         return None
-    text = read_text(files, STATUS_PATH)
+    text = read_text(files, status_path)
     if text is None:
         report.finding("C1", "status document is over the size cap", **here)
         return None
@@ -497,13 +499,119 @@ def load_record(report, files):
     return None if problems else record
 
 
+# Configuration and checker integrity
+
+def is_plain_path(value, prefix=False):
+    """A repository-relative POSIX path; with prefix, one trailing "/" is allowed."""
+    if type(value) is not str:
+        return False
+    if prefix and value.endswith("/"):
+        value = value[:-1]
+    return ("\\" not in value and "\0" not in value and not re.match(r"[A-Za-z]:", value)
+            and all(part not in ("", ".", "..") for part in value.split("/")))
+
+
+def validate_config(config):
+    """Schema problems of the parsed configuration, located by key path, never by content."""
+    problems = []
+
+    def bad(where, what):
+        problems.append(f"{where}: {what}")
+
+    def shape(value, where, required):
+        if type(value) is not dict:
+            bad(where, "must be an object")
+            return False
+        if set(value) - set(required):
+            bad(where, "has an unknown key")
+        for key in required:
+            if key not in value:
+                bad(where, f"is missing {key}")
+        return all(key in value for key in required)
+
+    def plain(value, where, prefix=False):
+        if not is_plain_path(value, prefix):
+            bad(where, "must be a plain repository-relative path")
+
+    if not shape(config, "configuration",
+                 ("schema", "checker", "status_path", "merge_styles", "impact_paths", "non_documentation")):
+        return problems
+    if type(config["schema"]) is not int or config["schema"] != 1:
+        bad("schema", "is not a supported version")
+    pin = config["checker"]
+    if shape(pin, "checker", ("path", "version", "blob")):
+        plain(pin["path"], "checker.path")
+        if not is_text(pin["version"]):
+            bad("checker.version", "must be a non-empty string")
+        if not is_sha(pin["blob"]):
+            bad("checker.blob", "must be a full lowercase blob ID")
+    plain(config["status_path"], "status_path")
+    for key in ("merge_styles", "impact_paths", "non_documentation"):
+        if type(config[key]) is not list:
+            bad(key, "must be a list")
+            continue
+        for index, value in enumerate(config[key]):
+            if key != "merge_styles":
+                plain(value, f"{key}[{index}]", prefix=key == "impact_paths")
+            elif type(value) is not str or value not in MERGE_STYLES:
+                bad(f"{key}[{index}]", "is not a known merge style")
+    return problems
+
+
+def load_config(files, path):
+    """The validated configuration from HEAD. Every problem is a CheckerError."""
+    if path not in files:
+        raise CheckerError("configuration is missing or not a regular file in HEAD")
+    oid, size = files[path]
+    if size > MAX_FILE_BYTES:
+        raise CheckerError("configuration is over the size cap")
+    data = git("cat-file", "blob", oid)[1]
+    try:
+        config = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique_object,
+                            parse_constant=reject_constant)
+    except DuplicateKey:
+        raise CheckerError("configuration has a duplicate key") from None
+    except (ValueError, RecursionError):
+        raise CheckerError("configuration is not valid JSON") from None
+    problems = validate_config(config)
+    if problems:
+        raise CheckerError("configuration is invalid: " + "; ".join(problems[:5]))
+    return config
+
+
+def blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def verify_pin(pin, files):
+    """The running version, the committed checker and the running file must match the pin."""
+    if pin["version"] != VERSION:
+        raise CheckerError("pinned version differs from the version of this checker")
+    if pin["path"] not in files:
+        raise CheckerError("pinned checker path is missing or not a regular file in HEAD")
+    if files[pin["path"]][0] != pin["blob"]:
+        raise CheckerError("committed checker file differs from the pinned blob")
+    try:
+        with open(__file__, "rb") as source:
+            data = source.read()
+    except OSError:
+        raise CheckerError("running checker file could not be read") from None
+    # Line-ending conversion on checkout is not drift. No git filter is run here.
+    if pin["blob"] not in (blob_id(data), blob_id(data.replace(b"\r\n", b"\n"))):
+        raise CheckerError("running checker file differs from the pinned blob")
+
+
 # Merge evidence, staleness and reviews (C4, C5)
 
-def pr_evidence(log):
+def merge_match(subject, styles):
+    return next(filter(None, (MERGE_STYLES[style].match(subject) for style in styles)), None)
+
+
+def pr_evidence(log, styles):
     """{pr: (kind, commit, parents)} derived from first-parent commit subjects."""
     matches = {}
     for sha, parents, subject in log:
-        merged = MERGE_SUBJECT_RE.match(subject) if len(parents) == 2 else None
+        merged = merge_match(subject, styles) if len(parents) == 2 else None
         candidate = CANDIDATE_SUBJECT_RE.search(subject) if len(parents) == 1 else None
         if merged:
             matches.setdefault(int(merged[1]), []).append(("MERGED", sha, parents))
@@ -545,9 +653,10 @@ def chain_gap(reviews, head_tree):
 def check_pr(report, pr, reviews, evidence, shallow, where):
     here = {"where": where}
     kind, merge, parents = evidence
-    if kind != "MERGED":
+    if kind != "MERGED" or shallow:
+        # In a shallow clone a hidden commit may match too, so a visible merge is not certain.
         reason = {"NONE": "no merge commit found", "CANDIDATE": "only a single-parent candidate commit",
-                  "AMBIGUOUS": "several commits match"}[kind]
+                  "AMBIGUOUS": "several commits match", "MERGED": "matched by commit subject only"}[kind]
         if shallow:
             reason += " (history is shallow)"
         report.unavailable("C5a", f"no certain merge commit: {reason}", **here)
@@ -589,18 +698,19 @@ def check_milestones(report, record, evidence, shallow):
         found = [evidence.get(pr, ("NONE", None, None)) for pr in prs]
         kinds = [item[0] for item in found]
         uncertain = any(kind in ("CANDIDATE", "AMBIGUOUS") for kind in kinds)
+        note = " (history is shallow)" if shallow else ""
         implementation = milestone["implementation"]
         state = milestone["owner_acceptance"]["state"]
         if implementation == "NOT_STARTED":
-            if "MERGED" in kinds:
+            if "MERGED" in kinds and not shallow:
                 report.finding("C4a", "NOT_STARTED but a listed pull request is merged", **here)
             elif uncertain or (shallow and kinds):
-                report.unavailable("C4a", "cannot tell whether a listed pull request is merged", **here)
+                report.unavailable("C4a", f"cannot tell whether a listed pull request is merged{note}", **here)
         elif implementation == "IN_PROGRESS" and "open_scope" not in milestone and kinds:
-            if all(kind == "MERGED" for kind in kinds):
+            if not shallow and all(kind == "MERGED" for kind in kinds):
                 report.finding("C4a", "IN_PROGRESS without open_scope but every listed pull request is merged", **here)
             elif shallow or "NONE" not in kinds:
-                report.unavailable("C4a", "cannot tell whether every listed pull request is merged", **here)
+                report.unavailable("C4a", f"cannot tell whether every listed pull request is merged{note}", **here)
         if state == "ACCEPTED" and implementation != "COMPLETE":
             report.finding("C4b", "owner ACCEPTED but implementation is not COMPLETE", **here)
         shown = "ACCEPTED (declared, not verified)" if state == "ACCEPTED" else state
@@ -616,7 +726,7 @@ def check_milestones(report, record, evidence, shallow):
 
 # Documentation impact (C6)
 
-def check_impact(report, base, head, shallow):
+def check_impact(report, base, head, shallow, config):
     if not base or not head:
         report.unavailable("C6", "no commit range given (--base and --head)")
         return
@@ -637,15 +747,18 @@ def check_impact(report, base, head, shallow):
             return
     report.info("C6", f"{len(integrations)} integrations evaluated; "
                       "a rebase-merged pull request appears as several commits")
+    exact = {p for p in config["impact_paths"] if not p.endswith("/")}
+    prefixes = tuple(p for p in config["impact_paths"] if p.endswith("/"))
+    not_documentation = {config["status_path"], *config["non_documentation"]}
     for sha, parents, subject in reversed(integrations):
         out = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
                   "--end-of-options", parents[0], sha, "--")[1]
         paths = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
-        if not any(p.startswith("src/") or p in TRIGGER_FILES for p in paths):
+        if not any(p in exact or p.startswith(prefixes) for p in paths):
             continue
-        match = MERGE_SUBJECT_RE.match(subject) or CANDIDATE_SUBJECT_RE.search(subject)
+        match = merge_match(subject, config["merge_styles"]) or CANDIDATE_SUBJECT_RE.search(subject)
         label = {"where": f"{sha[:7]} " + (f"PR #{int(match[1])}" if match else "no PR number")}
-        if any(p.lower().endswith(".md") and p not in NOT_DOCUMENTATION for p in paths):
+        if any(p.lower().endswith(".md") and p not in not_documentation for p in paths):
             report.info("C6", "code or contract files and documentation changed; "
                               "sufficiency is not evaluated", **label)
         else:
@@ -717,6 +830,8 @@ class Parser(argparse.ArgumentParser):
 def parse_args(argv):
     parser = Parser(prog="check_context.py", description=HELP, allow_abbrev=False,
                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--config", default=CONFIG_PATH, help="repository-relative configuration path")
     parser.add_argument("--base", default="", help="C6 range start: full commit SHA")
     parser.add_argument("--head", default="", help="C6 range end: full commit SHA")
     parser.add_argument("--format", default="text", choices=("text", "github", "markdown"))
@@ -724,6 +839,8 @@ def parse_args(argv):
     for value in (args.base, args.head):
         if value and not SHA_RE.fullmatch(value):
             raise CheckerError("--base and --head must be full lowercase commit SHAs")
+    if not is_plain_path(args.config):
+        raise CheckerError("--config must be a plain repository-relative path")
     return args
 
 
@@ -732,13 +849,16 @@ def run(args):
     head = git("rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")[1].decode("ascii").strip()
     shallow = git("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
     files = read_tree(head)
-    record = load_record(report, files)
+    config = load_config(files, args.config)
+    verify_pin(config["checker"], files)
+    record = load_record(report, files, config["status_path"])
     check_links(report, files)
     if record is None:
         report.unavailable("C4/C5", "not evaluated because the status record has findings")
     else:
-        check_milestones(report, record, pr_evidence(first_parent_log(head)), shallow)
-    check_impact(report, args.base, args.head, shallow)
+        evidence = pr_evidence(first_parent_log(head), config["merge_styles"])
+        check_milestones(report, record, evidence, shallow)
+    check_impact(report, args.base, args.head, shallow, config)
     return report
 
 

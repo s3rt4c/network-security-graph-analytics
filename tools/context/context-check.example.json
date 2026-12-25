@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "checker": {
+    "path": "tools/context/check_context.py",
+    "version": "1.0.0",
+    "blob": "0000000000000000000000000000000000000000"
+  },
+  "status_path": "docs/PROJECT_STATUS.md",
+  "merge_styles": ["github-merge"],
+  "impact_paths": ["src/", "compose.yaml"],
+  "non_documentation": ["AGENTS.md"]
+}
