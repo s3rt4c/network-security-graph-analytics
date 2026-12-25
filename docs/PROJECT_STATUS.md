@@ -59,9 +59,23 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
       }
     },
     {
+      "id": "v2-7C-H1",
+      "implementation": "COMPLETE",
+      "prs": [49],
+      "reviews": [
+        {"pr": 49, "verdict": "PASS", "scope": "UNSPECIFIED", "revision_state": "COMMITTED", "revision": "91bab8e544468640e9f145cd4b4aa21b05aff527"}
+      ],
+      "owner_acceptance": {
+        "state": "ACCEPTED",
+        "date": "2026-12-25",
+        "scope": "Phase 7C H1 only (PR #49, merge commit 9240b165013e86529892d8f67ecd1f94e826f668): entry gates 1-3 hardening and gate 4a paper-based hardware assessment.",
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C H1 only; M5a is in progress against an isolated mock server only, and M5b/Stage B, review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+      }
+    },
+    {
       "id": "v2-7C",
       "implementation": "IN_PROGRESS",
-      "open_scope": "H1 hardening in progress (entry gates 1-3 and gate 4a paper hardware assessment). Real-model integration (M5a/M5b), review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
+      "open_scope": "M5a local loopback adapter in progress against an isolated mock server only (unselectable from CLI; no real model downloaded). M5b/Stage B, review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
       "prs": [],
       "reviews": [],
       "owner_acceptance": {"state": "PENDING"}
@@ -97,14 +111,25 @@ afterwards without a further review. A structural review with scripted models sa
 a real model's resistance to manipulation. One review was stopped before it reported and is not listed.
 Explicit owner acceptance on `2026-12-25` covers M0–M3 (`PR #48`) only.
 
+### v2-7C-H1
+
+Phase 7C H1 hardening closing entry gates 1–3 (returned window, host, direction, and payload
+identity checks in `InvestigationToolset` and `DisclosureGateway`; 7A verifier and runtime
+wrong-alert checks; faulty adapter validation and containment) and completing the gate 4a
+paper-based hardware assessment. See
+[PR #49](https://github.com/s3rt4c/network-security-graph-analytics/pull/49) (merge commit
+`9240b165013e86529892d8f67ecd1f94e826f668`) and [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Explicit
+owner acceptance on `2026-12-25` covers H1 (`PR #49`) only.
+
 ### v2-7C
 
-Remaining Phase 7C work beyond M0–M3. H1 hardening (entry gates 1–3 and the gate 4a paper-based
-hardware assessment) is in progress; see [AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved
-limitations and deferred gates remain in effect: the intermittent MCP protocol test failure has no
-resolved root cause (a longer timeout is not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the
-CLI, only synthetic datasets are served, one-shot context eviction must be settled before Phase 7D,
-and real-model integration (M5a/M5b), review variants (M4), the public dataset study (DS), and
+Remaining Phase 7C work beyond M0–M3 and H1. M5a (local loopback model adapter, tested against an
+isolated stdlib mock HTTP server only, unselectable from the CLI, with no real model downloaded) is
+in progress; see [AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved limitations and deferred
+gates remain in effect: the intermittent MCP protocol test failure has no resolved root cause (a
+longer timeout is not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the CLI, only synthetic
+datasets are served, one-shot context eviction must be settled before Phase 7D, and real-model
+Stage B evaluation (M5b / Gate 4b), review variants (M4), the public dataset study (DS), and
 Phase 7D are not authorized or started.
 
 ## Field Vocabulary

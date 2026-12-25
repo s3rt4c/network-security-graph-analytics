@@ -323,9 +323,21 @@ def test_a_reply_over_its_reported_output_limit_is_rejected() -> None:
 
 @pytest.mark.parametrize("usage", [(-1, 5), (5, -1), (None, None), (True, 5)])
 def test_unusable_token_counts_are_estimated(usage) -> None:
-    model = ScriptedModel([ModelResponse(submit(), *usage)])
-    brief = run(FakePort(), model=model, policy="tool-using").brief
-    assert brief["run"]["tokens_estimated"] is True and brief["run"]["tokens"] > 100
+    reply_text = submit()
+    result = run(FakePort(), model=ScriptedModel([ModelResponse(reply_text, *usage)]), policy="tool-using")
+    brief = result.brief
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert brief["run"]["tokens_estimated"] is True
+    in_tok, out_tok = usage
+    if type(in_tok) is int and in_tok >= 0:
+        assert model_event["input_tokens"] == in_tok
+    else:
+        assert model_event["input_tokens"] > 100
+    if type(out_tok) is int and out_tok >= 0:
+        assert model_event["output_tokens"] == out_tok
+    else:
+        assert model_event["output_tokens"] == len(reply_text) // 4 + 1
+    assert brief["run"]["tokens"] == model_event["input_tokens"] + model_event["output_tokens"]
 
 
 def test_reported_token_counts_are_used() -> None:
@@ -1036,3 +1048,64 @@ def test_h1_f04_huge_model_info_context_tokens_is_refused() -> None:
 
     with pytest.raises(RuntimeRefused):
         run(FakePort(), model=HugeContextModel([submit()]), policy="tool-using")
+
+
+# -- M5a review F-02: partial usage reporting & output limit enforcement -----
+
+
+def test_m5a_f02_partial_output_tokens_enforces_output_limit() -> None:
+    model = ScriptedModel(
+        [
+            ModelResponse(submit(), input_tokens=None, output_tokens=5000),
+            ModelResponse(submit(), input_tokens=None, output_tokens=5000),
+            ModelResponse(submit(), input_tokens=None, output_tokens=5000),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert result.brief["run"]["tokens_estimated"] is True
+    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TOO_LARGE" for e in result.trace)
+
+
+def test_m5a_f02_partial_input_tokens_preserved_and_output_estimated() -> None:
+    reply_text = submit()
+    model = ScriptedModel([ModelResponse(reply_text, input_tokens=500, output_tokens=None)])
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason is None
+    assert result.brief["run"]["tokens_estimated"] is True
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == 500
+    assert model_event["output_tokens"] == len(reply_text) // 4 + 1
+    assert result.brief["run"]["tokens"] == 500 + len(reply_text) // 4 + 1
+
+
+def test_m5a_r2_invalid_input_preserves_valid_output_and_enforces_output_limit() -> None:
+    reply_text = submit()
+    model = ScriptedModel(
+        [
+            ModelResponse(reply_text, input_tokens=-1, output_tokens=5000),
+            ModelResponse(reply_text, input_tokens=100, output_tokens=50),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason is None
+    assert result.brief["run"]["tokens_estimated"] is True
+    assert result.brief["run"]["repairs"] == 1
+    model_events = [e for e in result.trace if e["event"] == "model"]
+    assert model_events[0]["input_tokens"] > 100
+    assert model_events[0]["output_tokens"] == 5000
+    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TOO_LARGE" for e in result.trace)
+
+
+def test_m5a_r2_invalid_output_preserves_valid_input_in_trace_and_budget() -> None:
+    reply_text = submit()
+    model = ScriptedModel([ModelResponse(reply_text, input_tokens=500, output_tokens=-1)])
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason is None
+    assert result.brief["run"]["tokens_estimated"] is True
+    expected_out = len(reply_text) // 4 + 1
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == 500
+    assert model_event["output_tokens"] == expected_out
+    assert result.brief["run"]["tokens"] == 500 + expected_out

@@ -8,12 +8,13 @@ never executes a tool and never retries. The runtime parses and validates the te
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Protocol, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Union
 
 TIMEOUT = "TIMEOUT"
 UNAVAILABLE = "UNAVAILABLE"
 CONTEXT_EXCEEDED = "CONTEXT_EXCEEDED"
 BAD_RESPONSE = "BAD_RESPONSE"
+MAX_REPORTED_TOKENS = 10_000_000
 
 
 class ModelError(Exception):
@@ -29,6 +30,7 @@ class ModelInfo:
     model_id: str
     locality: str  # IN_PROCESS, LOOPBACK or REMOTE, as declared and not verified
     context_tokens: int
+    structured_output: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,8 @@ class ModelRequest:
     max_output_tokens: int
     submit_only: bool
     temperature: int = 0
+    response_schema: Optional[Dict[str, Any]] = None
+    seed: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,8 @@ class ModelAdapter(Protocol):
     def describe(self) -> ModelInfo: ...
 
     def complete(self, request: ModelRequest, timeout_sec: float) -> ModelResponse: ...
+
+    def count_tokens(self, request: ModelRequest, timeout_sec: float) -> Optional[int]: ...
 
 
 Reply = Union[str, ModelResponse, ModelError, Callable[[ModelRequest], str]]
@@ -80,3 +86,6 @@ class ScriptedModel:
         if callable(reply):
             reply = reply(request)
         return reply if isinstance(reply, ModelResponse) else ModelResponse(reply)
+
+    def count_tokens(self, request: ModelRequest, timeout_sec: float) -> Optional[int]:
+        return None

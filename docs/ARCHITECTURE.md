@@ -266,9 +266,9 @@ frontend/src/
 - **Optional MCP server (`mcp_server.py`, `mcp_contracts.py`, `mcp_disclosure.py`):** A local stdio server exposing the same four tools. It needs Python 3.11+ and `requirements-agent.lock`, and starts only for datasets the operator declares `SYNTHETIC` (a declaration it cannot verify). Its results are not passed through the verifier (`verification: "NOT_PERFORMED"`). See [MCP_SERVER.md](MCP_SERVER.md).
 
 ### 9. Bounded Investigation Runtime — Phase 7C (`src/agent/`)
-- **Strict read-only boundary:** `src/agent/` never imports Neo4j, Cypher, network, filesystem, or subprocess modules; it reaches telemetry exclusively through `DisclosureGateway` (`src/investigation/mcp_disclosure.py`) and is audited symbol-by-symbol by `tests/test_agent_security_ast.py`.
+- **Strict read-only boundary:** `src/agent/` never imports Neo4j, Cypher, filesystem, or subprocess modules; it reaches telemetry exclusively through `DisclosureGateway` (`src/investigation/mcp_disclosure.py`) and is audited symbol-by-symbol by `tests/test_agent_security_ast.py` (with a single file-scoped `http.client` `HTTPConnection`/`HTTPException` allowlist for `src/agent/loopback.py` only).
 - **State machine, policies, claim checking, and gates (`runtime.py`, `policies.py`, `claims.py`, `gates.py`, `brief.py`, `budget.py`, `context.py`, `contracts.py`, `observations.py`, `models_mock.py`):** Runs one bounded investigation over a dataset declared `SYNTHETIC` (refusing `RESTRICTED` and `PUBLIC`), checks every structured claim against disclosed tool views, and sets the final advisory disposition in code.
-- **No real model:** Only scripted, placeholder rule, trivial, and stand-in mock policies are implemented; no real model adapter is included or authorized. CLI: `python -m scripts.run_agent_investigation --routing-domain-id <domain> --event-id <id> --dataset-classification SYNTHETIC` (`LOW_PRIORITY_REVIEW` is disabled in the CLI). See [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
+- **Opt-in local loopback adapter (`loopback.py`, mock-server-tested only):** Connects only to literal `127.0.0.1` or `::1` when `RunConfig.allow_loopback_model=True` (fail-closed default `False`; `"REMOTE"` always refused), with no proxies, no redirects, bounded sizes/deadlines, and optional `/tokenize` counting. Unselectable from the CLI (`scripts/run_agent_investigation.py`), with no real model downloaded (`LOW_PRIORITY_REVIEW` remains disabled in the CLI). Loopback transport does not prove local inference. See [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
 
 ---
 
@@ -325,14 +325,15 @@ network-security-graph-analytics/
 ├── src/
 │   ├── config.py                  # Environment-based configuration with lazy loading
 │   ├── main.py                    # Legacy V1 CLI entry point (--migrate support)
-│   ├── agent/                     # Phase 7C bounded read-only investigation runtime (no real model)
+│   ├── agent/                     # Phase 7C bounded read-only investigation runtime (no real model downloaded)
 │   │   ├── brief.py               # Advisory brief, narrative checks & claimcheck report
 │   │   ├── budget.py              # Validated call, turn, token, context & wall-clock budgets
 │   │   ├── claims.py              # Structured claim checker against disclosed views
 │   │   ├── context.py             # Bounded view compaction & prompt rendering
 │   │   ├── contracts.py           # Strict action, hypothesis & claim parsers
 │   │   ├── gates.py               # Disposition gates & coverage checks
-│   │   ├── models_mock.py         # In-process scripted stand-in model adapter contract
+│   │   ├── loopback.py            # Opt-in literal loopback HTTP chat adapter (mock-server-tested only; CLI-disabled)
+│   │   ├── models_mock.py         # Model adapter contract & in-process scripted stand-in
 │   │   ├── observations.py        # Disclosed observation store & ledger integrity checks
 │   │   ├── policies.py            # Scripted, rule, trivial & stand-in model policies
 │   │   └── runtime.py             # Bounded investigation state machine via DisclosureGateway
@@ -389,7 +390,8 @@ network-security-graph-analytics/
     ├── fixtures/
     │   └── demo_v2/               # Deterministic RFC 5737 synthetic Zeek & Suricata demo fixtures
     ├── conftest.py                # Pytest fixtures and mock factories
-    ├── test_agent_*.py            # Phase 7C runtime, policies, claims, gates, CLI, hostile & AST security tests
+    ├── loopback_mock_server.py    # Isolated stdlib loopback HTTP mock server for Phase 7C M5a tests
+    ├── test_agent_*.py            # Phase 7C runtime, loopback, policies, claims, gates, CLI, hostile & AST security tests
     ├── test_alert_parser.py       # V1 alert parsing tests
     ├── test_anomaly_*.py          # Phase 6/6B temporal, detector, evaluation & live Neo4j streaming parity tests
     ├── test_api_*.py              # API endpoint unit & live Neo4j tests
