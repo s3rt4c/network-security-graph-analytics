@@ -16,13 +16,10 @@ Verifies against disposable Neo4j 5.26.29:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import sys
 
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -47,7 +44,6 @@ from scripts.profile_neo4j_queries import (
     list_database_indexes,
     profile_single_query,
     run_performance_profile,
-    validate_disposable_neo4j_uri,
     verify_null_timestamp_visibility,
 )
 from src.graph.read_repository import Neo4jReadRepository
@@ -62,44 +58,11 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
-def perf_live_driver():
-    """Connect to disposable loopback Neo4j only when RUN_NEO4J_INTEGRATION=1."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but NEO4J_TEST_* environment variables are incomplete"
-        )
-
-    validated_uri = validate_disposable_neo4j_uri(test_uri)
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(validated_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {validated_uri}: {exc}")
-
-    ensure_schema(driver)
-    with driver.session() as session:
+def perf_live_driver(disposable_neo4j):
+    ensure_schema(disposable_neo4j)
+    with disposable_neo4j.session() as session:
         session.run("CALL db.awaitIndexes(60)").consume()
-        # Remove any orphaned zero-relationship 'default' RoutingDomain left by
-        # preceding V1 migration integration tests in the shared CI service container.
-        session.run(
-            "MATCH (rd:RoutingDomain {domain_id: 'default'}) WHERE NOT (rd)--() DELETE rd"
-        ).consume()
-
-    yield driver
-
-    if driver is not None:
-        driver.close()
+    return disposable_neo4j
 
 
 def _query_by_name(report: dict, variant: str, name: str) -> dict:

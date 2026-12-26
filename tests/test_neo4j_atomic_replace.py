@@ -4,46 +4,17 @@ Live Neo4j integration tests for Phase 6.5 Atomic Workspace Replacement & Rollba
 Strictly opt-in via RUN_NEO4J_INTEGRATION=1. Uses synthetic TEST-NET-2 / RFC 5737 data only.
 """
 
-import os
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import ServiceUnavailable, AuthError
 
 from src.graph.schema import ensure_schema
-from src.graph.repository import Neo4jRepository, CYPHER_SCOPED_CLEANUP
+from src.graph.repository import Neo4jRepository
 from src.graph.read_repository import Neo4jReadRepository
 from src.ingestion.models import TrafficRecord, AlertRecord
 
 
 @pytest.fixture(scope="module")
-def live_driver():
-    """Connect to live test Neo4j instance when RUN_NEO4J_INTEGRATION=1 is set."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip("RUN_NEO4J_INTEGRATION=1 set but NEO4J_TEST_* environment variables are missing.")
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    yield driver
-
-    # Clean up test database after all tests in module
-    if driver is not None:
-        with driver.session() as session:
-            session.run(CYPHER_SCOPED_CLEANUP).consume()
-        driver.close()
+def live_driver(disposable_neo4j):
+    return disposable_neo4j
 
 
 @pytest.mark.integration

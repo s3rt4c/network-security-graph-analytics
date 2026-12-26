@@ -11,13 +11,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 import io
 import json
-import os
 import threading
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
-from neo4j import GraphDatabase, unit_of_work
-from neo4j.exceptions import AuthError, ClientError, ServiceUnavailable
+from neo4j import unit_of_work
+from neo4j.exceptions import ClientError
 
 from src.api.app import (
     NEO4J_LOCK_CLIENT_STOPPED_CODES,
@@ -25,7 +24,6 @@ from src.api.app import (
     create_app,
 )
 from src.api.dependencies import get_read_repository, get_write_repository
-from src.config import get_neo4j_driver_kwargs
 from src.graph.read_repository import Neo4jReadRepository
 from src.graph.repository import (
     CYPHER_SCOPED_CLEANUP,
@@ -38,39 +36,8 @@ from src.services.import_service import _IMPORT_MUTATION_LOCK
 
 
 @pytest.fixture(scope="module")
-def live_timeout_driver():
-    """Connect to the disposable Neo4j 5.x test database using validated API driver kwargs."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but required test configuration "
-            "(NEO4J_TEST_URI, NEO4J_TEST_USERNAME, NEO4J_TEST_PASSWORD) is incomplete"
-        )
-
-    driver = None
-    try:
-        driver_kwargs = get_neo4j_driver_kwargs(profile="api")
-        driver = GraphDatabase.driver(
-            test_uri,
-            auth=(test_user, test_pass),
-            **driver_kwargs,
-        )
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_timeout_driver(disposable_neo4j):
+    return disposable_neo4j
 
 
 @pytest.mark.integration
@@ -142,8 +109,7 @@ def _hold_exclusive_node_lock(driver, *, label: str, key_prop: str, key_val: str
     def _lock_holder() -> None:
         try:
             with driver.session() as lock_session:
-                tx = lock_session.begin_transaction()
-                try:
+                with lock_session.rollback_only() as tx:
                     rec = tx.run(
                         f"MATCH (n:{label} {{{key_prop}: $val}}) "
                         f"SET n._lock_holder = 1 RETURN n.{key_prop} AS k",
@@ -155,11 +121,6 @@ def _hold_exclusive_node_lock(driver, *, label: str, key_prop: str, key_val: str
                         )
                     lock_acquired.set()
                     release_lock.wait(timeout=20.0)
-                finally:
-                    try:
-                        tx.rollback()
-                    except Exception:
-                        pass
         except BaseException as exc:  # pragma: no cover - surfaced to caller thread
             holder_errors.append(exc)
             lock_acquired.set()
@@ -175,6 +136,8 @@ def _hold_exclusive_node_lock(driver, *, label: str, key_prop: str, key_val: str
         release_lock.set()
         thread.join(timeout=10.0)
         assert not thread.is_alive(), "Lock-holder thread failed to terminate cleanly"
+        if holder_errors:
+            raise holder_errors[0]
 
 
 @pytest.mark.integration

@@ -142,7 +142,7 @@ When two overlapping Zeek flows (`CDemoCorpAmbig01` and `CDemoCorpAmbig02`) shar
 docker compose up -d neo4j-test
 ```
 
-Wait until `neo4j-test` reports `healthy`. Credentials in [compose.yaml](compose.yaml) (`neo4j` / `phase6-test-password`) are **strictly test-only defaults for disposable local containers** — never use them in shared or production environments.
+The demo publishes HTTP and Bolt only on `127.0.0.1` (ports `17474` and `17687`). Wait until `neo4j-test` reports `healthy`. Credentials in [compose.yaml](compose.yaml) (`neo4j` / `phase6-test-password`) are **strictly test-only defaults for disposable local containers** — never use them in shared or production environments.
 
 ### 2. Configure Session Environment & Disposable Target Confirmation
 
@@ -304,6 +304,32 @@ Every pull request and push to `main` runs a [GitHub Actions CI workflow](.githu
 Additional jobs test the optional MCP server on Ubuntu (Python 3.11 and 3.14, with live Neo4j) and Windows (Python 3.14, without Neo4j).
 
 > Note: Backend unit tests run against both Python 3.10 and Python 3.14 for compatibility; the unique automated test count is **`2,181`** (`1,820` backend non-integration tests + `116` live Neo4j integration tests + `42` MCP protocol tests + `10` MCP live tests + `193` frontend Vitest tests), plus the real-stack Playwright Chromium V2 E2E smoke test.
+
+### Disposable integration runs
+
+The live pytest suite, browser smoke and MCP synthetic helper require exclusive ownership.
+For an authorized local run, use a trusted local Docker daemon with
+`neo4j:5.26.29-community` already available and an unused loopback port.
+The runner creates a new container with temporary storage and stops only its recorded ID.
+It cannot reuse Compose, a manually supplied database or a remote Docker context.
+Use a fresh shell and supply a new test-only password of at least eight characters as
+`NEO4J_TEST_PASSWORD`. Keep it out of files and command arguments.
+
+```bash
+export RUN_NEO4J_INTEGRATION=1 NEO4J_TEST_MANAGED=1
+export NEO4J_TEST_URI=bolt://127.0.0.1:27687 NEO4J_TEST_USERNAME=neo4j
+python -m pytest -m integration -v
+```
+
+Run serially, without other writers. Only database `neo4j` is supported.
+CI supplies the job service ID instead of the local managed flag.
+Each run checks container identity and port, compares the in-container database ID to
+the Bolt connection, and requires an empty graph with only default lookup indexes.
+A changed identity, unexpected graph or unacknowledged commit blocks further writes.
+If interrupted, inspect the reported failure and verify ownership before disposing of
+any residual resources. Never retry cleanup against a replacement database.
+See [browser smoke](docs/V2_END_TO_END_DEMO.md#9-react-frontend--automated-browser-smoke-steps)
+and [MCP synthetic data](docs/MCP_SERVER.md#synthetic-demonstration-data).
 
 ---
 

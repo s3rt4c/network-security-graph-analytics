@@ -10,7 +10,7 @@ mutations, and cleans up ONLY entities owned by this run.
 
 Safety Guards (Fail-Closed):
   - Requires explicit RUN_NEO4J_INTEGRATION=1 and NEO4J_TEST_* credentials.
-  - Rejects any non-loopback NEO4J_TEST_URI host (allows only localhost, 127.0.0.1, ::1).
+  - Requires a fresh managed instance on direct IPv4 loopback Bolt.
   - Refuses to mutate or delete data if the target Neo4j database is non-empty
     (`MATCH (n) RETURN count(n)` must equal 0 before any schema DDL or writes).
   - Refuses to run if local ports 127.0.0.1:8000 or 127.0.0.1:5173 are already occupied,
@@ -19,7 +19,7 @@ Safety Guards (Fail-Closed):
 Prerequisites:
   - RUN_NEO4J_INTEGRATION=1
   - NEO4J_TEST_URI (local loopback Bolt URI), NEO4J_TEST_USERNAME, NEO4J_TEST_PASSWORD
-  - Empty disposable Neo4j instance (e.g. fresh `docker compose up -d neo4j-test`)
+  - CI job service or explicit NEO4J_TEST_MANAGED=1 (see README)
   - Playwright Chromium browser installed (`playwright` package + `playwright install chromium`)
   - Frontend dependencies installed under `frontend/`
 """
@@ -37,32 +37,27 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
-
-from neo4j import GraphDatabase
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.config import get_neo4j_driver_kwargs
+from tests.disposable_neo4j import OwnedDriver, UnsafeTarget, configuration, disposable_driver
 from src.correlation import CorrelationPolicy
 from src.graph.schema import ensure_schema
 from src.ingestion.v2_models import format_canonical_decimal
 from src.services.v2_demo_helpers import (
-    ALLOWED_NEO4J_SCHEMES as _ALLOWED_NEO4J_SCHEMES,
     DEMO_BRANCH_DOMAIN as _BRANCH_DOMAIN,
     DEMO_CORP_DOMAIN as _CORP_DOMAIN,
     DEMO_DIR as _DEMO_DIR,
     DEMO_DOMAINS,
     DEMO_RULESET_NS as _DEMO_RULESET_NS,
-    LOOPBACK_HOSTS as _LOOPBACK_HOSTS,
-    assert_database_is_empty as _shared_assert_database_is_empty,
     cleanup_owned_entities as _shared_cleanup_owned_entities,
     precompute_demo_entity_ids as _shared_precompute_demo_entity_ids,
-    require_disposable_neo4j_env as _shared_require_disposable_neo4j_env,
     snapshot_full_disposable_graph as _shared_snapshot_full_disposable_graph,
     validate_disposable_neo4j_uri as _shared_validate_disposable_neo4j_uri,
 )
@@ -82,12 +77,15 @@ def validate_disposable_neo4j_uri(uri: str) -> str:
 
 
 def _require_disposable_neo4j_env() -> Dict[str, str]:
-    return _shared_require_disposable_neo4j_env()
+    return configuration()
 
 
 def _assert_database_is_empty(driver) -> None:
     """Fail closed if the target Neo4j database already contains any nodes."""
-    _shared_assert_database_is_empty(driver)
+    with driver.session(database="neo4j") as session:
+        row = session.run("MATCH (n) RETURN count(n) AS total_nodes").single()
+        if row is None or type(row["total_nodes"]) is not int or row["total_nodes"] != 0:
+            raise UnsafeTarget("Refusing unverified or non-empty Neo4j database.")
 
 
 def _assert_port_available(host: str, port: int) -> None:
@@ -128,6 +126,8 @@ def _cleanup_owned_entities(
     domain_ids: Iterable[str],
 ) -> None:
     """Remove ONLY exact entities owned by this smoke run, preserving any unrelated relationships."""
+    if not isinstance(driver, OwnedDriver):
+        raise UnsafeTarget("Smoke cleanup requires an owned driver.")
     _shared_cleanup_owned_entities(
         driver,
         event_ids=event_ids,
@@ -143,30 +143,18 @@ def _snapshot_full_disposable_graph(driver) -> Dict[str, Any]:
     return _shared_snapshot_full_disposable_graph(driver, domains=_DEMO_DOMAINS)
 
 
-def _run_cli(args: List[str], env: Dict[str, str]) -> None:
-    completed = subprocess.run(
-        [sys.executable, "-m", *args],
-        cwd=_REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(
-            f"CLI command failed ({' '.join(args)}): "
-            f"stdout={completed.stdout}\nstderr={completed.stderr}"
-        )
+def _run_cli(args: List[str], env: Dict[str, str], driver: OwnedDriver) -> None:
+    """Run the real CLI entry point with all new connections bound to this run."""
+    if not isinstance(driver, OwnedDriver):
+        raise UnsafeTarget("Smoke CLI requires an owned driver.")
+    from src.services import correlation_service, suricata_ingestion, zeek_ingestion
 
-
-def _read_log_tail(log_path: Optional[Path], max_chars: int = 2000) -> str:
-    if log_path is None or not log_path.exists():
-        return ""
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return text[-max_chars:]
+    commands = {module.__name__: module.main for module in (
+        zeek_ingestion, suricata_ingestion, correlation_service,
+    )}
+    with patch.dict(os.environ, env), driver.bind_client_drivers():
+        if commands[args[0]](args[1:]) != 0:
+            raise RuntimeError("Smoke seeding failed. Check for residual data.")
 
 
 def _wait_for_http(
@@ -188,10 +176,8 @@ def _wait_for_http(
         if proc is not None:
             rc = proc.poll()
             if rc is not None:
-                tail = _read_log_tail(log_path)
                 raise RuntimeError(
                     f"Owned child process exited early with code {rc} before {url} became ready."
-                    + (f"\nProcess log tail:\n{tail}" if tail else "")
                 )
         try:
             with urlopen(url, timeout=2.0) as resp:
@@ -207,13 +193,11 @@ def _wait_for_http(
                 else:
                     last_err = f"HTTP status {resp.status}"
         except (URLError, OSError) as exc:
-            last_err = str(exc)
+            last_err = type(exc).__name__
         time.sleep(0.25)
 
-    tail = _read_log_tail(log_path)
     raise RuntimeError(
         f"Timed out waiting for {url}: {last_err}"
-        + (f"\nProcess log tail:\n{tail}" if tail else "")
     )
 
 
@@ -265,9 +249,17 @@ def _terminate_proc(proc: subprocess.Popen | None) -> None:
 
 
 def run_browser_smoke() -> None:
+    cfg = _require_disposable_neo4j_env()
+    with disposable_driver() as driver:
+        _smoke_on_owned_target(driver, cfg)
+    print("V2 BROWSER E2E SMOKE PASSED: read-only flow and owned cleanup verified.")
+
+
+def _smoke_on_owned_target(driver: OwnedDriver, cfg: Dict[str, str]) -> None:
     from playwright.sync_api import sync_playwright
 
-    cfg = _require_disposable_neo4j_env()
+    if not isinstance(driver, OwnedDriver):
+        raise UnsafeTarget("Smoke requires an owned driver.")
     owned = _precompute_demo_entity_ids()
 
     sub_env = {
@@ -278,12 +270,6 @@ def run_browser_smoke() -> None:
         "DATA_IMPORT_ENABLED": "false",
     }
 
-    driver = GraphDatabase.driver(
-        cfg["uri"],
-        auth=(cfg["username"], cfg["password"]),
-        **get_neo4j_driver_kwargs(profile="cli"),
-    )
-    cleanup_authorized = False
     smoke_succeeded = False
     api_proc: subprocess.Popen | None = None
     vite_proc: subprocess.Popen | None = None
@@ -301,7 +287,6 @@ def run_browser_smoke() -> None:
         _assert_port_available(_VITE_HOST, _VITE_PORT)
 
         ensure_schema(driver)
-        cleanup_authorized = True
 
         # 1. Seed synthetic demo dataset via REAL CLIs (Zeek + Suricata + Phase 4B)
         _run_cli(
@@ -316,7 +301,7 @@ def run_browser_smoke() -> None:
                 "--source-provenance",
                 "phase4e-corp-zeek",
             ],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             [
@@ -334,7 +319,7 @@ def run_browser_smoke() -> None:
                 "--source-provenance",
                 "phase4e-corp-eve",
             ],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             [
@@ -348,7 +333,7 @@ def run_browser_smoke() -> None:
                 "--source-provenance",
                 "phase4e-branch-zeek",
             ],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             [
@@ -366,15 +351,15 @@ def run_browser_smoke() -> None:
                 "--source-provenance",
                 "phase4e-branch-eve",
             ],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             ["src.services.correlation_service", "--routing-domain-id", _CORP_DOMAIN],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             ["src.services.correlation_service", "--routing-domain-id", _BRANCH_DOMAIN],
-            sub_env,
+            sub_env, driver,
         )
 
         # Establish one genuine unverified_incomplete edge (Alert EF with candidate_cap=1)
@@ -397,7 +382,7 @@ def run_browser_smoke() -> None:
                 "--source-provenance",
                 "phase4e-corp-rival-zeek",
             ],
-            sub_env,
+            sub_env, driver,
         )
         _run_cli(
             [
@@ -407,7 +392,7 @@ def run_browser_smoke() -> None:
                 "--event-id",
                 alert_ef.event_id,
             ],
-            sub_env,
+            sub_env, driver,
         )
 
         pre_browser_snapshot = _snapshot_full_disposable_graph(driver)
@@ -1524,7 +1509,6 @@ def run_browser_smoke() -> None:
         )
 
         smoke_succeeded = True
-        print("V2 BROWSER E2E SMOKE PASSED: Neo4j -> FastAPI -> React Chromium read-only flow verified.")
     finally:
         _terminate_proc(vite_proc)
         _terminate_proc(api_proc)
@@ -1533,7 +1517,7 @@ def run_browser_smoke() -> None:
         if api_log_fh is not None:
             api_log_fh.close()
         shutil.rmtree(temp_dir, ignore_errors=True)
-        if cleanup_authorized:
+        if smoke_succeeded:
             _cleanup_owned_entities(
                 driver,
                 event_ids=owned["event_ids"],
@@ -1542,14 +1526,7 @@ def run_browser_smoke() -> None:
                 scoped_ids=owned["scoped_ids"],
                 domain_ids=owned["domain_ids"],
             )
-            if smoke_succeeded:
-                with driver.session() as session:
-                    remaining = session.run("MATCH (n) RETURN count(n) AS cnt").single()["cnt"]
-                    if remaining != 0:
-                        raise RuntimeError(
-                            f"Post-smoke cleanup left {remaining} residual node(s) in disposable Neo4j."
-                        )
-        driver.close()
+            driver.require_empty()
 
 
 def _run_intercepted_resilience_browser_checks(

@@ -10,7 +10,7 @@ Exercises the entire real pipeline against a disposable local Neo4j instance:
 
 Safety Guarantees (Fail-Closed):
   - Strictly opt-in via RUN_NEO4J_INTEGRATION=1 and NEO4J_TEST_* environment variables.
-  - Rejects any non-loopback NEO4J_TEST_URI host (allows only localhost, 127.0.0.1, ::1).
+  - Requires a fresh managed instance on direct IPv4 loopback Bolt.
   - Isolates each test run inside unique per-run `demo-v2-*-<run_id>` RoutingDomains
     and ruleset namespaces, verifies zero pre-existing entities before writing, and
     never executes unconditional pre-test `DETACH DELETE` against shared domains.
@@ -23,16 +23,12 @@ from __future__ import annotations
 from decimal import Decimal
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Set
-from urllib.parse import urlparse
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
 from src.api.app import create_app
 from src.correlation import CorrelationPolicy
@@ -53,56 +49,26 @@ from src.services.suricata_ingestion import (
     ingest_suricata_eve_file,
     main as suricata_cli_main,
 )
+from src.services.v2_demo_helpers import validate_disposable_neo4j_uri as _validate_uri
 from src.services.zeek_ingestion import (
     ingest_zeek_conn_file,
     main as zeek_cli_main,
 )
+from tests.disposable_neo4j import OwnedDriver, UnsafeTarget, configuration
 
 pytestmark = pytest.mark.integration
 
 _DEMO_DIR = Path(__file__).resolve().parent / "fixtures" / "demo_v2"
 _ZEEK_SENSOR = "zeek-demo-01"
 _SURICATA_SENSOR = "suricata-demo-01"
-_ALLOWED_NEO4J_SCHEMES = frozenset({"bolt", "neo4j", "bolt+s", "bolt+ssc", "neo4j+s", "neo4j+ssc"})
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 def validate_disposable_neo4j_uri(uri: str) -> str:
-    """Validate that a Neo4j URI targets only a local loopback disposable endpoint.
-
-    Never assumes a URI is disposable merely because its hostname contains 'test' or 'demo'.
-    """
-    if not isinstance(uri, str) or not uri.strip():
-        raise ValueError("NEO4J_TEST_URI must be a non-empty Bolt/Neo4j URI.")
-    cleaned = uri.strip()
-    parsed = urlparse(cleaned)
-
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in _ALLOWED_NEO4J_SCHEMES:
-        raise ValueError(
-            f"Unsupported NEO4J_TEST_URI scheme {parsed.scheme!r}. "
-            f"Allowed schemes: {sorted(_ALLOWED_NEO4J_SCHEMES)}."
-        )
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError(
-            "NEO4J_TEST_URI must not contain embedded credentials; "
-            "pass credentials via NEO4J_TEST_USERNAME and NEO4J_TEST_PASSWORD."
-        )
-    host = (parsed.hostname or "").lower()
-    if host not in _LOOPBACK_HOSTS:
-        raise ValueError(
-            f"Refusing to run integration tests against non-loopback Neo4j host "
-            f"{parsed.hostname!r} (URI: {cleaned!r}). Only local loopback hosts "
-            f"{sorted(_LOOPBACK_HOSTS)} are permitted."
-        )
+    """General loopback validation. The write guard additionally requires direct Bolt."""
     try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f"Invalid port in NEO4J_TEST_URI {cleaned!r}: {exc}") from exc
-    if port is not None and not (1 <= port <= 65535):
-        raise ValueError(f"Out-of-range port in NEO4J_TEST_URI {cleaned!r}: {port}")
-
-    return cleaned
+        return _validate_uri(uri)
+    except (ValueError, RuntimeError):
+        raise ValueError("Invalid loopback Neo4j URI.") from None
 
 
 def _make_run_scope() -> Dict[str, str]:
@@ -119,43 +85,16 @@ def _make_run_scope() -> Dict[str, str]:
 
 
 @pytest.fixture(scope="module")
-def neo4j_test_config() -> Dict[str, str]:
-    """Require explicit opt-in and validated local loopback NEO4J_TEST_* configuration."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    uri = os.environ.get("NEO4J_TEST_URI")
-    username = os.environ.get("NEO4J_TEST_USERNAME")
-    password = os.environ.get("NEO4J_TEST_PASSWORD")
-    if not uri or not username or not password:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but NEO4J_TEST_* environment variables are incomplete"
-        )
-    try:
-        validated_uri = validate_disposable_neo4j_uri(uri)
-    except ValueError as exc:
-        pytest.fail(f"Unsafe NEO4J_TEST_URI rejected: {exc}")
-    return {"uri": validated_uri, "username": username, "password": password}
+def neo4j_test_config(disposable_neo4j):
+    return configuration()
 
 
 @pytest.fixture(scope="module")
-def live_driver(neo4j_test_config: Dict[str, str]):
-    """Connect to the disposable Neo4j test container and verify schema readiness."""
-    driver = None
-    try:
-        driver = GraphDatabase.driver(
-            neo4j_test_config["uri"],
-            auth=(neo4j_test_config["username"], neo4j_test_config["password"]),
-        )
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to disposable Neo4j at {neo4j_test_config['uri']}: {exc}")
-
-    ensure_schema(driver)
-    yield driver
-    driver.close()
+def live_driver(disposable_neo4j):
+    # Includes the CLI main functions, demo lifecycle and API lifespan.
+    with disposable_neo4j.bind_client_drivers():
+        ensure_schema(disposable_neo4j)
+        yield disposable_neo4j
 
 
 def _assert_domains_and_rulesets_clean(
@@ -238,6 +177,8 @@ def _cleanup_owned_entities(
     domain_ids: Iterable[str] = (),
 ) -> None:
     """Safely remove ONLY exact synthetic entities owned by this test run."""
+    if not isinstance(driver, OwnedDriver):
+        raise UnsafeTarget("E2E cleanup requires an owned driver.")
     e_list = list(event_ids)
     o_list = list(obs_ids)
     d_list = list(def_ids)

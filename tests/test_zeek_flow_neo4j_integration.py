@@ -8,11 +8,8 @@ Executes against the disposable Neo4j 5.26 CI container; never targets unknown d
 from dataclasses import replace
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
 from src.graph.read_repository import Neo4jReadRepository
 from src.graph.repository import (
@@ -30,35 +27,9 @@ OVERLAPPING_FIXTURE = FIXTURE_DIR / "conn_overlapping_rfc1918.jsonl"
 
 
 @pytest.fixture(scope="module")
-def live_driver():
-    """Connect to live test Neo4j instance only when RUN_NEO4J_INTEGRATION=1 is set."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but NEO4J_TEST_URI / NEO4J_TEST_USERNAME / "
-            "NEO4J_TEST_PASSWORD are incomplete"
-        )
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    ensure_schema(driver)
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_driver(disposable_neo4j):
+    ensure_schema(disposable_neo4j)
+    return disposable_neo4j
 
 
 def _cleanup_test_entities(driver, obs_ids, scoped_ids, domain_ids):

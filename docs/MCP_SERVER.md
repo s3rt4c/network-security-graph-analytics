@@ -49,13 +49,16 @@ No tool argument can change any of these.
 
 ### Synthetic demonstration data
 
-With a **disposable** Neo4j and `RUN_NEO4J_INTEGRATION=1` plus `NEO4J_TEST_URI`, `NEO4J_TEST_USERNAME`
-and `NEO4J_TEST_PASSWORD` set:
+Use the [managed disposable test setup](../README.md#disposable-integration-runs).
+Run `python -m tests.mcp_synthetic_data` in that shell. It prints synthetic seed IDs
+for `mcp7b-corp` and holds the exclusive run open. Point the read-only server at
+the corresponding test URI, username and password using its `NEO4J_*` settings.
 
-```bash
-python -m tests.mcp_synthetic_data          # writes domain mcp7b-corp, prints seed IDs
-python -m tests.mcp_synthetic_data --clean
-```
+Stop the client and server first. Press Ctrl+C in the seeding terminal or run the
+printed `python -m tests.mcp_synthetic_data --clean <run-id>` command from a second
+shell with the same test settings. The command requests cleanup from the live owner.
+Check that terminal for completion. A bare `--clean` cannot establish ownership.
+A failed or terminated run cannot be adopted by another process.
 
 ## Client setup: Claude Code
 

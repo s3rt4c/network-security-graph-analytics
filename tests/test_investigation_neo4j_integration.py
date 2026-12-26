@@ -31,8 +31,6 @@ import time
 from typing import Optional
 
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
 import scripts.run_deterministic_dossier as dossier_cli
 from src.correlation import CorrelationPolicy, CorrelationStatus, alert_to_snapshot
@@ -77,28 +75,9 @@ _TEST_SID = 990001
 
 
 @pytest.fixture(scope="module")
-def live_driver():
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1)")
-
-    uri = os.environ.get("NEO4J_TEST_URI")
-    user = os.environ.get("NEO4J_TEST_USERNAME")
-    password = os.environ.get("NEO4J_TEST_PASSWORD")
-    if not uri or not user or not password:
-        pytest.skip("NEO4J_TEST_* environment variables are incomplete")
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(uri, auth=(user, password))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to disposable test Neo4j at {uri}: {exc}")
-
-    ensure_schema(driver)
-    yield driver
-    driver.close()
+def live_driver(disposable_neo4j):
+    ensure_schema(disposable_neo4j)
+    return disposable_neo4j
 
 
 def _make_flow(
@@ -276,26 +255,8 @@ def _compute_full_db_canonical_digest(driver) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _cleanup_test_domains(driver) -> None:
-    with driver.session() as s:
-        s.run(
-            """
-            MATCH (n)
-            WHERE n.routing_domain_id IN $domains
-               OR (n:RoutingDomain AND n.domain_id IN $domains)
-               OR (n:AlertDefinition AND n.ruleset_namespace = 'inv7a-ns')
-               OR (n:AlertEvent AND n.source_provenance = 'test_investigation_neo4j_integration')
-               OR (n:FlowObservation AND n.source_provenance = 'test_investigation_neo4j_integration')
-               OR (n:IPAddress AND (n.scoped_id STARTS WITH 'inv7a-' OR n.address = '10.77.77.77'))
-            DETACH DELETE n
-            """,
-            domains=[_DOM_CORP, _DOM_BRANCH],
-        )
-
-
 @pytest.fixture(scope="module")
 def seeded_graph(live_driver):
-    _cleanup_test_domains(live_driver)
     write_repo = Neo4jRepository(live_driver)
     corr_repo = Neo4jCorrelationRepository(live_driver)
 
@@ -456,7 +417,6 @@ def seeded_graph(live_driver):
         "corp_alert_legacy": corp_alert_legacy,
         "corp_alert_unver": corp_alert_unver,
     }
-    _cleanup_test_domains(live_driver)
 
 
 def test_explain_every_approved_registry_query_is_read_only(live_driver) -> None:

@@ -5,11 +5,8 @@ Verifies the complete FastAPI route stack, dependency injection, and Pydantic re
 serialization against a real, disposable Neo4j instance.
 """
 
-import os
 import pytest
 from fastapi.testclient import TestClient
-from neo4j import GraphDatabase
-from neo4j.exceptions import ServiceUnavailable, AuthError
 
 from src.api.app import create_app
 from src.api.dependencies import get_read_repository
@@ -20,34 +17,8 @@ from src.ingestion.models import TrafficRecord, AlertRecord
 
 
 @pytest.fixture(scope="module")
-def live_neo4j_driver():
-    """Attempt connecting to live test Neo4j only when explicitly enabled via environment."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but required test configuration "
-            "(NEO4J_TEST_URI, NEO4J_TEST_USERNAME, NEO4J_TEST_PASSWORD) is incomplete"
-        )
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_neo4j_driver(disposable_neo4j):
+    return disposable_neo4j
 
 
 @pytest.fixture(scope="module")
@@ -100,14 +71,6 @@ def api_test_client(live_neo4j_driver):
     yield client
 
     app.dependency_overrides.clear()
-
-    # Scoped cleanup
-    test_ips = ["198.51.100.101", "198.51.100.102", "198.51.100.103"]
-    test_l2s = ["02:00:00:51:aa:01", "02:00:00:51:aa:02", "02:00:00:51:aa:03"]
-    with live_neo4j_driver.session() as session:
-        session.run("MATCH (fact:AlertFact) WHERE fact.sid = 7777001 DETACH DELETE fact").consume()
-        session.run("MATCH (ip:IPAddress) WHERE ip.address IN $ips DETACH DELETE ip", ips=test_ips).consume()
-        session.run("MATCH (l2:Layer2Identifier) WHERE l2.identifier IN $l2s DETACH DELETE l2", l2s=test_l2s).consume()
 
 
 @pytest.mark.integration

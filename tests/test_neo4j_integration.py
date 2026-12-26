@@ -11,10 +11,7 @@ Never probes localhost or runs automatically during default pytest runs.
 Uses strictly scoped synthetic identifiers and does NOT perform global database wipes.
 """
 
-import os
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import ServiceUnavailable, AuthError
 
 from src.graph.schema import ensure_schema, migrate_ip_identity_to_scoped, MigrationRequiredError
 from src.graph.repository import Neo4jRepository
@@ -25,34 +22,8 @@ from src.ingestion.alert_parser import parse_alert_file
 
 
 @pytest.fixture(scope="module")
-def live_neo4j_driver():
-    """Attempt connecting to live test Neo4j only when explicitly enabled via environment."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but required test configuration "
-            "(NEO4J_TEST_URI, NEO4J_TEST_USERNAME, NEO4J_TEST_PASSWORD) is incomplete"
-        )
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_neo4j_driver(disposable_neo4j):
+    return disposable_neo4j
 
 
 @pytest.mark.integration
@@ -1216,16 +1187,7 @@ def test_live_overlapping_rfc1918_addresses_and_ambiguity(live_neo4j_driver):
 def test_live_legacy_migration_safety_and_preservation(live_neo4j_driver):
     """TEST B: Verify genuine V1 graph migration preserves nodes, relationships, and is idempotent."""
     with live_neo4j_driver.session() as session:
-        # 1. Clean previous test artifacts (strictly scoped to default/unmigrated test nodes)
-        session.run(
-            "MATCH (ip:IPAddress) "
-            "WHERE ip.scoped_id IN ['default#198.51.100.210', 'default#198.51.100.211'] "
-            "   OR (ip.scoped_id IS NULL AND ip.address IN ['198.51.100.210', '198.51.100.211']) "
-            "DETACH DELETE ip"
-        ).consume()
-        session.run("MATCH (l2:Layer2Identifier {identifier: '02:00:00:9a:00:01'}) DETACH DELETE l2").consume()
-        session.run("MATCH (fact:AlertFact {fact_key: 'test_legacy_fact_1'}) DETACH DELETE fact").consume()
-
+        # 1. The fixture has verified an exclusive target. No pre-emptive deletes.
         # 2. Create genuine un-migrated legacy V1 nodes (scoped_id and routing_domain_id are NULL)
         session.run(
             """

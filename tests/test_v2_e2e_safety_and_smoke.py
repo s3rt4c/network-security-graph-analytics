@@ -8,6 +8,7 @@ without requiring Neo4j or Playwright Chromium.
 
 from __future__ import annotations
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
@@ -21,6 +22,8 @@ from typing import Any, List
 from unittest.mock import MagicMock
 
 import pytest
+
+from tests.disposable_neo4j import OwnedDriver
 
 from tests.test_v2_end_to_end_integration import (
     validate_disposable_neo4j_uri as integration_validate_uri,
@@ -96,8 +99,11 @@ def test_require_disposable_env_fails_closed_on_missing_or_remote_target(
         _smoke._require_disposable_neo4j_env()
 
     monkeypatch.setenv("NEO4J_TEST_URI", "bolt://localhost:17687")
+    with pytest.raises(RuntimeError, match="direct IPv4"):
+        _smoke._require_disposable_neo4j_env()
+    monkeypatch.setenv("NEO4J_TEST_URI", "bolt://127.0.0.1:17687")
     cfg = _smoke._require_disposable_neo4j_env()
-    assert cfg["uri"] == "bolt://localhost:17687"
+    assert cfg["uri"] == "bolt://127.0.0.1:17687"
 
 
 def test_assert_database_is_empty_blocks_non_empty_database():
@@ -120,7 +126,7 @@ def test_run_browser_smoke_skips_cleanup_when_preflight_emptiness_fails(
 ):
     """Verify finally block NEVER runs cleanup if pre-flight database emptiness fails."""
     monkeypatch.setenv("RUN_NEO4J_INTEGRATION", "1")
-    monkeypatch.setenv("NEO4J_TEST_URI", "bolt://localhost:17687")
+    monkeypatch.setenv("NEO4J_TEST_URI", "bolt://127.0.0.1:17687")
     monkeypatch.setenv("NEO4J_TEST_USERNAME", "neo4j")
     monkeypatch.setenv("NEO4J_TEST_PASSWORD", "phase6-test-password")
 
@@ -133,10 +139,12 @@ def test_run_browser_smoke_skips_cleanup_when_preflight_emptiness_fails(
 
     session = MagicMock()
     session.run.return_value.single.return_value = {"total_nodes": 12}
-    fake_driver = MagicMock()
+    fake_driver = MagicMock(spec=OwnedDriver)
     fake_driver.session.return_value.__enter__.return_value = session
     fake_driver.session.return_value.__exit__.return_value = None
-    monkeypatch.setattr(_smoke.GraphDatabase, "driver", MagicMock(return_value=fake_driver))
+    monkeypatch.setattr(_smoke, "disposable_driver", lambda: closing(fake_driver))
+    ddl = MagicMock()
+    monkeypatch.setattr(_smoke, "ensure_schema", ddl)
 
     cleanup_called: List[bool] = []
     monkeypatch.setattr(
@@ -148,6 +156,7 @@ def test_run_browser_smoke_skips_cleanup_when_preflight_emptiness_fails(
     with pytest.raises(RuntimeError, match="non-empty Neo4j database"):
         _smoke.run_browser_smoke()
 
+    ddl.assert_not_called()
     assert cleanup_called == []
     fake_driver.close.assert_called_once()
 
