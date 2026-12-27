@@ -572,6 +572,9 @@ class _Session:
                 except BaseException:
                     self._run.invalidate()
                     raise UnsafeTarget("Lock transaction rollback failed. Discard this run.") from None
+                if _connection_lost(getattr(tx, "_connection", None)):
+                    self._run.invalidate()
+                    raise UnsafeTarget("Lock transaction rollback failed. Discard this run.")
 
 
 def require_owned(driver):

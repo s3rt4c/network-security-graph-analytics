@@ -1929,7 +1929,8 @@ def test_native_close_failure_preserves_primary_error_and_invalidates(fake, mode
             assert caught.value is primary
             assert not run.active
             assert fake.events.count("close") == 1
-            assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))
+            if hasattr(BaseException, "add_note"):
+                assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))
         else:
             def worker(driver):
                 with driver.session():
@@ -1948,4 +1949,36 @@ def test_native_close_failure_preserves_primary_error_and_invalidates(fake, mode
             assert caught.value is primary
             assert not run.active
             assert fake.events.count("close") == 1
-            assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))
+            if hasattr(BaseException, "add_note"):
+                assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))
+
+
+def test_rollback_only_hidden_reset_failure_blocks_finalizer(fake, monkeypatch):
+    from tests.conftest import disposable_neo4j
+
+    timeout = ClientError("application timeout")
+    timeout._neo4j_code = "Neo.ClientError.Transaction.TransactionTimedOut"
+    inject_timeout = False
+
+    def inject(query, _meta):
+        if inject_timeout and query != guard._IDENTITY and "AS nodes" not in query:
+            return timeout
+
+    _install_native_driver(fake, monkeypatch, fault=inject, defunct_on_reset=True)
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+            inject_timeout = True
+            with pytest.raises(guard.UnsafeTarget, match="rollback failed"):
+                with session.rollback_only() as tx:
+                    tx.run("CREATE (n)", key="locked").consume()
+        assert not run.active
+        inject_timeout = False
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert "cleanup" not in fake.mutations
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        assert fake.events.count("close") == 1
