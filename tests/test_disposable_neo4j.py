@@ -1274,9 +1274,12 @@ def test_replacement_timeout_requires_completed_traffic_and_slow_alert(fake, mon
 class _NativeConn:
     """Synthetic Bolt connection driving real neo4j.Session/Result control flow."""
 
-    def __init__(self, db, fault):
+    def __init__(self, db, fault, run_fault=None, defunct_on_reset=False):
         self.db = db
         self.fault = fault
+        self.run_fault = run_fault
+        self.defunct_on_reset = defunct_on_reset
+        self._defunct = False
         self.server_info = SimpleNamespace(
             agent="Neo4j/5.26.29",
             protocol_version=(5, 4),
@@ -1300,7 +1303,7 @@ class _NativeConn:
         return SimpleNamespace(hydration_hooks={}, dehydration_hooks={})
 
     def defunct(self):
-        return False
+        return self._defunct
 
     def closed(self):
         return False
@@ -1348,7 +1351,18 @@ class _NativeConn:
         self.most_recent_qid = qid
         self._results[qid] = (query, records, meta)
         if on_success:
-            self._pending.append((on_success, {"fields": keys, "qid": qid}))
+            run_meta = {"fields": keys, "qid": qid}
+            if self.run_fault:
+                action = self.run_fault(query, run_meta)
+                if isinstance(action, BaseException):
+                    def fail_run(_arg, _exc=action):
+                        self._defunct = True
+                        raise _exc
+                    self._pending.append((fail_run, None))
+                    return
+                if action is not None:
+                    run_meta = action
+            self._pending.append((on_success, run_meta))
 
     def pull(self, *, qid=-1, on_records=None, on_success=None, on_failure=None, **_kwargs):
         key = qid if qid in self._results else (self._next_qid - 1)
@@ -1359,8 +1373,11 @@ class _NativeConn:
                 def fail(_arg, _cb=on_failure, _exc=action):
                     if _cb:
                         _cb({})
-                    self._tx.rollback()
-                    self.is_reset = True
+                    if self.defunct_on_reset:
+                        self._defunct = True
+                    else:
+                        self._tx.rollback()
+                        self.is_reset = True
                     raise _exc
                 self._pending.append((fail, None))
                 return
@@ -1402,9 +1419,11 @@ class _NativeConn:
 class _NativeFakeDriver:
     """Driver adapter returning real neo4j.Session backed by _NativeConn."""
 
-    def __init__(self, db, fault=None):
+    def __init__(self, db, fault=None, run_fault=None, defunct_on_reset=False):
         self.db = db
         self.fault = fault
+        self.run_fault = run_fault
+        self.defunct_on_reset = defunct_on_reset
         self.ssr_enabled = False
         self.pool_config = SimpleNamespace(
             workspace_config=None,
@@ -1412,7 +1431,12 @@ class _NativeFakeDriver:
         )
 
     def acquire(self, **_kwargs):
-        return _NativeConn(self.db, self.fault)
+        return _NativeConn(
+            self.db,
+            self.fault,
+            run_fault=self.run_fault,
+            defunct_on_reset=self.defunct_on_reset,
+        )
 
     def release(self, conn):
         conn.in_use = False
@@ -1433,8 +1457,12 @@ class _NativeFakeDriver:
         self.db.close()
 
 
-def _install_native_driver(fake, monkeypatch, fault=None):
-    native = _NativeFakeDriver(fake, fault=fault)
+def _install_native_driver(
+    fake, monkeypatch, fault=None, *, run_fault=None, defunct_on_reset=False,
+):
+    native = _NativeFakeDriver(
+        fake, fault=fault, run_fault=run_fault, defunct_on_reset=defunct_on_reset,
+    )
 
     def connect(uri, *, auth, **kwargs):
         assert uri == URI and auth == ("neo4j", "fake-test-password")
@@ -1758,3 +1786,166 @@ def test_managed_read_successful_rollback_preserves_recovery(fake, kind):
             next(fixture)
         assert not fake.nodes
         assert fake.events.count("close") == 1
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_native_tx_run_deferred_two_query_failure_blocks_finalizer(fake, monkeypatch, mode):
+    from tests.conftest import disposable_neo4j
+
+    corrupt = False
+
+    def inject(query, meta):
+        if corrupt and query == "RETURN 1":
+            meta["stats"] = 3
+
+    _install_native_driver(fake, monkeypatch, fault=inject)
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+            corrupt = True
+
+            def work(tx):
+                tx.run("RETURN 1")
+                tx.run("RETURN 2").consume()
+
+            with pytest.raises(guard.UnsafeTarget, match="summary") as caught:
+                if mode == "read":
+                    session.execute_read(work)
+                else:
+                    session.execute_write(work)
+            assert isinstance(caught.value.__context__, TypeError)
+            assert fake.events[-1] == "rollback"
+        assert not run.active
+        corrupt = False
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert "cleanup" not in fake.mutations
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        assert fake.events.count("close") == 1
+
+
+@pytest.mark.parametrize("case", [
+    "repo_write_meta", "repo_read_meta", "managed_read_decode", "managed_write_decode",
+])
+def test_native_tx_run_malformed_metadata_and_decode_failure_blocks_finalizer(
+    fake, monkeypatch, case,
+):
+    from src.graph import read_repository, repository
+    from src.ingestion.models import TrafficRecord
+    from tests.conftest import disposable_neo4j
+
+    corrupt = False
+
+    def inject_run(query, run_meta):
+        if not corrupt or query == guard._IDENTITY or "AS nodes" in query:
+            return None
+        if case.endswith("_meta"):
+            return 123
+        return ValueError("corrupt packstream frame")
+
+    _install_native_driver(fake, monkeypatch, run_fault=inject_run)
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+
+        corrupt = True
+        with pytest.raises(guard.UnsafeTarget, match="summary") as caught:
+            if case == "repo_write_meta":
+                repo = repository.Neo4jRepository(driver, write_timeout_sec=0.25)
+                repo.write_traffic_records([
+                    TrafficRecord("src", "dst", "192.0.2.1", "192.0.2.2", "TCP")
+                ])
+            elif case == "repo_read_meta":
+                read_repository.Neo4jReadRepository(driver).list_layer2_identifiers()
+            elif case == "managed_read_decode":
+                with driver.session() as session:
+                    session.execute_read(lambda tx: tx.run("RETURN 1").consume())
+            else:
+                with driver.session() as session:
+                    session.execute_write(lambda tx: tx.run("CREATE (n)", key="second").consume())
+
+        expected_ctx = TypeError if case.endswith("_meta") else ValueError
+        assert isinstance(caught.value.__context__, expected_ctx)
+        assert not run.active
+        corrupt = False
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert "cleanup" not in fake.mutations
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        assert fake.events.count("close") == 1
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_hidden_reset_failure_behind_client_error_blocks_finalizer(fake, monkeypatch, mode):
+    from tests.conftest import disposable_neo4j
+
+    timeout = ClientError("application timeout")
+    timeout._neo4j_code = "Neo.ClientError.Transaction.TransactionTimedOut"
+    inject_timeout = False
+
+    def inject(query, _meta):
+        if inject_timeout and query != guard._IDENTITY and "AS nodes" not in query:
+            return timeout
+
+    _install_native_driver(fake, monkeypatch, fault=inject, defunct_on_reset=True)
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+            inject_timeout = True
+            with pytest.raises(guard.UnsafeTarget, match="rollback uncertain"):
+                if mode == "read":
+                    session.execute_read(lambda tx: tx.run("RETURN 1").consume())
+                else:
+                    session.execute_write(lambda tx: tx.run("CREATE (n)", key="second").consume())
+        assert not run.active
+        inject_timeout = False
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert "cleanup" not in fake.mutations
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        assert fake.events.count("close") == 1
+
+
+@pytest.mark.parametrize("mode", ["immediate", "deferred"])
+def test_native_close_failure_preserves_primary_error_and_invalidates(fake, mode):
+    entered, release = Event(), Event()
+    primary = ValueError("primary worker error")
+
+    with guard.disposable_run() as run, ThreadPoolExecutor(1) as pool:
+        if mode == "immediate":
+            with pytest.raises(ValueError) as caught:
+                with guard.module_driver(run):
+                    fake.failure = "close"
+                    raise primary
+            assert caught.value is primary
+            assert not run.active
+            assert fake.events.count("close") == 1
+            assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))
+        else:
+            def worker(driver):
+                with driver.session():
+                    entered.set()
+                    assert release.wait(5)
+                    raise primary
+
+            with guard.module_driver(run) as driver:
+                future = pool.submit(worker, driver)
+                assert entered.wait(5)
+                fake.failure = "close"
+            assert fake.events.count("close") == 0
+            release.set()
+            with pytest.raises(ValueError) as caught:
+                future.result(timeout=5)
+            assert caught.value is primary
+            assert not run.active
+            assert fake.events.count("close") == 1
+            assert any("Failed to close disposable driver." in note for note in getattr(caught.value, "__notes__", ()))

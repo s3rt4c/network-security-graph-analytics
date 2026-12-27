@@ -18,13 +18,15 @@ import time
 from threading import Lock, RLock, local
 from unittest.mock import patch
 
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, ManagedTransaction, Transaction
 from neo4j.exceptions import AuthError, ClientError, DriverError
 
 try:
     from neo4j._exceptions import BoltError
 except ImportError:  # pragma: no cover - defensive across driver versions
     BoltError = ()
+
+_NATIVE_TX = (ManagedTransaction, Transaction)
 
 from src.config import get_neo4j_driver_kwargs
 from src.services.v2_demo_helpers import (
@@ -303,6 +305,23 @@ def _structural_counts(summary):
     return counts
 
 
+def _guard_evidence(run, exc):
+    if isinstance(exc, ClientError) and not isinstance(exc, AuthError):
+        raise exc
+    run.invalidate()
+    if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
+        raise exc
+    raise UnsafeTarget("Could not obtain result summary.") from None
+
+
+def _connection_lost(conn):
+    if conn is None:
+        return False
+    defunct = getattr(conn, "defunct", None)
+    closed = getattr(conn, "closed", None)
+    return bool((callable(defunct) and defunct()) or (callable(closed) and closed()))
+
+
 class _CheckedResult:
     """Wrap managed transaction results so evidence loss invalidates the run."""
 
@@ -310,80 +329,39 @@ class _CheckedResult:
         self._result = result
         self._run = run
         self._summary = None
-
-    def _fail(self, exc):
-        if isinstance(exc, ClientError) and not isinstance(exc, AuthError):
-            raise exc
-        self._run.invalidate()
-        if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
-            raise exc
-        raise UnsafeTarget("Could not obtain result summary.") from None
+        self._iterator = None
 
     def _call(self, func, *args, **kwargs):
         try:
             return func(*args, **kwargs)
         except BaseException as exc:
-            self._fail(exc)
+            _guard_evidence(self._run, exc)
 
     def consume(self):
         summary = self._call(self._result.consume)
         if self._summary is None:
-            try:
-                _structural_counts(summary)
-            except BaseException as exc:
-                self._run.invalidate()
-                if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
-                    raise
-                raise UnsafeTarget("Could not obtain result summary.") from None
+            self._call(_structural_counts, summary)
             self._summary = summary
         return self._summary
 
     def __iter__(self):
-        iterator = self._call(iter, self._result)
-        while True:
-            try:
-                record = next(iterator)
-            except StopIteration:
-                return
-            except BaseException as exc:
-                self._fail(exc)
-            yield record
+        return self
 
-    def single(self, *args, **kwargs):
-        return self._call(self._result.single, *args, **kwargs)
-
-    def data(self, *args, **kwargs):
-        return self._call(self._result.data, *args, **kwargs)
-
-    def fetch(self, *args, **kwargs):
-        return self._call(self._result.fetch, *args, **kwargs)
-
-    def graph(self, *args, **kwargs):
-        return self._call(self._result.graph, *args, **kwargs)
-
-    def keys(self, *args, **kwargs):
-        return self._call(self._result.keys, *args, **kwargs)
-
-    def peek(self, *args, **kwargs):
-        return self._call(self._result.peek, *args, **kwargs)
-
-    def to_df(self, *args, **kwargs):
-        return self._call(self._result.to_df, *args, **kwargs)
-
-    def to_eager_result(self, *args, **kwargs):
-        return self._call(self._result.to_eager_result, *args, **kwargs)
-
-    def value(self, *args, **kwargs):
-        return self._call(self._result.value, *args, **kwargs)
-
-    def values(self, *args, **kwargs):
-        return self._call(self._result.values, *args, **kwargs)
-
-    def closed(self, *args, **kwargs):
-        return self._call(self._result.closed, *args, **kwargs)
+    def __next__(self):
+        if self._iterator is None:
+            self._iterator = self._call(iter, self._result)
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            raise
+        except BaseException as exc:
+            _guard_evidence(self._run, exc)
 
     def __getattr__(self, name):
-        return getattr(self._result, name)
+        attr = getattr(self._result, name)
+        if not callable(attr):
+            return attr
+        return lambda *args, **kwargs: self._call(attr, *args, **kwargs)
 
 
 class _Work:
@@ -399,9 +377,10 @@ class _Work:
             raise UnsafeTarget("Transaction callback has ended.")
         try:
             result = self._tx.run(*args, **kwargs)
-        except (DriverError, AuthError, BoltError):
-            self._run.invalidate()
-            raise UnsafeTarget("Lost disposable database connection. Discard this run.") from None
+        except BaseException as exc:
+            if isinstance(self._tx, _NATIVE_TX) or isinstance(exc, (DriverError, AuthError, BoltError)):
+                _guard_evidence(self._run, exc)
+            raise
         wrapped = _CheckedResult(result, self._run)
         self.results.append(wrapped)
         return wrapped
@@ -434,19 +413,8 @@ class _Result(list):
         try:
             super().__init__(result)
             self.summary = result.consume()
-        except ClientError as exc:
-            if isinstance(exc, AuthError):
-                run.invalidate()
-                raise UnsafeTarget("Lost disposable database connection. Discard this run.") from None
-            raise
-        except UnsafeTarget:
-            run.invalidate()
-            raise
         except BaseException as exc:
-            run.invalidate()
-            if not isinstance(exc, Exception):
-                raise
-            raise UnsafeTarget("Could not obtain result summary.") from None
+            _guard_evidence(run, exc)
 
     def consume(self):
         return self.summary
@@ -474,15 +442,16 @@ class _Session:
     def execute_read(self, work, *args, **kwargs):
         self._require_open()
         run = self._run
-        callback_error = None
+        callback_error = conn = None
         timed = getattr(work, "timeout", None) is not None
         if timed:
             run.preflight(self._session, writing=False)
 
         @wraps(work)
         def checked(tx):
-            nonlocal callback_error
+            nonlocal callback_error, conn
             callback_error = None
+            conn = getattr(tx, "_connection", None)
             if not timed:
                 run.check(tx)
             run.require_active()
@@ -505,7 +474,8 @@ class _Session:
         try:
             return self._session.execute_read(checked)
         except BaseException as exc:
-            if callback_error is not None and callback_error is not exc:
+            if ((callback_error is not None and callback_error is not exc)
+                    or (not isinstance(exc, UnsafeTarget) and _connection_lost(conn))):
                 run.invalidate()
                 raise UnsafeTarget("Callback rollback uncertain. Discard this run.") from None
             raise
@@ -518,7 +488,7 @@ class _Session:
         self._require_open()
         run = self._run
         entered = publishing = False
-        pending = callback_error = None
+        pending = callback_error = conn = None
         timed = getattr(work, "timeout", None) is not None
         if timed:
             # Keep full preflight out of the server's application timeout.
@@ -527,11 +497,12 @@ class _Session:
 
         @wraps(work)
         def checked(tx):
-            nonlocal entered, publishing, pending, callback_error
+            nonlocal entered, publishing, pending, callback_error, conn
             if entered:
                 run.invalidate()
                 raise UnsafeTarget("Refused a repeated write callback.")
             entered = True
+            conn = getattr(tx, "_connection", None)
             run.check(tx, writing=not timed)
             view = _Work(tx, run)
             try:
@@ -560,7 +531,8 @@ class _Session:
                 if pending is not None:
                     run.invalidate()
                     raise UnsafeTarget("Commit outcome unknown. No cleanup. Discard this run.") from None
-                if callback_error is not None and callback_error is not exc:
+                if ((callback_error is not None and callback_error is not exc)
+                        or (not isinstance(exc, UnsafeTarget) and _connection_lost(conn))):
                     run.invalidate()
                     raise UnsafeTarget("Callback rollback uncertain. Discard this run.") from None
                 raise
@@ -617,11 +589,15 @@ class OwnedDriver:
         self._sessions = 0
         self._run = run
 
-    def _close_native(self):
+    def _close_native(self, *, primary=None):
         try:
             self._driver.close()
         except Exception:
             self._run.invalidate()
+            if primary is not None:
+                if hasattr(primary, "add_note"):
+                    primary.add_note("Failed to close disposable driver.")
+                return
             raise UnsafeTarget("Failed to close disposable driver.") from None
 
     @contextmanager
@@ -633,6 +609,7 @@ class OwnedDriver:
             if database != DATABASE:
                 raise UnsafeTarget("Refusing unowned Neo4j session.")
             self._sessions += 1
+        primary = None
         try:
             with self._driver.session(database=DATABASE) as session:
                 checked = _Session(session, self)
@@ -642,7 +619,11 @@ class OwnedDriver:
                     checked._session = None
         except (DriverError, AuthError, BoltError):
             self._run.invalidate()
-            raise UnsafeTarget("Lost disposable database connection. Discard this run.") from None
+            primary = UnsafeTarget("Lost disposable database connection. Discard this run.")
+            raise primary from None
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             should_close = False
             with self._run.state:
@@ -651,7 +632,7 @@ class OwnedDriver:
                     self._closed = True
                     should_close = True
             if should_close:
-                self._close_native()
+                self._close_native(primary=primary)
 
     def perf_counter(self):
         """Integration profiler clock less measured ownership probes on this thread."""
@@ -671,7 +652,7 @@ class OwnedDriver:
             self._closing = True
         self._close_native()
 
-    def _shutdown(self):
+    def _shutdown(self, *, primary=None):
         """Terminal fixture teardown: stop new sessions and close once idle."""
         with self._run.state:
             if self._closed:
@@ -680,7 +661,7 @@ class OwnedDriver:
             if self._sessions:
                 return
             self._closed = True
-        self._close_native()
+        self._close_native(primary=primary)
 
     def require_empty(self):
         with self.session() as session:
@@ -762,7 +743,7 @@ def disposable_run():
 @contextmanager
 def module_driver(run):
     """Close even if setup fails before pytest receives a fixture value."""
-    driver = None
+    driver = primary = None
     try:
         try:
             run.require_active()
@@ -781,9 +762,12 @@ def module_driver(run):
             run.invalidate()
             raise UnsafeTarget("Disposable Neo4j connection or inspection failed.") from None
         yield driver
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         if driver is not None:
-            driver._shutdown()
+            driver._shutdown(primary=primary)
 
 
 @contextmanager
