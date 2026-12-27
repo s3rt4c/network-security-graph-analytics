@@ -19,7 +19,7 @@ from threading import Lock, RLock, local
 from unittest.mock import patch
 
 from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, DriverError
+from neo4j.exceptions import AuthError, ClientError, DriverError
 
 from src.config import get_neo4j_driver_kwargs
 from src.services.v2_demo_helpers import (
@@ -285,6 +285,19 @@ class _Run:
                     _fresh_schema(tx)
 
 
+def _structural_counts(summary):
+    if summary.query_type not in {"r", "s", "w", "rw"}:
+        raise UnsafeTarget("Unknown transaction query type.")
+    counters = summary.counters
+    counts = (counters.nodes_created, counters.nodes_deleted,
+              counters.relationships_created, counters.relationships_deleted)
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise UnsafeTarget("Invalid transaction counters.")
+    if summary.query_type in {"r", "s"} and any(counts):
+        raise UnsafeTarget("Query type contradicts transaction counters.")
+    return counts
+
+
 class _Work:
     """The fixture callbacks use only run(). Keep native results for their summaries."""
     def __init__(self, tx, run):
@@ -309,15 +322,9 @@ class _Work:
         mutated = False
         for result in self.results:
             summary = result.consume()
-            if summary.query_type not in {"r", "s", "w", "rw"}:
-                raise UnsafeTarget("Unknown transaction query type.")
-            mutated |= summary.query_type != "r"
-            for i, field in enumerate(("nodes_created", "nodes_deleted",
-                                       "relationships_created", "relationships_deleted")):
-                count = getattr(summary.counters, field)
-                if type(count) is not int or count < 0 or (count and summary.query_type in {"r", "s"}):
-                    raise UnsafeTarget("Invalid transaction counters.")
+            for i, count in enumerate(_structural_counts(summary)):
                 totals[i] += count
+            mutated |= summary.query_type != "r"
         for i, (old, new) in enumerate(zip(before, after)):
             if (len(new.keys() - old.keys()) != totals[2 * i]
                     or len(old.keys() - new.keys()) != totals[2 * i + 1]
@@ -328,9 +335,19 @@ class _Work:
 
 class _Result(list):
     """Buffer the fixture's session.run result before the checked tx commits."""
-    def __init__(self, result):
-        super().__init__(result)
-        self.summary = result.consume()
+    def __init__(self, result, run):
+        # Buffering can surface a server-side application error or fail to
+        # decode the summary before the regular post-callback checks run.
+        try:
+            super().__init__(result)
+            self.summary = result.consume()
+        except ClientError:
+            raise
+        except BaseException as exc:
+            run.invalidate()
+            if not isinstance(exc, Exception):
+                raise
+            raise UnsafeTarget("Could not obtain result summary.") from None
 
     def consume(self):
         return self.summary
@@ -373,8 +390,11 @@ class _Session:
             finally:
                 view._tx = None
             with run.probe("read summary"):
-                if any(row.consume().query_type != "r" for row in view.results):
-                    raise UnsafeTarget("Unexpected mutation in a read transaction.")
+                for row in view.results:
+                    summary = row.consume()
+                    _structural_counts(summary)
+                    if summary.query_type != "r":
+                        raise UnsafeTarget("Unexpected mutation in a read transaction.")
             return result
         return self._session.execute_read(checked)
 
@@ -449,8 +469,8 @@ class _Session:
         if query.startswith(("CYPHER replan=force PROFILE ", "CYPHER replan=force EXPLAIN ")):
             # execute_read verifies native query types before commit. The prefix
             # selects the profiler path but cannot authorize a mutation.
-            return self.execute_read(lambda tx: _Result(tx.run(query, **params)))
-        return self.execute_write(lambda tx: _Result(tx.run(query, **params)))
+            return self.execute_read(lambda tx: _Result(tx.run(query, **params), self._run))
+        return self.execute_write(lambda tx: _Result(tx.run(query, **params), self._run))
 
     @contextmanager
     def rollback_only(self):
@@ -480,13 +500,18 @@ class OwnedDriver:
     def __init__(self, driver, run):
         self._driver = driver
         self._closed = False
+        self._sessions = 0
         self._run = run
 
     @contextmanager
     def session(self, *, database=DATABASE):
-        require_owned(self)
-        if database != DATABASE:
-            raise UnsafeTarget("Refusing unowned Neo4j session.")
+        # Reserve this driver before opening a native session and release
+        # only after native __exit__. Never hold the state lock during I/O.
+        with self._run.state:
+            require_owned(self)
+            if database != DATABASE:
+                raise UnsafeTarget("Refusing unowned Neo4j session.")
+            self._sessions += 1
         try:
             with self._driver.session(database=DATABASE) as session:
                 checked = _Session(session, self)
@@ -497,6 +522,9 @@ class OwnedDriver:
         except (DriverError, AuthError):
             self._run.invalidate()
             raise UnsafeTarget("Lost disposable database connection. Discard this run.") from None
+        finally:
+            with self._run.state:
+                self._sessions -= 1
 
     def perf_counter(self):
         """Integration profiler clock less measured ownership probes on this thread."""
@@ -507,7 +535,12 @@ class OwnedDriver:
             session.execute_read(lambda tx: None)
 
     def close(self):
-        self._closed = True
+        with self._run.state:
+            if self._closed:
+                return
+            if self._sessions:
+                raise UnsafeTarget("Cannot close disposable driver with active sessions.")
+            self._closed = True
         try:
             self._driver.close()
         except Exception:

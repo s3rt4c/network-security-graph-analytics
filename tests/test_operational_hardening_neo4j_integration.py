@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import io
 import json
 import threading
+from types import SimpleNamespace
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
@@ -28,6 +29,7 @@ from src.graph.read_repository import Neo4jReadRepository
 from src.graph.repository import (
     CYPHER_SCOPED_CLEANUP,
     CYPHER_WRITE_ALERT_BATCH,
+    CYPHER_WRITE_TRAFFIC_BATCH,
     Neo4jRepository,
 )
 from src.graph.schema import ensure_schema
@@ -314,6 +316,47 @@ def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_time
             ).consume()
 
 
+def _observe_alert_timeout(repo, slow_query, monkeypatch):
+    """Observe only this import's callback. Keep the repository's native timeout wiring."""
+    observed = threading.Event()
+    execute_write = repo._execute_write
+
+    def execute(session, work):
+        def checked(tx):
+            traffic_done = False
+
+            def alert_call(operation, *args, **kwargs):
+                try:
+                    return operation(*args, **kwargs)
+                except ClientError as exc:
+                    if traffic_done and exc.code in NEO4J_TRANSACTION_TIMEOUT_CODES:
+                        observed.set()
+                    raise
+
+            def run(query, **params):
+                if query == slow_query:
+                    result = alert_call(tx.run, query, **params)
+                    return SimpleNamespace(consume=lambda: alert_call(result.consume))
+                result = tx.run(query, **params)
+                if query != CYPHER_WRITE_TRAFFIC_BATCH:
+                    return result
+
+                def consume():
+                    nonlocal traffic_done
+                    summary = result.consume()
+                    traffic_done = True
+                    return summary
+
+                return SimpleNamespace(consume=consume)
+
+            return work(SimpleNamespace(run=run))
+
+        return execute_write(session, checked)
+
+    monkeypatch.setattr(repo, "_execute_write", execute)
+    return observed
+
+
 @pytest.mark.integration
 def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_releases_lock(
     live_timeout_driver,
@@ -434,6 +477,7 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
             batch_size=50,
             write_timeout_sec=0.25,
         )
+        alert_timeout = _observe_alert_timeout(short_timeout_repo, timed_out_alert_cypher, monkeypatch)
         app.dependency_overrides[get_write_repository] = lambda: short_timeout_repo
         client = TestClient(
             app,
@@ -464,6 +508,7 @@ def test_live_neo4j_atomic_workspace_replacement_timeout_preserves_baseline_and_
 
         print(f"Verified live atomic import timeout HTTP status: {resp.status_code} body={resp.json()}")
         assert resp.status_code == 504
+        assert alert_timeout.is_set(), "Expected timeout in slow alert batch after completed traffic write"
         assert resp.json() == {"detail": "Database query timed out"}
         assert "Neo.ClientError" not in resp.text
 

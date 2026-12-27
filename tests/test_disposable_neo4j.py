@@ -101,10 +101,12 @@ class Fake:
     def execute_read(self, work):
         tx = Transaction(self, work)
         try:
-            return work(tx)
+            result = work(tx)
         except BaseException:
             tx.rollback()
             raise
+        tx.commit(read=True)
+        return result
 
     def execute_write(self, work):
         self.timeout = getattr(work, "timeout", None)
@@ -143,10 +145,11 @@ class Transaction:
     def visible(self, entries):
         return [entry for entry in entries if entry[0] not in self.deleted]
 
-    def commit(self):
-        self.db.nodes[:] = self.visible(self.db.nodes) + self.added
-        self.db.edges[:] = self.visible(self.db.edges) + self.links
-        self.db.events.append("commit")
+    def commit(self, *, read=False):
+        if self.deleted or self.added or self.links:
+            self.db.nodes[:] = self.visible(self.db.nodes) + self.added
+            self.db.edges[:] = self.visible(self.db.edges) + self.links
+        self.db.events.append("read_commit" if read else "commit")
 
     def rollback(self):
         self.db.events.append("rollback")
@@ -1043,3 +1046,226 @@ def test_zero_rows_do_not_imply_a_write(fake):
         with pytest.raises(guard.UnsafeTarget, match="schema"):
             session.run("CREATE (n)")
         fake.assert_no_mutation()
+
+
+def test_close_refused_inside_callback_but_idle_child_can_close(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        with driver.bind_client_drivers():
+            child = guard.GraphDatabase.driver(URI, auth=("neo4j", "fake-test-password"))
+
+        def write(tx):
+            child.close()
+            with pytest.raises(guard.UnsafeTarget, match="active session"):
+                driver.close()
+            assert fake.events.count("close") == 1
+            tx.run("CREATE (n)")
+
+        session.execute_write(write)
+        assert driver.inventory[0] == {"owned": ["IPAddress"]}
+        driver.clear_owned()
+    assert fake.events.count("close") == 2
+
+
+@pytest.mark.parametrize("phase", ["read", "write", "ack"])
+def test_close_refused_from_other_thread_until_session_exit(fake, phase):
+    paused, resume = Event(), Event()
+
+    def wait():
+        paused.set()
+        assert resume.wait(5)
+
+    with guard.disposable_driver() as driver, ThreadPoolExecutor(1) as pool:
+        def worker():
+            with driver.session() as session:
+                if phase == "ack":
+                    fake.on_commit = wait
+                    session.run("CREATE (n)")
+                elif phase == "write":
+                    session.execute_write(lambda tx: (wait(), tx.run("CREATE (n)")))
+                else:
+                    session.execute_read(lambda tx: (wait(), tx.run("RETURN 1")))
+
+        future = pool.submit(worker)
+        try:
+            assert paused.wait(5)
+            if phase == "ack":
+                assert fake.nodes and not driver.inventory[0]
+            with pytest.raises(guard.UnsafeTarget, match="active session"):
+                driver.close()
+            assert "close" not in fake.events
+        finally:
+            resume.set()
+        future.result(timeout=5)
+        assert bool(driver.inventory[0]) == (phase != "read")
+        fake.on_commit = None
+        driver.clear_owned()
+    assert fake.events.count("close") == 1
+
+
+def test_close_refused_during_lock_holder(fake):
+    from tests.test_operational_hardening_neo4j_integration import _hold_exclusive_node_lock
+
+    with guard.disposable_driver() as driver:
+        with _hold_exclusive_node_lock(driver, label="Canary", key_prop="key", key_val="test"):
+            with pytest.raises(guard.UnsafeTarget, match="active session"):
+                driver.close()
+            assert "close" not in fake.events
+        assert fake.events[-1] == "rollback" and not fake.nodes
+    assert fake.events[-1] == "close"
+
+
+def test_close_refused_through_native_session_exit_and_released_on_failure(fake, monkeypatch):
+    with guard.disposable_driver() as driver:
+        @contextmanager
+        def failing_session(*, database):
+            with pytest.raises(guard.UnsafeTarget, match="active session"):
+                driver.close()
+            yield fake
+            with pytest.raises(guard.UnsafeTarget, match="active session"):
+                driver.close()
+            raise RuntimeError("native exit failed")
+
+        monkeypatch.setattr(fake, "session", failing_session)
+        with pytest.raises(RuntimeError, match="native exit failed"):
+            with driver.session():
+                pass
+        assert "close" not in fake.events
+    assert fake.events.count("close") == 1
+
+
+@pytest.mark.parametrize("failure", ["consume", "invalid_type", "profile"])
+def test_early_summary_failure_blocks_module_finalizer(fake, monkeypatch, failure):
+    from neo4j import ResultSummary
+    from tests.conftest import disposable_neo4j
+
+    def broken_summary(self):
+        if failure == "invalid_type":
+            return ResultSummary(None, False, False, {"server": None, "type": "invalid"})
+        raise ValueError("summary unavailable")
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+            with monkeypatch.context() as patch:
+                patch.setattr(Rows, "consume", broken_summary)
+                query = "CYPHER replan=force PROFILE RETURN 1" if failure == "profile" else "CREATE (n)"
+                with pytest.raises(guard.UnsafeTarget, match="summary") as caught:
+                    session.run(query)
+                if failure == "invalid_type":
+                    assert type(caught.value.__context__).__name__ == "BoltProtocolError"
+            assert fake.events[-1] == "rollback"
+        assert not run.active
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        assert "cleanup" not in fake.mutations and fake.events[-1] == "close"
+
+
+def test_early_client_error_preserves_rollback_and_recovery(fake, monkeypatch):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        with monkeypatch.context() as patch:
+            patch.setattr(Rows, "consume", Mock(side_effect=ClientError("application timeout")))
+            with pytest.raises(ClientError, match="application timeout"):
+                session.run("CREATE (n)")
+        assert not fake.nodes and fake.events[-1] == "rollback"
+        session.run("CREATE (n)")
+        driver.clear_owned()
+
+
+@pytest.mark.parametrize("field", [
+    "nodes_created", "nodes_deleted", "relationships_created", "relationships_deleted",
+    "missing", "consume",
+])
+def test_read_summary_rejection_rolls_back_and_disables_cleanup(fake, field):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def contradictory(tx):
+            rows = tx.run("CREATE (n)")
+            rows.summary.query_type = "r"
+            rows.summary.counters.nodes_created = 0
+            if field == "missing":
+                del rows.summary.counters
+            elif field == "consume":
+                rows.consume = Mock(side_effect=ValueError("missing summary"))
+            else:
+                setattr(rows.summary.counters, field, 1)
+
+        with pytest.raises(guard.UnsafeTarget):
+            session.execute_read(contradictory)
+        assert not fake.nodes and fake.events[-1] == "rollback"
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+
+
+def test_fake_read_commit_publishes_pending_changes_unless_guard_rejects(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        assert session.execute_read(lambda tx: tx.run("RETURN 1").consume().query_type) == "r"
+        assert fake.events[-1] == "read_commit"
+    # Without the guard a successful callback must not silently drop a pending write.
+    fake.execute_read(lambda tx: tx.run("CREATE (n)"))
+    assert fake.events[-1] == "read_commit" and fake.nodes == [["owned", ["IPAddress"]]]
+
+
+@pytest.mark.parametrize("phase", ["cleanup", "domain", "traffic", "alert_run", "alert_consume"])
+def test_replacement_timeout_requires_completed_traffic_and_slow_alert(fake, monkeypatch, phase):
+    from src.graph import repository
+    from src.ingestion.models import AlertRecord, TrafficRecord
+    from tests import test_operational_hardening_neo4j_integration as operational
+
+    slow = "synthetic slow alert"
+    traffic = [TrafficRecord("src", "dst", "192.0.2.1", "192.0.2.2", "TCP")]
+    alerts = [AlertRecord("192.0.2.1", "192.0.2.2", sid=1)]
+    timeout = ClientError("application timeout")
+    timeout._neo4j_code = "Neo.ClientError.Transaction.TransactionTimedOut"
+    original_run = Transaction.run
+    stages = []
+
+    def replacement_query(tx, query, **params):
+        if query == repository.CYPHER_SCOPED_CLEANUP:
+            stage = "cleanup"
+            tx.deleted.add("baseline")
+            rows = Rows(kind="w", nodes_deleted=1)
+        elif query.startswith("MERGE (rd:RoutingDomain"):
+            stage = "domain"
+            rows = Rows(kind="w")
+        elif query == repository.CYPHER_WRITE_TRAFFIC_BATCH:
+            stage = "traffic"
+            rows = original_run(tx, "CREATE (n)", key="replacement")
+        elif query == repository.CYPHER_WRITE_ALERT_BATCH:
+            stage = "alert"
+            rows = original_run(tx, "CREATE (n)", key="alert")
+        else:
+            return original_run(tx, query, **params)
+        stages.append(stage)
+        if tx.options[0] == 15.0:
+            return rows
+        assert tx.options[0] == 0.25
+        if stage == "alert" and phase == "alert_run":
+            raise timeout
+        if stage == phase or (stage == "alert" and phase == "alert_consume"):
+            rows.consume = Mock(side_effect=timeout)
+        return rows
+
+    with guard.disposable_driver() as driver:
+        with driver.session() as session:
+            session.run("CREATE (n)", key="baseline")
+        repo = repository.Neo4jRepository(driver, write_timeout_sec=0.25)
+        monkeypatch.setattr(Transaction, "run", replacement_query)
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "CYPHER_WRITE_ALERT_BATCH", slow)
+            observed = operational._observe_alert_timeout(repo, slow, patch)
+            with pytest.raises(ClientError) as caught:
+                repo.replace_workspace_data(traffic, alerts)
+            assert caught.value.code in operational.NEO4J_TRANSACTION_TIMEOUT_CODES
+            assert observed.is_set() == phase.startswith("alert_")
+            order = ["cleanup", "domain", "traffic", "alert"]
+            assert stages == order[:order.index(phase.split("_")[0]) + 1]
+        assert fake.events[-1] == "rollback"
+        assert fake.nodes == [["baseline", ["IPAddress"]]]
+        stages.clear()
+        recovered = repository.Neo4jRepository(driver, write_timeout_sec=15.0)
+        assert recovered.replace_workspace_data(traffic, alerts) == (1, 1)
+        assert stages == order
+        assert set(driver.inventory[0]) == {"replacement", "alert"}
+        driver.clear_owned()
