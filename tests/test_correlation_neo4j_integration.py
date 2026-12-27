@@ -11,11 +11,9 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from decimal import Decimal
-import os
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import pytest
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable
+from neo4j.exceptions import Neo4jError
 
 from src.correlation import (
     CommunityIdSeedPolicy,
@@ -51,39 +49,16 @@ from src.services.correlation_service import (
     build_correlation_policy_from_args,
     run_alert_flow_correlation,
 )
+from tests.disposable_neo4j import require_owned
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
-def live_driver():
-    """Connect to live test Neo4j instance only when RUN_NEO4J_INTEGRATION=1 is set."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but NEO4J_TEST_* environment variables are incomplete"
-        )
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    ensure_schema(driver)
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
+    ensure_schema(disposable_neo4j)
+    return disposable_neo4j
 
 
 def _cleanup_test_entities(
@@ -95,6 +70,7 @@ def _cleanup_test_entities(
     scoped_ids: Iterable[str] = (),
     domain_ids: Iterable[str] = (),
 ) -> None:
+    require_owned(driver)
     with driver.session() as session:
         e_list = list(event_ids)
         o_list = list(obs_ids)
@@ -280,6 +256,7 @@ def _edge_rows(driver, event_id: str) -> List[Dict[str, Any]]:
 
 
 def _seed(live_driver, alerts: List[SuricataAlertObservation], flows: List[ZeekConnectionObservation]) -> None:
+    require_owned(live_driver)
     repo = Neo4jRepository(live_driver)
     if flows:
         repo.write_zeek_observations(flows)

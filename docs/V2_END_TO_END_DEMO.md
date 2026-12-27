@@ -41,7 +41,7 @@ Start the disposable Neo4j 5.26.29 test container defined in [compose.yaml](../c
 docker compose up -d neo4j-test
 ```
 
-Wait until the container healthcheck reports `healthy` (`17474` HTTP, `17687` Bolt).
+Wait until the container healthcheck reports `healthy` (HTTP `127.0.0.1:17474`, Bolt `127.0.0.1:17687`).
 
 > **Safety Notice:**
 > - Credentials in [compose.yaml](../compose.yaml) (`neo4j` / `phase6-test-password`) are **strictly test-only defaults for disposable local containers** and must never be used in production. Never commit live credentials to source.
@@ -303,45 +303,38 @@ Manual walkthrough at `http://localhost:5173`:
 11. Click **Investigate Graph** on Scenario A (`SID 9100001`), inspect the bounded Cytoscape subgraph (`AlertEvent`, endpoints, `AlertDefinition`, `FlowObservation`, persisted `CORRELATED_WITH` edge evidence including `evidence_digest` and `temporal_delta_decimal`), select the Zeek `FlowObservation` node to lazily inspect exact Zeek metrics (`CDemoCorpStrong01`, `640`, `2400`, `SF`), close with `Escape`, then open **Investigate Graph** on unlinked Scenario B (`SID 9100002`) to verify `"No persisted correlation link is recorded."` appears with zero fabricated correlations, and switch back to **Legacy Alert Facts**.
 12. Click the **Zeek Flows** tab inside **Alert Explorer** (`GET /api/v1/flow-observations`): verify both correlated flows (e.g., `CDemoCorpStrong01`) and unlinked flows (`CDemoCorpOnlyFlow01`) load (`total=9` across `demo-v2-corp` and `demo-v2-branch`), filter `RoutingDomain=demo-v2-corp` (`total=8`), narrow by `Source IP (Originator)=203.0.113.70` to isolate `CDemoCorpOnlyFlow01` (`No persisted link recorded`), click **Inspect** to view full Zeek metrics (`512`, `712`, `ssl`, `SF`) and the neutral `No Persisted Correlation Edge Recorded:` notice, press `Escape`, click **Clear Filters**, then inspect Scenario B (`SID 9100002`) under **Suricata Events** and click **Search Related Zeek Flows** to pivot into **Zeek Flows** showing `CDemoCorpAmbig01` and `CDemoCorpAmbig02` as search candidates before returning to **Legacy Alert Facts**.
 
-Automated real-stack headless Chromium verification (requires Playwright Chromium, an **empty** disposable `neo4j-test` container, and unoccupied local ports `127.0.0.1:8000` and `127.0.0.1:5173`):
+For automated verification, use the [managed disposable test setup](../README.md#disposable-integration-runs).
+Each command requires a separate fresh container. Leave the interactive demo database alone.
+Use a free port and set a fresh, test-only `NEO4J_TEST_PASSWORD` in the session.
+Browser smoke also requires Playwright Chromium and unoccupied ports `127.0.0.1:8000` and `127.0.0.1:5173`.
 
-**Bash / macOS / Linux:**
+**Bash**
+
 ```bash
-RUN_NEO4J_INTEGRATION=1 \
-NEO4J_TEST_URI=bolt://localhost:17687 \
-NEO4J_TEST_USERNAME=neo4j \
-NEO4J_TEST_PASSWORD=phase6-test-password \
-python scripts/v2_browser_smoke.py
+export RUN_NEO4J_INTEGRATION=1 NEO4J_TEST_MANAGED=1
+export NEO4J_TEST_URI=bolt://127.0.0.1:27687 NEO4J_TEST_USERNAME=neo4j
 ```
 
-**PowerShell (Windows):**
+**PowerShell**
+
 ```powershell
 $env:RUN_NEO4J_INTEGRATION = "1"
-$env:NEO4J_TEST_URI = "bolt://localhost:17687"
+$env:NEO4J_TEST_MANAGED = "1"
+$env:NEO4J_TEST_URI = "bolt://127.0.0.1:27687"
 $env:NEO4J_TEST_USERNAME = "neo4j"
-$env:NEO4J_TEST_PASSWORD = "phase6-test-password"
-python scripts/v2_browser_smoke.py
 ```
 
-And automated pytest integration suite against disposable local Neo4j (uses isolated per-run `demo-v2-*-<run_id>` domains and owned-only cleanup):
+Run the desired command in the configured shell.
 
-**Bash / macOS / Linux:**
 ```bash
-RUN_NEO4J_INTEGRATION=1 \
-NEO4J_TEST_URI=bolt://localhost:17687 \
-NEO4J_TEST_USERNAME=neo4j \
-NEO4J_TEST_PASSWORD=phase6-test-password \
+python scripts/v2_browser_smoke.py
 python -m pytest tests/test_v2_end_to_end_integration.py -m integration -v
 ```
 
-**PowerShell (Windows):**
-```powershell
-$env:RUN_NEO4J_INTEGRATION = "1"
-$env:NEO4J_TEST_URI = "bolt://localhost:17687"
-$env:NEO4J_TEST_USERNAME = "neo4j"
-$env:NEO4J_TEST_PASSWORD = "phase6-test-password"
-python -m pytest tests/test_v2_end_to_end_integration.py -m integration -v
-```
+Smoke invokes the CLI entry points in-process so every seed connection shares the
+same ownership checks. The API and Vite remain separate processes. Failed smoke runs
+leave graph disposal to the container owner. The pytest scenarios also check their
+per-run domains and ruleset namespaces before seeding.
 
 ---
 
@@ -397,7 +390,7 @@ docker compose down
 - **`MigrationRequiredError` on ingestion/correlation:** Pre-existing legacy `:IPAddress` nodes lack `scoped_id`. Follow [MIGRATION.md](MIGRATION.md) (`python -m src.main --migrate`) or start from a clean disposable container.
 - **`HTTP 503` / `Neo4j 503` banner:** `NEO4J_URI`, `NEO4J_USERNAME`, or `NEO4J_PASSWORD` are unset/incorrect for the backend process, or `neo4j-test` is still initializing.
 - **`HTTP 422` on blank `RoutingDomain` filter:** Intentional fail-closed validation; clear the input completely instead of submitting whitespace or `#`.
-- **`RUN_NEO4J_INTEGRATION=1` skipped:** All integration tests require `RUN_NEO4J_INTEGRATION=1` and explicit `NEO4J_TEST_*` variables.
+- **`RUN_NEO4J_INTEGRATION=1` skipped:** See [disposable integration runs](../README.md#disposable-integration-runs). Missing opt-in skips the live fixtures. Incomplete configuration after opt-in fails setup.
 
 ---
 

@@ -9,12 +9,9 @@ against disposable Neo4j without mocking database or correlation logic.
 from __future__ import annotations
 
 from decimal import Decimal
-import os
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 import pytest
 from fastapi.testclient import TestClient
-from neo4j import GraphDatabase
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
 from src.api.app import create_app
 from src.api.dependencies import get_correlation_repository, get_read_repository
@@ -38,6 +35,7 @@ from src.ingestion.v2_models import (
     compute_v2_flow_key,
     scoped_ip_id,
 )
+from tests.disposable_neo4j import require_owned
 
 pytestmark = pytest.mark.integration
 
@@ -47,34 +45,10 @@ _V1_SID = 7777401
 
 
 @pytest.fixture(scope="module")
-def live_driver():
-    """Connect to live test Neo4j instance only when RUN_NEO4J_INTEGRATION=1 is set."""
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1 to enable)")
-
-    test_uri = os.environ.get("NEO4J_TEST_URI")
-    test_user = os.environ.get("NEO4J_TEST_USERNAME")
-    test_pass = os.environ.get("NEO4J_TEST_PASSWORD")
-
-    if not test_uri or not test_user or not test_pass:
-        pytest.skip(
-            "RUN_NEO4J_INTEGRATION=1 is set but NEO4J_TEST_* environment variables are incomplete"
-        )
-
-    driver = None
-    try:
-        driver = GraphDatabase.driver(test_uri, auth=(test_user, test_pass))
-        driver.verify_connectivity()
-    except (ServiceUnavailable, AuthError, Exception) as exc:
-        if driver is not None:
-            driver.close()
-        pytest.fail(f"Failed to connect to test Neo4j instance at {test_uri}: {exc}")
-
-    ensure_schema(driver)
-    yield driver
-
-    if driver is not None:
-        driver.close()
+def live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
+    ensure_schema(disposable_neo4j)
+    return disposable_neo4j
 
 
 def _make_flow(
@@ -204,6 +178,7 @@ def _cleanup_synthetic(
     v1_l2s: Iterable[str],
     v1_sid: Optional[int] = None,
 ) -> None:
+    require_owned(driver)
     with driver.session() as session:
         e_list = list(event_ids)
         o_list = list(obs_ids)
@@ -311,6 +286,7 @@ def _snapshot_graph_and_schema(driver, domain_ids: List[str]) -> Tuple[Any, ...]
 @pytest.fixture(scope="module")
 def seeded_api_env(live_driver):
     """Seed V2 verified/unverified/empty/cross-domain alerts + V1 legacy data in live Neo4j."""
+    require_owned(live_driver)
     write_repo = Neo4jRepository(live_driver, batch_size=100)
     corr_repo = Neo4jCorrelationRepository(live_driver)
     read_repo = Neo4jReadRepository(live_driver)

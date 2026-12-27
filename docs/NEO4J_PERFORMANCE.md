@@ -179,7 +179,7 @@ The 6 new indexes are exported as `PHASE_5D2_PERFORMANCE_INDEXES` and applied id
 - **Zero-`DETACH DELETE` Cleanup**: `cleanup_synthetic_dataset()` never uses `DETACH DELETE`. It deletes only verified owned V2 relationships targeting current-run entities, removes nodes via ordinary `DELETE` only when unattached (`NOT (n)--()`, or verified `IN_DOMAIN`-only allowlist on `:IPAddress`), preserves any foreign or unknown sentinel relationships, and reports structured `cleanup_residuals`.
 - **Optional Ephemeral Docker Mode (`--mode docker`)**: Reuses `ManagedDockerNeo4j` with dedicated loopback container/volume and env-only `NEO4J_AUTH` passing (removing OS argv/`ps` and `CalledProcessError.cmd` credential exposure, while residual `docker inspect` `Config.Env` and privileged host `/proc/<pid>/environ` visibility remain).
 
-### Option A — Explicit Empty Local Loopback Neo4j Instance (Default / CI)
+### Standalone profiler, option A — Explicit Empty Local Loopback Neo4j Instance
 
 ```bash
 export RUN_NEO4J_INTEGRATION=1
@@ -190,16 +190,31 @@ export NEO4J_TEST_PASSWORD="your-disposable-test-password"
 python scripts/profile_neo4j_queries.py --mode disposable-uri
 ```
 
-### Option B — Isolated Ephemeral Docker Container (Recommended Locally)
+### Standalone profiler, option B — Isolated Ephemeral Docker Container (Recommended Locally)
 
 ```bash
 python scripts/profile_neo4j_queries.py --mode docker
 ```
 
-Or run the live integration verification suite directly:
+### Automated performance integration tests
+
+Follow [Disposable integration runs](../README.md#disposable-integration-runs).
+Use a trusted local Docker daemon, an already available `neo4j:5.26.29-community`
+image, a free port and a fresh shell. Set `NEO4J_TEST_PASSWORD` to a new test-only
+password of at least eight characters outside the command line. Use only database
+`neo4j`. The test runner creates its own container. Do not point it at an existing
+database. CI supplies its own job service identity instead of the managed flag.
 
 ```bash
+export RUN_NEO4J_INTEGRATION=1 NEO4J_TEST_MANAGED=1
+export NEO4J_TEST_URI=bolt://127.0.0.1:27687 NEO4J_TEST_USERNAME=neo4j
 python -m pytest tests/test_neo4j_performance_integration.py -m integration -v
 ```
+
+The integration fixture excludes measured identity, inventory and summary checks
+from the profiler and benchmark clocks. Read-only EXPLAIN/PROFILE keeps the native
+plan and counters without graph scans. Managed transaction and buffering overhead
+can still affect elapsed time. Use the standalone profiler for comparable wall-clock
+benchmarks. The integration checks retain the plan and DB hit assertions.
 
 For realistic-volume **10,000- and 50,000-observation** ingestion throughput, correlation candidate-cap pressure, cold vs. warm `p50`/`p95`/`p99` query latencies, and deep-pagination measurements on Neo4j 5.26.29, see [`docs/BENCHMARK_V2.md`](BENCHMARK_V2.md).

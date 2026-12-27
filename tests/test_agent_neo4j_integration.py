@@ -30,17 +30,10 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
-def graph():
-    if os.environ.get("RUN_NEO4J_INTEGRATION") != "1":
-        pytest.skip("Live Neo4j integration tests disabled (set RUN_NEO4J_INTEGRATION=1)")
-    if not all(os.environ.get(f"NEO4J_TEST_{k}") for k in ("URI", "USERNAME", "PASSWORD")):
-        pytest.skip("NEO4J_TEST_* environment variables are incomplete")
-    with data.connect() as driver:
-        seeds = data.seed(driver)
-        try:
-            yield driver, seeds
-        finally:
-            data.cleanup(driver)
+def graph(disposable_neo4j):
+    seeds = data.seed(disposable_neo4j)
+    yield disposable_neo4j, seeds
+    data.cleanup(disposable_neo4j)
 
 
 def model_for(policy: str):
