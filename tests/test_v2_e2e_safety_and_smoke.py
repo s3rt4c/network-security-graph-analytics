@@ -23,7 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.disposable_neo4j import OwnedDriver
+from tests.disposable_neo4j import OwnedDriver, _Run
 
 from tests.test_v2_end_to_end_integration import (
     validate_disposable_neo4j_uri as integration_validate_uri,
@@ -139,7 +139,9 @@ def test_run_browser_smoke_skips_cleanup_when_preflight_emptiness_fails(
 
     session = MagicMock()
     session.run.return_value.single.return_value = {"total_nodes": 12}
-    fake_driver = MagicMock(spec=OwnedDriver)
+    fake_driver = OwnedDriver(MagicMock(), _Run("a" * 64, {}))
+    fake_driver.session = MagicMock()
+    fake_driver.close = MagicMock(wraps=fake_driver.close)
     fake_driver.session.return_value.__enter__.return_value = session
     fake_driver.session.return_value.__exit__.return_value = None
     monkeypatch.setattr(_smoke, "disposable_driver", lambda: closing(fake_driver))

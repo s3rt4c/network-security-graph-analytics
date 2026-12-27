@@ -1,5 +1,7 @@
 """Offline ownership, transaction and lifecycle tests. No Docker or Bolt calls."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier, Event
 import json
 import re
 from pathlib import Path
@@ -9,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from neo4j import unit_of_work
+from neo4j.exceptions import ClientError
 
 from scripts import v2_browser_smoke as smoke
 from tests import disposable_neo4j as guard
@@ -17,18 +20,23 @@ from tests.test_neo4j_performance_integration import perf_live_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 CID = "c" * 64
-DB_ID = "319ff62a-e09b-4ade-8b4e-4c77a05aaa11"
+DB_ID = "af03" * 16
 URI = "bolt://127.0.0.1:17687"
 
 
 class Rows(list):
+    def __init__(self, rows=(), kind="r", **updates):
+        super().__init__(rows)
+        counts = dict(nodes_created=0, nodes_deleted=0, relationships_created=0, relationships_deleted=0)
+        self.summary = SimpleNamespace(query_type=kind, counters=SimpleNamespace(**(counts | updates)))
+
     def single(self, strict=False):
         if strict and len(self) != 1:
             raise ValueError("unexpected result size")
         return self[0] if self else None
 
     def consume(self):
-        return SimpleNamespace(query_type="r" if self else "w")
+        return self.summary
 
 
 class Fake:
@@ -48,6 +56,9 @@ class Fake:
         self.failure = None
         self.docker_calls = []
         self.mutations = []
+        self.on_commit = None
+        self.on_query = None
+        self.calls = []
 
     def docker(self, *args, **kwargs):
         self.docker_calls.append(args)
@@ -81,72 +92,130 @@ class Fake:
         assert database == "neo4j"
         yield self
 
+    def assert_no_mutation(self):
+        assert self.mutations.count("data") == 0
+        assert self.mutations.count("ddl") == 0
+        assert self.mutations.count("cleanup") == 0
+        assert "stop" not in self.events
+
     def execute_read(self, work):
-        return work(self)
+        tx = Transaction(self, work)
+        try:
+            return work(tx)
+        except BaseException:
+            tx.rollback()
+            raise
 
     def execute_write(self, work):
         self.timeout = getattr(work, "timeout", None)
-        result = work(self)
-        if self.failure == "retry":
-            work(self)
+        tx = Transaction(self, work)
+        try:
+            result = work(tx)
+            if self.failure == "retry":
+                tx.rollback()
+                tx = Transaction(self, work)
+                return work(tx)
+            if self.failure == "before_commit":
+                raise OSError("commit rejected")
+        except BaseException:
+            tx.rollback()
+            raise
+        tx.commit()
+        if self.on_commit:
+            self.on_commit()
         if self.failure == "commit":
             raise OSError("lost acknowledgement: fake-test-password")
-        self.events.append("commit")
         return result
 
     def begin_transaction(self):
-        return self
+        return Transaction(self, None)
+
+
+class Transaction:
+    """Read committed data plus local changes. Only commit publishes a delta."""
+    def __init__(self, db, work):
+        self.db = db
+        self.options = getattr(work, "timeout", None), getattr(work, "metadata", None)
+        self.added = []
+        self.links = []
+        self.deleted = set()
+
+    def visible(self, entries):
+        return [entry for entry in entries if entry[0] not in self.deleted]
+
+    def commit(self):
+        self.db.nodes[:] = self.visible(self.db.nodes) + self.added
+        self.db.edges[:] = self.visible(self.db.edges) + self.links
+        self.db.events.append("commit")
 
     def rollback(self):
-        self.events.append("rollback")
+        self.db.events.append("rollback")
+        if self.db.failure == "rollback":
+            raise OSError("rollback failed")
+        self.added.clear()
+        self.links.clear()
+        self.deleted.clear()
 
     def run(self, query, **params):
+        db = self.db
+        db.calls.append((query, *self.options))
+        if db.on_query:
+            db.on_query(query)
         if query.startswith("CALL db.info"):
-            self.events.append("identity")
-            return Rows(self.identity)
+            db.events.append("identity")
+            return Rows(db.identity)
         if "AS nodes" in query and "AS edges" in query:
-            self.events.append("inventory")
-            if self.failure == "inspect":
+            db.events.append("inventory")
+            if db.failure == "inspect":
                 raise OSError("fake-test-password")
-            if self.failure == "no-row":
+            if db.failure == "no-row":
                 return Rows()
-            return Rows([dict(nodes=self.nodes, edges=self.edges)])
+            return Rows([dict(nodes=self.visible(db.nodes) + self.added, edges=self.visible(db.edges) + self.links)])
         if query.startswith("SHOW CONSTRAINTS"):
-            self.events.append("constraints")
-            return Rows([dict(total=self.constraints)])
+            db.events.append("constraints")
+            return Rows([dict(total=db.constraints)])
         if query.startswith("SHOW INDEXES"):
-            self.events.append("indexes")
-            return Rows([dict(entries=self.indexes)])
+            db.events.append("indexes")
+            return Rows([dict(entries=db.indexes)])
         if "AS total_nodes" in query:
-            if self.failure == "missing-count":
+            if db.failure == "missing-count":
                 return Rows()
-            return Rows([dict(total_nodes=len(self.nodes))])
+            return Rows([dict(total_nodes=len(db.nodes))])
         if "AS unmigrated" in query:
             return Rows([dict(unmigrated_count=0)])
+        if query.startswith(("RETURN", "CYPHER replan=force")):
+            rows = Rows()
+            rows.summary.plan = rows.summary.profile = {"operatorType": "NodeIndexSeek",
+                                                        "dbHits": 17}
+            if db.failure == "profile_write":
+                rows.summary.query_type = "rw"
+            return rows
         if "DELETE" in query:
             kind = "cleanup"
         elif "CONSTRAINT" in query or "INDEX" in query:
             kind = "ddl"
         else:
             kind = "data"
-        self.events.append(kind)
-        self.mutations.append(kind)
-        if self.failure == kind:
+        db.events.append(kind)
+        db.mutations.append(kind)
+        if db.failure == kind:
             raise RuntimeError("injected failure")
         if kind == "cleanup":
             assert "DETACH" not in query
-            entities = self.edges if "DELETE r" in query else self.nodes
+            edges = "DELETE r" in query
+            entities = db.edges if edges else db.nodes
             assert set(params["ids"]) == {e[0] for e in entities}
-            entities.clear()
-        elif kind == "data":
-            self.nodes.append(["owned", ["IPAddress"]])
-        return Rows()
-
-    def assert_no_mutation(self):
-        assert self.mutations.count("data") == 0
-        assert self.mutations.count("ddl") == 0
-        assert self.mutations.count("cleanup") == 0
-        assert "stop" not in self.events
+            self.deleted.update(params["ids"])
+            return Rows(kind="w", **{("relationships_deleted" if edges else "nodes_deleted"): len(entities)})
+        if kind == "ddl":
+            return Rows(kind="s")
+        if query == "MERGE link":
+            if not db.edges:
+                self.links.append(["edge", "CORRELATED_WITH", "owned", "peer"])
+                return Rows(kind="w", relationships_created=1)
+            return Rows(kind="w")
+        self.added.append([params.get("key", "owned"), ["IPAddress"]])
+        return Rows([{"n": 1}], "rw", nodes_created=1)
 
 
 @pytest.fixture
@@ -550,3 +619,427 @@ def test_mcp_partial_seed_never_falls_back_to_domain_cleanup(fake, monkeypatch):
             mcp.cleanup(driver)
     assert "cleanup" not in fake.mutations
     assert fake.events[-1] == "close"
+
+@pytest.mark.parametrize("bad", ["a", DB_ID[:-1], "x" * 64, DB_ID + '"\n"other'])
+def test_malformed_identity_even_if_both_sources_agree(fake, bad):
+    fake.shell = f'id\n"{bad}"'
+    fake.identity[0]["id"] = bad
+    rejected(fake)
+    assert "connect" not in fake.events
+
+
+@pytest.mark.parametrize("change", ["node", "edge", "missing_counts", "reused_id"])
+def test_unexplained_delta_is_not_owned(fake, change):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        session.run("CREATE (n)")
+        session.run("CREATE (n)", key="peer")
+        previous = driver.inventory
+
+        def work(tx):
+            result = tx.run("CREATE (n)", key="second")
+            if change == "edge":
+                fake.edges.append(["external", "CUSTOM_LINK", "owned", "peer"])
+            elif change == "node":
+                fake.nodes.append(["external", ["IPAddress"]])
+            elif change == "reused_id":
+                # A create and delete hidden behind an unchanged ID/label pair.
+                result.summary.counters.nodes_created += 1
+                result.summary.counters.nodes_deleted += 1
+            else:
+                result.summary.counters = None
+
+        with pytest.raises(guard.UnsafeTarget):
+            session.execute_write(work)
+        assert driver.inventory == previous
+        assert "second" not in {key for key, _ in fake.nodes}
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert "cleanup" not in fake.mutations
+
+
+def test_pending_write_is_rolled_back_before_recovery(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def fail(tx):
+            tx.run("CREATE (n)").consume()
+            assert not fake.nodes
+            raise ValueError("application failure")
+
+        with pytest.raises(ValueError, match="application failure"):
+            session.execute_write(fail)
+        assert not fake.nodes and fake.events[-1] == "rollback"
+        session.run("CREATE (n)")
+        assert fake.nodes and fake.events[-1] == "commit"
+        driver.clear_owned()
+
+
+def test_invalidation_reaches_an_already_running_worker(fake):
+    entered = Barrier(2, timeout=5)
+    release = Event()
+    with guard.disposable_driver() as driver, ThreadPoolExecutor(2) as pool:
+        def other_worker():
+            with driver.session() as session:
+                def work(tx):
+                    tx.run("CREATE (n)", key="other")
+                    entered.wait()
+                    assert release.wait(5)
+                session.execute_write(work)
+
+        other = pool.submit(other_worker)
+        entered.wait()
+        try:
+            fake.failure = "commit"
+            with driver.session() as session, pytest.raises(guard.UnsafeTarget):
+                session.run("CREATE (n)")
+        finally:
+            fake.failure = None
+            release.set()
+        with pytest.raises(guard.UnsafeTarget):
+            other.result(timeout=5)
+        assert fake.nodes == [["owned", ["IPAddress"]]]
+        assert driver.inventory == ({}, {})
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert "cleanup" not in fake.mutations
+
+
+def test_late_ack_cannot_publish_after_invalidation(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def lose_identity():
+            fake.identity.clear()
+            with driver.session() as second, pytest.raises(guard.UnsafeTarget):
+                second.execute_read(lambda tx: None)
+
+        fake.on_commit = lose_identity
+        with pytest.raises(guard.UnsafeTarget):
+            session.run("CREATE (n)")
+        assert fake.nodes and driver.inventory == ({}, {})
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+
+
+@pytest.mark.parametrize("failure", ["changed", "partial", "cleanup"])
+def test_mcp_refusal_survives_module_finalizer(fake, monkeypatch, failure):
+    from tests.conftest import disposable_neo4j
+
+    with guard.disposable_run() as run:
+        fixture = disposable_neo4j.__wrapped__(run)
+        driver = next(fixture)
+        if failure == "partial":
+            def partial(driver):
+                with driver.session() as session:
+                    session.run("CREATE (n)")
+                raise ValueError("seed interrupted")
+            monkeypatch.setattr(mcp, "ensure_schema", partial)
+            with pytest.raises(ValueError, match="interrupted"):
+                mcp.seed(driver)
+        else:
+            driver._mcp_seed = driver.inventory
+            with driver.session() as session:
+                session.run("CREATE (n)")
+            if failure == "cleanup":
+                driver._mcp_seed = driver.inventory
+                fake.failure = "cleanup"
+            with pytest.raises(guard.UnsafeTarget):
+                mcp.cleanup(driver)
+        attempts = fake.mutations.count("cleanup")
+        fake.failure = None
+        with pytest.raises(guard.UnsafeTarget):
+            next(fixture)
+        assert fake.mutations.count("cleanup") == attempts
+        assert fake.nodes and fake.events[-1] == "close"
+
+
+def test_mutating_helpers_refuse_raw_driver_before_session(fake):
+    from tests import (
+        test_anomaly_neo4j_integration as anomaly,
+        test_api_correlations_neo4j_integration as api,
+        test_api_live_neo4j as live,
+        test_correlation_neo4j_integration as corr,
+        test_investigation_neo4j_integration as investigation,
+        test_operational_hardening_neo4j_integration as hardening,
+        test_suricata_alert_neo4j_integration as suricata,
+        test_v2_end_to_end_integration as e2e,
+        test_zeek_flow_neo4j_integration as zeek,
+    )
+    fake.session = Mock(side_effect=AssertionError("raw session opened"))
+    ids = ["unsafe"]
+    for call in (
+        lambda: anomaly._cleanup_test_entities(fake, ids, ids, ids),
+        lambda: api._cleanup_synthetic(fake, event_ids=ids, obs_ids=ids, def_ids=ids,
+                                       scoped_ids=ids, domain_ids=ids, v1_l2s=ids),
+        lambda: corr._cleanup_test_entities(fake, event_ids=ids),
+        lambda: corr._seed(fake, [], []),
+        lambda: suricata._cleanup_test_entities(fake, ids, ids, ids, ids),
+        lambda: zeek._cleanup_test_entities(fake, ids, ids, ids),
+        lambda: perf_live_driver.__wrapped__(fake),
+        lambda: next(live.api_test_client.__wrapped__(fake)),
+        lambda: next(api.seeded_api_env.__wrapped__(fake)),
+        lambda: next(investigation.seeded_graph.__wrapped__(fake)),
+        lambda: next(e2e.live_driver.__wrapped__(fake)),
+        lambda: e2e._cleanup_owned_entities(fake, event_ids=ids),
+        lambda: hardening._hold_exclusive_node_lock(fake, label="x", key_prop="x", key_val="x").__enter__(),
+        lambda: smoke._smoke_on_owned_target(fake, {}),
+        lambda: smoke._run_cli([], {}, fake),
+        lambda: smoke._cleanup_owned_entities(fake, event_ids=ids, obs_ids=ids, def_ids=ids,
+                                              scoped_ids=ids, domain_ids=ids),
+        *(lambda module=module: module.live_driver.__wrapped__(fake)
+          for module in (anomaly, api, corr, investigation, suricata, zeek)),
+    ):
+        with pytest.raises(guard.UnsafeTarget):
+            call()
+        fake.session.assert_not_called()
+        fake.assert_no_mutation()
+
+
+def test_timed_work_excludes_inventory_preflight_and_preserves_options(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def timeout(query):
+            if query == "slow":
+                raise ClientError("work timeout")
+        fake.on_query = timeout
+        for method, limit in [(session.execute_read, 0.05), (session.execute_write, 0.25)]:
+            fake.calls.clear()
+            with pytest.raises(ClientError, match="work timeout"):
+                method(unit_of_work(timeout=limit, metadata={"tag": "timeout"})(lambda tx: tx.run("slow")))
+            assert fake.calls[-1] == ("slow", limit, {"tag": "timeout"})
+            assert all(timeout is None for query, timeout, _ in fake.calls if query == guard._INVENTORY)
+        fake.assert_no_mutation()
+
+def test_two_workers_overlap_and_reconcile_in_ack_order(fake):
+    barrier = Barrier(2, timeout=5)
+    visible, release, waiting = Event(), Event(), Event()
+    with guard.disposable_driver() as driver, ThreadPoolExecutor(3) as pool:
+        def pause_ack():
+            fake.on_commit = None
+            visible.set()
+            assert release.wait(5)
+
+        def worker(key):
+            with driver.session() as session:
+                def write(tx):
+                    tx.run("CREATE (n)", key=key)
+                    if key != "third":
+                        barrier.wait()
+                    if key == "second":
+                        assert visible.wait(5)
+                session.execute_write(write)
+
+        fake.on_commit = pause_ack
+        first = pool.submit(worker, "first")
+        second = pool.submit(worker, "second")
+        try:
+            assert visible.wait(5)
+            assert fake.nodes == [["first", ["IPAddress"]]]
+            assert driver.inventory == ({}, {})
+            fake.on_query = lambda query: waiting.set() if query == guard._IDENTITY else None
+            third = pool.submit(worker, "third")
+            assert waiting.wait(5)
+        finally:
+            release.set()
+        for future in (first, second, third):
+            future.result(timeout=5)
+        assert set(driver.inventory[0]) == {"first", "second", "third"}
+        assert fake.events.count("commit") == 3
+        driver.clear_owned()
+        assert not fake.nodes
+
+
+def test_no_more_queries_or_cleanup_while_invalidated(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def work(tx):
+            tx.run("CREATE (n)")
+            with pytest.raises(guard.UnsafeTarget, match="exclusive"):
+                driver.clear_owned()
+            tx.run("CREATE (n)", key="late")
+
+        with pytest.raises(guard.UnsafeTarget):
+            session.execute_write(work)
+        assert fake.mutations == ["data"]
+        assert not fake.nodes and fake.events[-1] == "rollback"
+
+
+def test_callback_cannot_escape_to_another_operation(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        old = session.execute_write(lambda tx: tx)
+        session.run("CREATE (n)")
+        with pytest.raises(guard.UnsafeTarget):
+            old.run("CREATE (n)")
+        assert fake.mutations == ["data"]
+
+
+@pytest.mark.parametrize("failure", ["before_commit", "commit", "retry", "rollback", "explicit"])
+def test_only_acknowledged_transactions_publish(fake, failure):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        fake.failure = "rollback" if failure == "explicit" else failure
+        with pytest.raises(guard.UnsafeTarget):
+            if failure == "explicit":
+                with session.rollback_only() as tx:
+                    tx.run("CREATE (n)")
+            else:
+                def work(tx):
+                    tx.run("CREATE (n)")
+                    if failure == "rollback":
+                        raise ValueError("callback failed")
+                session.execute_write(work)
+        assert bool(fake.nodes) == (failure == "commit")
+        assert driver.inventory == ({}, {})
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert fake.mutations == ["data"]
+
+
+def test_teardown_race_rolls_back_our_deletes(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        session.run("CREATE (n)")
+
+        def race(query):
+            if "DELETE n" in query:
+                fake.edges.append(["new", "UNRELATED", "owned", "owned"])
+        fake.on_query = race
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert fake.nodes and fake.edges
+        assert fake.events[-1] == "rollback"
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert fake.mutations.count("cleanup") == 2
+
+
+def test_structural_inventory_limit_is_explicit(fake):
+    # Same-ID/same-label substitution and property-only edits are indistinguishable
+    # without external evidence. Do not authorize a shared target on this basis.
+    with guard.disposable_driver() as driver, driver.session() as session:
+        session.run("CREATE (n)")
+        before = driver.inventory
+        fake.nodes[0] = ["owned", ["IPAddress"]]
+        fake.properties = {"owned": {"other": True}}
+        assert session.execute_read(guard._inventory) == before
+        assert "cleanup" not in fake.mutations
+
+
+@pytest.mark.parametrize("phase", ["database identity", "preflight inventory", "post-work inventory"])
+def test_guard_timeout_is_not_application_timeout(fake, phase):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def timeout(query):
+            if query == guard._IDENTITY and phase == "database identity":
+                raise ClientError("probe timeout")
+            if query == guard._INVENTORY and phase == (
+                    "post-work inventory" if fake.mutations else "preflight inventory"):
+                raise ClientError("probe timeout")
+
+        fake.on_query = timeout
+        with pytest.raises(guard.UnsafeTarget, match=phase):
+            session.execute_write(unit_of_work(timeout=0.5)(lambda tx: tx.run("CREATE (n)")))
+        assert not fake.nodes
+        assert fake.mutations == (["data"] if phase == "post-work inventory" else [])
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+
+
+def test_profile_clock_excludes_probes_and_keeps_original_summary(fake, monkeypatch):
+    from scripts import profile_neo4j_queries as profiler
+    from tests.test_neo4j_performance_integration import _measurement_clock
+
+    now = 0.0
+
+    def advance(query):
+        nonlocal now
+        now += 0.125 if query.startswith(("CYPHER", "CREATE")) else 2.0
+
+    with guard.disposable_driver() as driver:
+        monkeypatch.setattr(guard, "time", SimpleNamespace(perf_counter=lambda: now))
+        fake.on_query = advance
+        fake.calls.clear()
+        with contextmanager(_measurement_clock.__wrapped__)(driver):
+            report = profiler.profile_single_query(driver, "RETURN 1", {})
+            assert report["elapsed_ms"] == 125
+            assert report["db_hits"] == 17
+            assert report["explain_access_operators"][0]["operator"] == "NodeIndexSeek"
+            assert not any(query == guard._INVENTORY for query, *_ in fake.calls)
+            start = profiler.time.perf_counter()
+            with driver.session() as session:
+                session.execute_write(unit_of_work(timeout=15)(lambda tx: tx.run("CREATE (n)")))
+            assert profiler.time.perf_counter() - start == 0.125
+
+
+def test_profile_prefix_cannot_authorize_write(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        fake.failure = "profile_write"
+        with pytest.raises(guard.UnsafeTarget):
+            session.run("CYPHER replan=force PROFILE CREATE (n)")
+        assert "rollback" in fake.events
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+
+def test_expired_session_and_closed_driver_cannot_reenter(fake):
+    with guard.disposable_run() as run:
+        with guard.module_driver(run) as driver:
+            with driver.session() as old:
+                pass
+            with pytest.raises(guard.UnsafeTarget):
+                old.run("CREATE (n)")
+        with guard.module_driver(run) as next_driver:
+            next_driver.require_empty()
+            with pytest.raises(guard.UnsafeTarget):
+                guard.require_owned(driver)
+            with pytest.raises(guard.UnsafeTarget):
+                guard.require_owned(Mock(spec=guard.OwnedDriver))
+    fake.assert_no_mutation()
+
+
+def test_timed_write_pins_identity_after_untimed_preflight(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def switch(query):
+            if query == guard._IDENTITY and fake.calls[-1][1] == 0.25:
+                fake.identity[0]["id"] = "b" * 64
+        fake.on_query = switch
+        with pytest.raises(guard.UnsafeTarget, match="mismatch"):
+            session.execute_write(unit_of_work(timeout=0.25)(lambda tx: tx.run("CREATE (n)")))
+        fake.assert_no_mutation()
+
+
+def test_missing_summary_rolls_back_and_blocks_cleanup(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        def invalid(tx):
+            result = tx.run("CREATE (n)")
+            result.consume = Mock(side_effect=ValueError("lost summary"))
+        with pytest.raises(guard.UnsafeTarget, match="post-work"):
+            session.execute_write(invalid)
+        assert not fake.nodes and fake.events[-1] == "rollback"
+        with pytest.raises(guard.UnsafeTarget):
+            driver.clear_owned()
+        assert "cleanup" not in fake.mutations
+
+def test_overlapping_workers_reconcile_created_then_unchanged_edge(fake):
+    both_started = Barrier(2, timeout=5)
+    acknowledged = Event()
+    with guard.disposable_driver() as driver, ThreadPoolExecutor(2) as pool:
+        with driver.session() as session:
+            session.run("CREATE (n)")
+            session.run("CREATE (n)", key="peer")
+
+        def worker(first):
+            with driver.session() as session:
+                def work(tx):
+                    both_started.wait()
+                    if not first:
+                        assert acknowledged.wait(5)
+                    return tx.run("MERGE link").consume().counters.relationships_created
+                created = session.execute_write(work)
+                acknowledged.set()
+                return created
+
+        futures = [pool.submit(worker, first) for first in (True, False)]
+        assert [f.result(timeout=8) for f in futures] == [1, 0]
+        assert driver.inventory[1] == {"edge": ("CORRELATED_WITH", "owned", "peer")}
+        driver.clear_owned()
+        assert not fake.edges and not fake.nodes
+
+
+def test_zero_rows_do_not_imply_a_write(fake):
+    with guard.disposable_driver() as driver, driver.session() as session:
+        assert session.run("RETURN 1 LIMIT 0").consume().query_type == "r"
+        fake.constraints = 1
+        with pytest.raises(guard.UnsafeTarget, match="schema"):
+            session.run("CREATE (n)")
+        fake.assert_no_mutation()

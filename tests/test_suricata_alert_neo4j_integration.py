@@ -43,6 +43,7 @@ from src.ingestion.v2_models import (
     scoped_ip_id,
 )
 from src.services.suricata_ingestion import ingest_suricata_eve_file
+from tests.disposable_neo4j import require_owned
 
 pytestmark = pytest.mark.integration
 
@@ -53,12 +54,14 @@ OVERLAPPING_FIXTURE = FIXTURE_DIR / "eve_overlapping_rfc1918.jsonl"
 
 @pytest.fixture(scope="module")
 def live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
     ensure_schema(disposable_neo4j)
     return disposable_neo4j
 
 
 def _cleanup_test_entities(driver, event_ids, def_ids, scoped_ids, domain_ids):
     """Strictly scoped teardown removing only synthetic entities created by a test."""
+    require_owned(driver)
     with driver.session() as session:
         if event_ids:
             session.run(

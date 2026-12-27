@@ -33,6 +33,7 @@ from src.graph.repository import (
 from src.graph.schema import ensure_schema
 from src.ingestion.models import AlertRecord, TrafficRecord
 from src.services.import_service import _IMPORT_MUTATION_LOCK
+from tests.disposable_neo4j import require_owned
 
 
 @pytest.fixture(scope="module")
@@ -102,6 +103,7 @@ def test_live_neo4j_managed_read_timeout_code_and_http_504(live_timeout_driver):
 @contextmanager
 def _hold_exclusive_node_lock(driver, *, label: str, key_prop: str, key_val: str):
     """Hold an uncommitted exclusive Neo4j write lock on a test node until context exit."""
+    require_owned(driver)
     lock_acquired = threading.Event()
     release_lock = threading.Event()
     holder_errors: list[BaseException] = []
@@ -154,6 +156,8 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
     try:
         write_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=0.25)
 
+        slow_query_reached = threading.Event()
+
         def _partial_write_then_timeout(tx):
             # Step 1: Execute a real write inside the managed write transaction.
             created = tx.run(
@@ -163,6 +167,7 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
             assert created is not None and created["m"] == canary_marker
 
             # Step 2: Exceed the configured server-side transaction timeout inside the same tx.
+            slow_query_reached.set()
             tx.run(slow_compute_cypher).single()
 
         with live_timeout_driver.session() as session:
@@ -170,6 +175,7 @@ def test_live_neo4j_managed_write_timeout_rolls_back_partial_writes(live_timeout
                 write_repo._execute_write(session, _partial_write_then_timeout)
 
         real_exc = exc_info.value
+        assert slow_query_reached.is_set(), "Timeout before the slow query"
         print(f"Verified live Neo4j 5.x write timeout error code: {real_exc.code!r}")
         assert real_exc.code in NEO4J_TRANSACTION_TIMEOUT_CODES, (
             f"Unexpected Neo4j 5.x write timeout code {real_exc.code!r}; "
@@ -225,6 +231,8 @@ def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_time
     try:
         write_repo = Neo4jRepository(live_timeout_driver, write_timeout_sec=0.5)
 
+        lock_query_reached = threading.Event()
+
         def _partial_write_then_contend(tx):
             created = tx.run(
                 "CREATE (c:Phase5DWriteTimeoutCanary {marker: $marker}) RETURN c.marker AS m",
@@ -232,6 +240,7 @@ def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_time
             ).single()
             assert created is not None and created["m"] == canary_marker
 
+            lock_query_reached.set()
             tx.run(
                 "MATCH (l:Phase5DWriteTimeoutLock {lock_id: $lock_id}) "
                 "SET l.touched_by_tx2 = true RETURN l.lock_id AS k",
@@ -249,6 +258,8 @@ def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_time
                     write_repo._execute_write(session, _partial_write_then_contend)
 
         real_exc = exc_info.value
+        assert lock_query_reached.is_set(), "Timeout before the contended query"
+        lock_query_reached.clear()
         print(f"Verified live Neo4j 5.x lock-wait termination code: {real_exc.code!r}")
         assert real_exc.code in (NEO4J_LOCK_CLIENT_STOPPED_CODES | NEO4J_TRANSACTION_TIMEOUT_CODES)
 
@@ -281,6 +292,7 @@ def test_live_neo4j_lock_contention_timeout_rolls_back_and_maps_to_503(live_time
         ):
             resp = client.post("/_test/live-lock-timeout")
 
+        assert lock_query_reached.is_set(), "HTTP failure before the contended query"
         print(f"Verified live lock-wait timeout HTTP status: {resp.status_code} body={resp.json()}")
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Database service temporarily busy or unavailable"}

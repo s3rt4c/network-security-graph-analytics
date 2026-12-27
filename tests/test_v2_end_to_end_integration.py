@@ -54,7 +54,7 @@ from src.services.zeek_ingestion import (
     ingest_zeek_conn_file,
     main as zeek_cli_main,
 )
-from tests.disposable_neo4j import OwnedDriver, UnsafeTarget, configuration
+from tests.disposable_neo4j import configuration, require_owned
 
 pytestmark = pytest.mark.integration
 
@@ -92,6 +92,7 @@ def neo4j_test_config(disposable_neo4j):
 @pytest.fixture(scope="module")
 def live_driver(disposable_neo4j):
     # Includes the CLI main functions, demo lifecycle and API lifespan.
+    require_owned(disposable_neo4j)
     with disposable_neo4j.bind_client_drivers():
         ensure_schema(disposable_neo4j)
         yield disposable_neo4j
@@ -177,8 +178,7 @@ def _cleanup_owned_entities(
     domain_ids: Iterable[str] = (),
 ) -> None:
     """Safely remove ONLY exact synthetic entities owned by this test run."""
-    if not isinstance(driver, OwnedDriver):
-        raise UnsafeTarget("E2E cleanup requires an owned driver.")
+    require_owned(driver)
     e_list = list(event_ids)
     o_list = list(obs_ids)
     d_list = list(def_ids)

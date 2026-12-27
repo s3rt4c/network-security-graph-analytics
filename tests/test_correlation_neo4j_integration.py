@@ -49,12 +49,14 @@ from src.services.correlation_service import (
     build_correlation_policy_from_args,
     run_alert_flow_correlation,
 )
+from tests.disposable_neo4j import require_owned
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
 def live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
     ensure_schema(disposable_neo4j)
     return disposable_neo4j
 
@@ -68,6 +70,7 @@ def _cleanup_test_entities(
     scoped_ids: Iterable[str] = (),
     domain_ids: Iterable[str] = (),
 ) -> None:
+    require_owned(driver)
     with driver.session() as session:
         e_list = list(event_ids)
         o_list = list(obs_ids)
@@ -253,6 +256,7 @@ def _edge_rows(driver, event_id: str) -> List[Dict[str, Any]]:
 
 
 def _seed(live_driver, alerts: List[SuricataAlertObservation], flows: List[ZeekConnectionObservation]) -> None:
+    require_owned(live_driver)
     repo = Neo4jRepository(live_driver)
     if flows:
         repo.write_zeek_observations(flows)

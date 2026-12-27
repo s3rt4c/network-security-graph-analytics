@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -25,6 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from scripts import benchmark_neo4j_v2, profile_neo4j_queries
 from scripts.benchmark_neo4j_v2 import (
     build_benchmark_dataset,
     cleanup_benchmark_dataset,
@@ -53,16 +56,27 @@ from src.graph.schema import (
     ensure_schema,
     verify_schema_read_only,
 )
+from tests.disposable_neo4j import require_owned
 
 pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")
 def perf_live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
     ensure_schema(disposable_neo4j)
     with disposable_neo4j.session() as session:
         session.run("CALL db.awaitIndexes(60)").consume()
     return disposable_neo4j
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _measurement_clock(perf_live_driver):
+    # Scope this to the two imported scripts. Never patch time.perf_counter
+    # globally, change a server timeout, or change standalone CLI measurements.
+    clock = Mock(wraps=time, perf_counter=perf_live_driver.perf_counter)
+    with patch.object(profile_neo4j_queries, "time", clock), patch.object(benchmark_neo4j_v2, "time", clock):
+        yield
 
 
 def _query_by_name(report: dict, variant: str, name: str) -> dict:

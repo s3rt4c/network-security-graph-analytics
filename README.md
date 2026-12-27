@@ -325,7 +325,13 @@ Run serially, without other writers. Only database `neo4j` is supported.
 CI supplies the job service ID instead of the local managed flag.
 Each run checks container identity and port, compares the in-container database ID to
 the Bolt connection, and requires an empty graph with only default lookup indexes.
-A changed identity, unexpected graph or unacknowledged commit blocks further writes.
+The exclusive container is the trust boundary. Structural inventories compare
+element IDs, labels and directed relationships with acknowledged state and transaction
+creation/deletion counters. These checks cannot detect property-only edits, identical
+ID reuse or prove authorship against another writer. Never share this database.
+Missing evidence, unexplained structural changes or an uncertain commit invalidate
+the run and block graph cleanup. A commit already sent cannot be recalled. Discard
+the disposable run even if another worker subsequently reports success.
 If interrupted, inspect the reported failure and verify ownership before disposing of
 any residual resources. Never retry cleanup against a replacement database.
 See [browser smoke](docs/V2_END_TO_END_DEMO.md#9-react-frontend--automated-browser-smoke-steps)

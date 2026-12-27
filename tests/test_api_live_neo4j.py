@@ -14,6 +14,7 @@ from src.graph.schema import ensure_schema
 from src.graph.repository import Neo4jRepository
 from src.graph.read_repository import Neo4jReadRepository
 from src.ingestion.models import TrafficRecord, AlertRecord
+from tests.disposable_neo4j import require_owned
 
 
 @pytest.fixture(scope="module")
@@ -24,6 +25,7 @@ def live_neo4j_driver(disposable_neo4j):
 @pytest.fixture(scope="module")
 def api_test_client(live_neo4j_driver):
     """FastAPI TestClient wired to real Neo4jReadRepository."""
+    require_owned(live_neo4j_driver)
     ensure_schema(live_neo4j_driver)
     repo = Neo4jRepository(live_neo4j_driver, batch_size=100)
 

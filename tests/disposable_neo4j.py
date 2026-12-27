@@ -15,6 +15,7 @@ import secrets
 import subprocess
 import tempfile
 import time
+from threading import Lock, RLock, local
 from unittest.mock import patch
 
 from neo4j import GraphDatabase
@@ -95,7 +96,8 @@ def _database_id(cfg, cid):
     )
     lines = output.splitlines()
     if len(lines) == 2 and lines[0] == "id":
-        match = re.fullmatch(r'"([A-Za-z0-9_-]+)"', lines[1])
+        # Pinned 5.26.29 db.info() uses StoreIdDecodeUtils.decodeId (hex).
+        match = re.fullmatch(r'"([0-9a-fA-F]{64})"', lines[1])
         if match:
             return match[1]
     raise UnsafeTarget("Missing or ambiguous container database ID.")
@@ -178,6 +180,9 @@ def _inventory(tx):
     edges = {key: (kind, src, dst) for key, kind, src, dst in row["edges"]}
     if len(nodes) != len(row["nodes"]) or len(edges) != len(row["edges"]):
         raise UnsafeTarget("Ambiguous graph inventory.")
+    if (any(not isinstance(key, str) or not key for key in (*nodes, *edges))
+            or any(src not in nodes or dst not in nodes for _, src, dst in edges.values())):
+        raise UnsafeTarget("Incomplete entity or endpoint evidence.")
     return nodes, edges
 
 
@@ -198,33 +203,127 @@ class _Run:
         self.owned = ({}, {})
         self.fresh = True
         self.active = True
+        self.state = RLock()
+        # Serialize inspection and the commit/ack window, never application work.
+        # Invalidation uses a separate lock so it cannot queue behind a lost ack.
+        self.publication = Lock()
+        self.writers = 0
+        self.cleaning = False
+        self.clock = local()
+
+    def invalidate(self):
+        with self.state:
+            self.active = False
+
+    def require_active(self):
+        with self.state:
+            if not self.active:
+                raise UnsafeTarget("Run invalidated. No further writes or cleanup allowed.")
+
+    @contextmanager
+    def writing(self, *, cleanup=False):
+        with self.state:
+            self.require_active()
+            if self.cleaning or (cleanup and self.writers):
+                self.invalidate()
+                raise UnsafeTarget("Cleanup requires an exclusive module boundary.")
+            self.writers += 1
+            self.cleaning = cleanup
+        try:
+            yield
+        finally:
+            with self.state:
+                self.writers -= 1
+                self.cleaning = False
+
+    @contextmanager
+    def probe(self, phase):
+        start = time.perf_counter()
+        try:
+            self.require_active()
+            yield
+            self.require_active()
+        except BaseException as exc:
+            self.invalidate()
+            if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
+                raise
+            raise UnsafeTarget(f"Could not verify disposable ownership during {phase}.") from None
+        finally:
+            self.clock.cost = getattr(self.clock, "cost", 0.0) + (time.perf_counter() - start)
+
+    def perf_counter(self):
+        return time.perf_counter() - getattr(self.clock, "cost", 0.0)
+
+    def preflight(self, session, *, writing):
+        # Include the separate transaction round trip once in excluded probe time.
+        previous = getattr(self.clock, "cost", 0.0)
+        start = time.perf_counter()
+        try:
+            session.execute_read(lambda tx: self.check(tx, writing=writing))
+        except BaseException as exc:
+            self.invalidate()
+            if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
+                raise
+            raise UnsafeTarget("Ownership preflight transaction failed.") from None
+        finally:
+            self.clock.cost = previous + (time.perf_counter() - start)
 
     def check(self, tx, *, writing=False):
-        if not self.active:
-            raise UnsafeTarget("Run invalidated. No further writes or cleanup allowed.")
-        try:
+        with self.probe("database identity"):
             row = tx.run(_IDENTITY).single(strict=True)
-            if not self.expected or row["id"] != self.expected or row["name"] != DATABASE:
+            if row["id"] != self.expected or row["name"] != DATABASE:
                 raise UnsafeTarget("Disposable database name or ID mismatch.")
-            if writing:
+        if writing:
+            with self.publication, self.probe("preflight inventory"):
                 if self.fresh:
-                    # Reject a populated target without collecting its graph.
                     count = tx.run("MATCH (n) RETURN count(n) AS total_nodes").single(strict=True)
                     if type(count["total_nodes"]) is not int or count["total_nodes"] != 0:
                         raise UnsafeTarget("Expected a fresh, empty Neo4j database.")
-                before = self.owned
-                observed = _inventory(tx)
-                # The two deliberate in-run correlation workers can overlap
-                # while another acknowledged commit updates the inventory.
-                if observed != before and observed != self.owned:
+                if _inventory(tx) != self.owned:
                     raise UnsafeTarget("Non-empty Neo4j database or unexpected graph changes.")
                 if self.fresh:
                     _fresh_schema(tx)
-        except BaseException as exc:
-            self.active = False
-            if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
-                raise
-            raise UnsafeTarget("Could not verify disposable database ownership.") from None
+
+
+class _Work:
+    """The fixture callbacks use only run(). Keep native results for their summaries."""
+    def __init__(self, tx, run):
+        self._tx = tx
+        self._run = run
+        self.results = []
+
+    def run(self, *args, **kwargs):
+        self._run.require_active()
+        if self._tx is None:
+            raise UnsafeTarget("Transaction callback has ended.")
+        result = self._tx.run(*args, **kwargs)
+        self.results.append(result)
+        return result
+
+    def verify(self, before, after):
+        # Under exclusive container ownership, reconcile actual ID additions AND
+        # removals against this transaction's counters, not just net cardinality.
+        # Counts don't prove provenance against other writers or detect property
+        # edits / indistinguishable ID reuse. Never use this on a shared target.
+        totals = [0] * 4
+        mutated = False
+        for result in self.results:
+            summary = result.consume()
+            if summary.query_type not in {"r", "s", "w", "rw"}:
+                raise UnsafeTarget("Unknown transaction query type.")
+            mutated |= summary.query_type != "r"
+            for i, field in enumerate(("nodes_created", "nodes_deleted",
+                                       "relationships_created", "relationships_deleted")):
+                count = getattr(summary.counters, field)
+                if type(count) is not int or count < 0 or (count and summary.query_type in {"r", "s"}):
+                    raise UnsafeTarget("Invalid transaction counters.")
+                totals[i] += count
+        for i, (old, new) in enumerate(zip(before, after)):
+            if (len(new.keys() - old.keys()) != totals[2 * i]
+                    or len(old.keys() - new.keys()) != totals[2 * i + 1]
+                    or any(old[k] != new[k] for k in old.keys() & new.keys())):
+                raise UnsafeTarget("Unexplained graph changes. Discard this run.")
+        return mutated
 
 
 class _Result(list):
@@ -246,117 +345,203 @@ class _Result(list):
 
 
 class _Session:
-    def __init__(self, session, run):
+    def __init__(self, session, driver):
         self._session = session
-        self._run = run
+        self._driver = driver
+        self._run = driver._run
+
+    def _require_open(self):
+        require_owned(self._driver)
+        if self._session is None:
+            raise UnsafeTarget("Disposable session has ended.")
 
     def execute_read(self, work, *args, **kwargs):
+        self._require_open()
+        run = self._run
+        timed = getattr(work, "timeout", None) is not None
+        if timed:
+            run.preflight(self._session, writing=False)
+
         @wraps(work)
         def checked(tx):
-            self._run.check(tx)
-            return work(tx, *args, **kwargs)
+            if not timed:
+                run.check(tx)
+            run.require_active()
+            view = _Work(tx, run)
+            try:
+                result = work(view, *args, **kwargs)
+            finally:
+                view._tx = None
+            with run.probe("read summary"):
+                if any(row.consume().query_type != "r" for row in view.results):
+                    raise UnsafeTarget("Unexpected mutation in a read transaction.")
+            return result
         return self._session.execute_read(checked)
 
     def execute_write(self, work, *args, **kwargs):
-        run = self._run
-        entered = False
-        pending = None
+        with self._run.writing():
+            return self._write(work, *args, **kwargs)
 
-        @wraps(work)  # retain unit_of_work timeout and metadata
+    def _write(self, work, *args, **kwargs):
+        self._require_open()
+        run = self._run
+        entered = publishing = False
+        pending = callback_error = None
+        timed = getattr(work, "timeout", None) is not None
+        if timed:
+            # Keep full preflight out of the server's application timeout.
+            # Still pin identity inside every mutating transaction.
+            run.preflight(self._session, writing=True)
+
+        @wraps(work)
         def checked(tx):
-            nonlocal entered, pending
+            nonlocal entered, publishing, pending, callback_error
             if entered:
-                run.active = False
+                run.invalidate()
                 raise UnsafeTarget("Refused a repeated write callback.")
             entered = True
-            run.check(tx, writing=True)
-            result = work(tx, *args, **kwargs)
+            run.check(tx, writing=not timed)
+            view = _Work(tx, run)
             try:
-                pending = _inventory(tx)
-                if isinstance(result, _Result) and result.summary.query_type in {"r", "s"}:
-                    if pending != run.owned:
-                        raise UnsafeTarget("Graph changed during read or schema operation.")
-            except Exception:
-                run.active = False
-                raise UnsafeTarget("Unable to record transaction inventory.") from None
+                result = work(view, *args, **kwargs)
+            except BaseException as exc:
+                callback_error = exc
+                raise
+            finally:
+                view._tx = None
+
+            # An overlapping worker can finish its application queries while
+            # the first one commits. Compare against the last acknowledged
+            # state, then hold the publication slot through our own ack.
+            run.publication.acquire()
+            publishing = True
+            with run.probe("post-work inventory"):
+                observed = _inventory(tx)
+                mutated = view.verify(run.owned, observed)
+                pending = observed, mutated
             return result
 
         try:
-            result = self._session.execute_write(checked)
-        except BaseException:
-            # A callback error rolls back. After callback return the commit
-            # may have succeeded even when no acknowledgement reached us.
-            if pending is not None:
-                run.active = False
-                raise UnsafeTarget("Commit outcome unknown. No cleanup. Discard this run.") from None
-            raise
-        run.owned = pending
-        # ensure_schema and browser smoke issue read probes via session.run
-        # first. Keep checking for a pristine schema until the first mutation.
-        if not isinstance(result, _Result) or result.summary.query_type != "r":
-            run.fresh = False
-        return result
+            try:
+                result = self._session.execute_write(checked)
+            except BaseException as exc:
+                if pending is not None:
+                    run.invalidate()
+                    raise UnsafeTarget("Commit outcome unknown. No cleanup. Discard this run.") from None
+                if callback_error is not None and callback_error is not exc:
+                    run.invalidate()
+                    raise UnsafeTarget("Callback rollback uncertain. Discard this run.") from None
+                raise
+            with run.state:
+                run.require_active()
+                if pending is None:
+                    run.invalidate()
+                    raise UnsafeTarget("Missing transaction acknowledgement evidence.")
+                run.owned, mutated = pending
+                if mutated:
+                    run.fresh = False
+            return result
+        finally:
+            if publishing:
+                run.publication.release()
 
     def run(self, query, **params):
+        if query.startswith(("CYPHER replan=force PROFILE ", "CYPHER replan=force EXPLAIN ")):
+            # execute_read verifies native query types before commit. The prefix
+            # selects the profiler path but cannot authorize a mutation.
+            return self.execute_read(lambda tx: _Result(tx.run(query, **params)))
         return self.execute_write(lambda tx: _Result(tx.run(query, **params)))
 
     @contextmanager
     def rollback_only(self):
-        tx = self._session.begin_transaction()
-        try:
-            self._run.check(tx, writing=True)
-            yield tx
-        finally:
+        self._require_open()
+        with self._run.writing():
+            tx = self._session.begin_transaction()
+            view = _Work(tx, self._run)
             try:
-                tx.rollback()
-            except Exception:
-                self._run.active = False
-                raise UnsafeTarget("Lock transaction rollback failed. Discard this run.") from None
+                self._run.check(tx, writing=True)
+                yield view
+            finally:
+                view._tx = None
+                try:
+                    tx.rollback()
+                except BaseException:
+                    self._run.invalidate()
+                    raise UnsafeTarget("Lock transaction rollback failed. Discard this run.") from None
+
+
+def require_owned(driver):
+    if type(driver) is not OwnedDriver or type(driver._run) is not _Run or driver._closed:
+        raise UnsafeTarget("Mutation requires an open disposable test driver.")
+    driver._run.require_active()
 
 
 class OwnedDriver:
     def __init__(self, driver, run):
         self._driver = driver
+        self._closed = False
         self._run = run
 
     @contextmanager
     def session(self, *, database=DATABASE):
-        if database != DATABASE or not self._run.active:
+        require_owned(self)
+        if database != DATABASE:
             raise UnsafeTarget("Refusing unowned Neo4j session.")
         try:
             with self._driver.session(database=DATABASE) as session:
-                yield _Session(session, self._run)
+                checked = _Session(session, self)
+                try:
+                    yield checked
+                finally:
+                    checked._session = None
         except (DriverError, AuthError):
-            self._run.active = False
+            self._run.invalidate()
             raise UnsafeTarget("Lost disposable database connection. Discard this run.") from None
+
+    def perf_counter(self):
+        """Integration profiler clock less measured ownership probes on this thread."""
+        return self._run.perf_counter()
 
     def verify_connectivity(self):
         with self.session() as session:
             session.execute_read(lambda tx: None)
 
     def close(self):
+        self._closed = True
         try:
             self._driver.close()
         except Exception:
-            self._run.active = False
+            self._run.invalidate()
             raise UnsafeTarget("Failed to close disposable driver.") from None
 
     def require_empty(self):
         with self.session() as session:
-            session.execute_read(lambda tx: self._run.check(tx, writing=True))
-        if self._run.owned != ({}, {}):
+            self._run.preflight(session._session, writing=True)
+        if self.inventory != ({}, {}):
+            self.invalidate()
             raise UnsafeTarget("Expected an empty disposable graph.")
 
     @property
     def inventory(self):
-        return self._run.owned
+        with self._run.state:
+            nodes, edges = self._run.owned
+            return {k: list(v) for k, v in nodes.items()}, edges.copy()
 
-    def clear_owned(self):
-        """Called only at an exclusive module boundary, never on uncertain commit."""
-        if not self._run.active:
-            raise UnsafeTarget("Invalidated run. Residual test data may remain.")
-        nodes, edges = self._run.owned
-        if nodes or edges:
+    def invalidate(self):
+        self._run.invalidate()
+
+    def clear_owned(self, *, expected=None):
+        """No destructive fallback on a refused or unacknowledged cleanup."""
+        require_owned(self)
+        with self._run.writing(cleanup=True):
+            nodes, edges = self._run.owned
+            if expected is not None and expected != (nodes, edges):
+                self.invalidate()
+                raise UnsafeTarget("Owned graph changed. Refusing cleanup.")
+            if not nodes and not edges:
+                self.require_empty()
+                return
+
             def remove(tx):
                 tx.run("MATCH ()-[r]->() WHERE elementId(r) IN $ids DELETE r", ids=list(edges)).consume()
                 tx.run("MATCH (n) WHERE elementId(n) IN $ids DELETE n", ids=list(nodes)).consume()
@@ -364,9 +549,9 @@ class OwnedDriver:
                     raise UnsafeTarget("Residual entities after owned cleanup.")
             try:
                 with self.session() as session:
-                    session.execute_write(remove)
+                    session._write(remove)
             except BaseException as exc:
-                self._run.active = False
+                self.invalidate()
                 if isinstance(exc, UnsafeTarget) or not isinstance(exc, Exception):
                     raise
                 raise UnsafeTarget("Teardown failed. Residual test data may remain.") from None
@@ -374,12 +559,15 @@ class OwnedDriver:
     @contextmanager
     def bind_client_drivers(self):
         """Also guard real CLI and FastAPI lifespan connections in this process."""
+        require_owned(self)
         cfg = self._run.cfg
         if configuration() != cfg:
+            self.invalidate()
             raise UnsafeTarget("Changed test connection settings.")
         factory = GraphDatabase.driver
 
         def connect(uri, *, auth, **kwargs):
+            require_owned(self)
             if uri != cfg["uri"] or auth != (cfg["username"], cfg["password"]):
                 raise UnsafeTarget("Unexpected client connection.")
             kwargs["max_transaction_retry_time"] = 0
@@ -400,7 +588,7 @@ def disposable_run():
         try:
             yield run
         finally:
-            run.active = False
+            run.invalidate()
 
 
 @contextmanager
@@ -409,7 +597,8 @@ def module_driver(run):
     driver = None
     try:
         try:
-            if not run.active or configuration() != run.cfg:
+            run.require_active()
+            if configuration() != run.cfg:
                 raise UnsafeTarget("Changed configuration or invalidated test run.")
             kwargs = get_neo4j_driver_kwargs(profile="api")
             kwargs["max_transaction_retry_time"] = 0
@@ -418,9 +607,10 @@ def module_driver(run):
             ), run)
             driver.require_empty()
         except UnsafeTarget:
+            run.invalidate()
             raise
         except Exception:
-            run.active = False
+            run.invalidate()
             raise UnsafeTarget("Disposable Neo4j connection or inspection failed.") from None
         yield driver
     finally:

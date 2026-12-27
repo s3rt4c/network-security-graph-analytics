@@ -21,6 +21,7 @@ from src.ingestion.models import AlertRecord, TrafficRecord
 from src.ingestion.v2_models import ZeekConnectionObservation
 from src.ingestion.zeek_conn_parser import iter_zeek_conn_lines
 from src.services.zeek_ingestion import ingest_zeek_conn_file
+from tests.disposable_neo4j import require_owned
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "zeek"
 OVERLAPPING_FIXTURE = FIXTURE_DIR / "conn_overlapping_rfc1918.jsonl"
@@ -28,12 +29,14 @@ OVERLAPPING_FIXTURE = FIXTURE_DIR / "conn_overlapping_rfc1918.jsonl"
 
 @pytest.fixture(scope="module")
 def live_driver(disposable_neo4j):
+    require_owned(disposable_neo4j)
     ensure_schema(disposable_neo4j)
     return disposable_neo4j
 
 
 def _cleanup_test_entities(driver, obs_ids, scoped_ids, domain_ids):
     """Strictly scoped teardown removing only synthetic entities created by a test."""
+    require_owned(driver)
     with driver.session() as session:
         if obs_ids:
             session.run(

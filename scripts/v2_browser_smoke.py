@@ -46,7 +46,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.disposable_neo4j import OwnedDriver, UnsafeTarget, configuration, disposable_driver
+from tests.disposable_neo4j import OwnedDriver, UnsafeTarget, configuration, disposable_driver, require_owned
 from src.correlation import CorrelationPolicy
 from src.graph.schema import ensure_schema
 from src.ingestion.v2_models import format_canonical_decimal
@@ -126,8 +126,7 @@ def _cleanup_owned_entities(
     domain_ids: Iterable[str],
 ) -> None:
     """Remove ONLY exact entities owned by this smoke run, preserving any unrelated relationships."""
-    if not isinstance(driver, OwnedDriver):
-        raise UnsafeTarget("Smoke cleanup requires an owned driver.")
+    require_owned(driver)
     _shared_cleanup_owned_entities(
         driver,
         event_ids=event_ids,
@@ -145,8 +144,7 @@ def _snapshot_full_disposable_graph(driver) -> Dict[str, Any]:
 
 def _run_cli(args: List[str], env: Dict[str, str], driver: OwnedDriver) -> None:
     """Run the real CLI entry point with all new connections bound to this run."""
-    if not isinstance(driver, OwnedDriver):
-        raise UnsafeTarget("Smoke CLI requires an owned driver.")
+    require_owned(driver)
     from src.services import correlation_service, suricata_ingestion, zeek_ingestion
 
     commands = {module.__name__: module.main for module in (
@@ -256,10 +254,9 @@ def run_browser_smoke() -> None:
 
 
 def _smoke_on_owned_target(driver: OwnedDriver, cfg: Dict[str, str]) -> None:
+    require_owned(driver)
     from playwright.sync_api import sync_playwright
 
-    if not isinstance(driver, OwnedDriver):
-        raise UnsafeTarget("Smoke requires an owned driver.")
     owned = _precompute_demo_entity_ids()
 
     sub_env = {
