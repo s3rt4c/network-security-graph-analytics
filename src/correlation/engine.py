@@ -865,7 +865,18 @@ def correlate_alert_to_flows(
     - Never filters out missing-CID flows when another candidate has a matching CID.
     - Never breaks ties arbitrarily among >=2 STRONG candidates or between 1 STRONG
       candidate and >=1 unresolved plausible rival (returns AMBIGUOUS).
-    - Deterministic output regardless of candidate iteration order.
+    - Order-independence boundary: when the candidate set is `COMPLETE` and does not exceed
+      `candidate_cap` (unique candidates `<= candidate_cap`, or `candidate_cap is None`),
+      all unique candidates are collected and sorted by `observation_id`, making the entire
+      `CorrelationDecision` deterministic and independent of input iteration order. When
+      more than `candidate_cap` unique candidates are supplied, lazy ingestion stops at
+      the first `candidate_cap` unique candidates encountered: the decision fails closed as
+      `INSUFFICIENT` (`selected_observation_id=None`, `auto_correlate_allowed=False`,
+      `candidate_cap_exceeded=True`) so automatic correlation/persistence is disallowed,
+      while the retained evidence (`candidate_count_evaluated`, `strong_candidate_ids`,
+      `plausible_rival_ids`, and `candidate_evidences`) covers only those first
+      `candidate_cap` unique candidates encountered and therefore depends on input
+      iteration order unless the caller supplies candidates in deterministic order.
     """
     active_policy = policy if policy is not None else CorrelationPolicy()
     if not isinstance(candidate_completeness, CandidateCompleteness):
