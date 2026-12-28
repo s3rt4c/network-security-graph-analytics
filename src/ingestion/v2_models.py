@@ -170,6 +170,21 @@ def canonicalize_event_timestamp(timestamp: Union[float, int, str, Decimal]) -> 
         return raw
 
 
+def parse_v2_endpoint_ip(ip_address: str) -> Union[ipaddress.IPv4Address, ipaddress.IPv6Address]:
+    """Parse an endpoint address for new V2 records, rejecting IPv6 zone identifiers ('fe80::1%eth0').
+
+    A zone is only meaningful on the host that reported it, and V2 readers reject stored values
+    containing one. The zone is never stripped, because that would merge distinct addresses.
+    This rule is separate from `scoped_ip_id`, which V1 writes and the schema migration also use.
+
+    Raises:
+        ValueError: If ip_address is not a valid IPv4/IPv6 address or contains a zone identifier.
+    """
+    if "%" in ip_address:
+        raise ValueError("IPv6 zone identifiers ('%') are not supported in V2 records")
+    return ipaddress.ip_address(ip_address)
+
+
 def scoped_ip_id(domain_id: Optional[str], ip_address: str) -> str:
     """Generate a deterministic scoped IP identity string: '{normalized_domain}#{canonical_ip}'.
 

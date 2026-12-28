@@ -26,7 +26,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
-import ipaddress
 import json
 import logging
 import math
@@ -43,6 +42,7 @@ from src.ingestion.v2_models import (
     compute_alert_event_id,
     compute_v2_flow_key,
     format_canonical_decimal,
+    parse_v2_endpoint_ip,
     scoped_ip_id,
 )
 
@@ -474,7 +474,7 @@ class SuricataEveAlertStream:
             self._record_warning("invalid_src_ip", f"Line {line_no} has non-string 'src_ip': {raw_src_ip!r}")
             return None
         try:
-            src_ip_obj = ipaddress.ip_address(raw_src_ip.strip())
+            src_ip_obj = parse_v2_endpoint_ip(raw_src_ip.strip())
         except ValueError:
             self._record_warning("invalid_src_ip", f"Line {line_no} has invalid 'src_ip': '{raw_src_ip}'")
             return None
@@ -483,7 +483,7 @@ class SuricataEveAlertStream:
             self._record_warning("invalid_dst_ip", f"Line {line_no} has non-string 'dest_ip': {raw_dst_ip!r}")
             return None
         try:
-            dst_ip_obj = ipaddress.ip_address(raw_dst_ip.strip())
+            dst_ip_obj = parse_v2_endpoint_ip(raw_dst_ip.strip())
         except ValueError:
             self._record_warning("invalid_dst_ip", f"Line {line_no} has invalid 'dest_ip': '{raw_dst_ip}'")
             return None

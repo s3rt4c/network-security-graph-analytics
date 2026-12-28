@@ -67,6 +67,8 @@ For in-memory or piped line iterables, use `iter_zeek_conn_lines(lines, sensor_i
 | `id.resp_h` | IPv4 / IPv6 string | Validated and canonicalized per RFC 5952; must match `id.orig_h` IP version; mapped to `dst_scoped_id`. |
 | `proto` | non-empty string | Uppercased (`TCP`, `UDP`, `ICMP`, `ICMP6`, `SCTP`, etc.). Unsupported protocols (e.g., `unknown_transport`) emit an `unsupported_protocol` warning and never fabricate a Community ID. |
 
+IPv6 zone identifiers (`%eth0`, `%1`) in `id.orig_h` or `id.resp_h` are not supported: the record is skipped with an `invalid_src_ip` or `invalid_dst_ip` warning, and the zone is never stripped, because that would merge distinct addresses. `zeek_observation_to_payload()` applies the same rule before any write. Existing data is not migrated or cleaned up; whether databases written before this rule contain such values is unknown. The flow triage list fails closed (HTTP 500) on a page that contains one.
+
 ### Optional Zeek Fields (Absent Fields Remain `None`)
 
 | Zeek Field | Normalized Field | Semantics & Invalid Handling |
