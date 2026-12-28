@@ -185,6 +185,23 @@ def parse_v2_endpoint_ip(ip_address: str) -> Union[ipaddress.IPv4Address, ipaddr
     return ipaddress.ip_address(ip_address)
 
 
+def require_v2_source_provenance(source_provenance: Optional[str]) -> Optional[str]:
+    """Return source_provenance unchanged, rejecting the reserved value 'null' in new V2 input.
+
+    The observation and alert event identity payloads encode a missing provenance as "null", so a
+    source really named "null" would share an identity with an unlabelled one. Only the exact value
+    after trimming is reserved. Stored records are not checked when they are read.
+
+    Raises:
+        ValueError: If source_provenance trims to exactly 'null'.
+    """
+    if isinstance(source_provenance, str) and source_provenance.strip() == "null":
+        raise ValueError(
+            "source_provenance 'null' is reserved for a missing value; omit it or use another label"
+        )
+    return source_provenance
+
+
 def scoped_ip_id(domain_id: Optional[str], ip_address: str) -> str:
     """Generate a deterministic scoped IP identity string: '{normalized_domain}#{canonical_ip}'.
 
@@ -320,6 +337,7 @@ def compute_observation_id(
     if not flow_key or not str(flow_key).strip():
         raise ValueError("flow_key cannot be empty")
 
+    require_v2_source_provenance(source_provenance)
     canonical_ts = canonicalize_event_timestamp(timestamp)
 
     payload = {
@@ -415,6 +433,7 @@ def compute_alert_event_id(
     if not def_id or not str(def_id).strip():
         raise ValueError("def_id cannot be empty")
 
+    require_v2_source_provenance(source_provenance)
     canonical_ts = canonicalize_event_timestamp(timestamp)
 
     payload = {

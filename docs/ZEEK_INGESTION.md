@@ -90,6 +90,7 @@ IPv6 zone identifiers (`%eth0`, `%1`) in `id.orig_h` or `id.resp_h` are not supp
 - **`routing_domain_id`** must be explicitly configured (defaults to `"default"`), normalized to trimmed lowercase, and cannot contain `'#'`. The parser **never** infers `RoutingDomain` from IP prefixes or sensor names.
 - **`sensor_id`** is required and must be a non-empty string (normalized to trimmed lowercase).
 - **`source_provenance`** is optional (`None` by default) so re-importing the same log file from a different filesystem path produces identical `observation_id` values unless provenance is explicitly specified.
+- The `source_provenance` value `null` (exactly, after trimming) is reserved and rejected with a `ValueError`, because identity hashes use it for a missing value; other values such as `NULL` or `nullable` are accepted. `zeek_observation_to_payload()` applies the same rule before any write. Existing data is not migrated, and stored values are still readable.
 - Invalid configuration or missing/unreadable input files fail eagerly (`FileNotFoundError`, `ValueError`, `OSError`).
 
 ---

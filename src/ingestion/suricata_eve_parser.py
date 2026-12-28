@@ -43,6 +43,7 @@ from src.ingestion.v2_models import (
     compute_v2_flow_key,
     format_canonical_decimal,
     parse_v2_endpoint_ip,
+    require_v2_source_provenance,
     scoped_ip_id,
 )
 
@@ -111,7 +112,7 @@ def _validate_parser_config(
     if source_provenance is not None:
         if not isinstance(source_provenance, str):
             raise ValueError("source_provenance must be a string or None")
-        norm_provenance: Optional[str] = source_provenance.strip() or None
+        norm_provenance: Optional[str] = require_v2_source_provenance(source_provenance.strip() or None)
     else:
         norm_provenance = None
 

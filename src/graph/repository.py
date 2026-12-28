@@ -27,6 +27,7 @@ from src.ingestion.v2_models import (
     compute_v2_flow_key,
     format_canonical_decimal,
     parse_v2_endpoint_ip,
+    require_v2_source_provenance,
     scoped_ip_id,
 )
 
@@ -716,7 +717,9 @@ def zeek_observation_to_payload(obs: ZeekConnectionObservation) -> Dict[str, Any
         "local_resp": _validate_optional_bool(obs.local_resp, "local_resp"),
         "sensor_id": sensor_id,
         "source_type": source_type,
-        "source_provenance": _validate_optional_str(obs.source_provenance, "source_provenance"),
+        "source_provenance": require_v2_source_provenance(
+            _validate_optional_str(obs.source_provenance, "source_provenance")
+        ),
     }
     payload["payload_digest"] = compute_observation_payload_digest(payload)
     return payload
@@ -889,8 +892,10 @@ def suricata_alert_to_payload(obs: SuricataAlertObservation) -> Dict[str, Any]:
         "tx_id": tx_id,
         "pcap_cnt": pcap_cnt,
         "source_type": source_type,
-        "source_provenance": _validate_optional_str(
-            obs.source_provenance, "source_provenance", model_name="SuricataAlertObservation"
+        "source_provenance": require_v2_source_provenance(
+            _validate_optional_str(
+                obs.source_provenance, "source_provenance", model_name="SuricataAlertObservation"
+            )
         ),
     }
     payload["payload_digest"] = compute_alert_event_payload_digest(payload)
