@@ -1341,7 +1341,7 @@ def test_f10_reported_turn_usage_against_model_context_tokens_boundary(
     assert result.brief["run"]["tokens_estimated"] is False
 
 
-def test_f10_output_limit_exact_vs_one_over_for_tool_submit_and_estimated() -> None:
+def test_f10_output_limit_exact_vs_one_over_for_reported_output() -> None:
     # Tool turn: exact 1024 accepted, 1025 refused before tool call.
     port_ok = FakePort()
     res_ok = run(
@@ -1381,29 +1381,38 @@ def test_f10_output_limit_exact_vs_one_over_for_tool_submit_and_estimated() -> N
     assert res_sub_bad.abort_reason == "INVALID_MODEL_OUTPUT"
     assert res_sub_bad.final_disposition == "INSUFFICIENT_EVIDENCE"
 
-    # Missing output usage: estimated output tokens checked against output_limit.
-    base = submit()
-    exact_text = base + " " * (63 * 4 + 3 - len(base))  # 255 chars -> 255 // 4 + 1 == 64
-    over_text = base + " " * (64 * 4 - len(base))  # 256 chars -> 256 // 4 + 1 == 65
-    assert len(exact_text) // 4 + 1 == 64
-    assert len(over_text) // 4 + 1 == 65
-    small_out = Budgets(submit_output_tokens=64)
-    res_est_ok = run(
-        FakePort(),
-        model=ScriptedModel([ModelResponse(exact_text, input_tokens=100, output_tokens=None)]),
-        policy="one-shot",
-        budgets=small_out,
-    )
-    assert res_est_ok.abort_reason is None
-    assert res_est_ok.brief["run"]["tokens_estimated"] is True
 
-    res_est_bad = run(
+def test_f10_02_missing_output_usage_not_rejected_by_output_limit() -> None:
+    base = submit()
+    over_est_text = base + " " * (64 * 4 - len(base))  # 256 chars -> 256 // 4 + 1 == 65 > 64
+    assert len(over_est_text) // 4 + 1 == 65
+    # Within total_tokens and context_tokens, missing output usage must not trigger OUTPUT_TOO_LARGE.
+    result = run(
         FakePort(),
-        model=ScriptedModel([ModelResponse(over_text, input_tokens=100, output_tokens=None)] * 3),
+        model=ScriptedModel([ModelResponse(over_est_text, input_tokens=100, output_tokens=None)]),
         policy="one-shot",
-        budgets=small_out,
+        budgets=Budgets(submit_output_tokens=64, total_tokens=200_000),
     )
-    assert res_est_bad.abort_reason == "INVALID_MODEL_OUTPUT"
-    assert res_est_bad.final_disposition == "INSUFFICIENT_EVIDENCE"
-    assert res_est_bad.brief["run"]["tokens_estimated"] is True
-    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TOO_LARGE" for e in res_est_bad.trace)
+    assert result.abort_reason is None
+    assert result.final_disposition == "INVESTIGATE_FURTHER"
+    assert result.brief["run"]["tokens"] == 165
+    assert result.brief["run"]["tokens_estimated"] is True
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["output_tokens"] == 65
+    assert model_event["output_tokens_estimated"] is True
+
+
+def test_f10_03_truncated_reply_over_output_limit_keeps_long_output_recovery() -> None:
+    model = ScriptedModel(
+        [
+            ModelResponse("{", input_tokens=100, output_tokens=1025, finish_reason="length"),
+            ModelResponse(submit(), input_tokens=120, output_tokens=50),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="tool-using")
+    assert result.abort_reason is None
+    assert result.final_disposition == "INVESTIGATE_FURTHER"
+    assert result.brief["run"]["repairs"] == 1
+    assert [r.max_output_tokens for r in model.requests] == [1024, 4096]
+    assert "PREVIOUS OUTPUT_TRUNCATED" in model.requests[1].user
+    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TRUNCATED" for e in result.trace)

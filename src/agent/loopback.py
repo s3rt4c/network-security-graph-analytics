@@ -584,31 +584,65 @@ class LoopbackChatAdapter:
                 raise ModelError(BAD_RESPONSE)
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
-            if prompt_tokens is not None and not (
-                type(prompt_tokens) is int and 0 <= prompt_tokens <= MAX_REPORTED_TOKENS
-            ):
-                raise ModelError(BAD_RESPONSE)
-            if completion_tokens is not None and not (
-                type(completion_tokens) is int and 0 <= completion_tokens <= MAX_REPORTED_TOKENS
-            ):
-                raise ModelError(BAD_RESPONSE)
+            total_tokens = usage.get("total_tokens")
+            for count in (prompt_tokens, completion_tokens, total_tokens):
+                if count is not None and not (
+                    type(count) is int and 0 <= count <= MAX_REPORTED_TOKENS
+                ):
+                    raise ModelError(BAD_RESPONSE)
+            reasoning_tokens: Optional[int] = None
             details = usage.get("completion_tokens_details")
             if details is not None:
                 if type(details) is not dict:
                     raise ModelError(BAD_RESPONSE)
                 reasoning_tokens = details.get("reasoning_tokens")
-                if reasoning_tokens is not None:
-                    if not (
-                        type(reasoning_tokens) is int
-                        and 0 <= reasoning_tokens <= MAX_REPORTED_TOKENS
+                if reasoning_tokens is not None and not (
+                    type(reasoning_tokens) is int
+                    and 0 <= reasoning_tokens <= MAX_REPORTED_TOKENS
+                ):
+                    raise ModelError(BAD_RESPONSE)
+
+            if total_tokens is not None:
+                if prompt_tokens is not None and completion_tokens is not None:
+                    effective_out = (
+                        max(completion_tokens, reasoning_tokens)
+                        if reasoning_tokens is not None
+                        else completion_tokens
+                    )
+                    if prompt_tokens + effective_out != total_tokens:
+                        raise ModelError(BAD_RESPONSE)
+                    input_tokens = prompt_tokens
+                    output_tokens = effective_out
+                elif prompt_tokens is not None:
+                    derived_out = total_tokens - prompt_tokens
+                    if derived_out < 0 or (
+                        reasoning_tokens is not None and derived_out < reasoning_tokens
                     ):
                         raise ModelError(BAD_RESPONSE)
-                    if completion_tokens is not None:
-                        completion_tokens = max(completion_tokens, reasoning_tokens)
-                    else:
-                        completion_tokens = reasoning_tokens
-            input_tokens = prompt_tokens
-            output_tokens = completion_tokens
+                    input_tokens = prompt_tokens
+                    output_tokens = derived_out
+                elif completion_tokens is not None:
+                    if reasoning_tokens is not None and reasoning_tokens > completion_tokens:
+                        raise ModelError(BAD_RESPONSE)
+                    derived_in = total_tokens - completion_tokens
+                    if derived_in < 0:
+                        raise ModelError(BAD_RESPONSE)
+                    input_tokens = derived_in
+                    output_tokens = completion_tokens
+                else:
+                    raise ModelError(BAD_RESPONSE)
+            else:
+                input_tokens = prompt_tokens
+                if completion_tokens is not None:
+                    output_tokens = (
+                        max(completion_tokens, reasoning_tokens)
+                        if reasoning_tokens is not None
+                        else completion_tokens
+                    )
+                elif reasoning_tokens is not None and reasoning_tokens > 0:
+                    output_tokens = reasoning_tokens
+                else:
+                    output_tokens = None
 
         return ModelResponse(
             text=content,

@@ -58,14 +58,15 @@ without being charged; only the page size may differ.
 Token and context limits are checked before each model call (from counted or estimated input tokens
 plus the turn's output reserve) and again after each model response is recorded, before the reply
 is parsed, accepted as a submission, executed as a tool call, or repaired. Post-response checks
-enforce `total_tokens`, `input_context_tokens`, the adapter's declared `context_tokens`, and the
-turn output limit using reported usage when present or the existing fallback estimate otherwise.
+enforce `total_tokens`, `input_context_tokens`, and the adapter's declared `context_tokens` using
+reported usage when present or the existing fallback estimate otherwise; a breach of those limits
+aborts immediately via the safe `INSUFFICIENT_EVIDENCE` path (`TOKEN_BUDGET_EXHAUSTED` or
+`CONTEXT_TOO_SMALL`). After those checks, truncation (`finish_reason != "stop"`, `OUTPUT_TRUNCATED`)
+is checked first, and a reported output count above the turn's output limit keeps its existing
+repair path (`OUTPUT_TOO_LARGE`, aborting to `INSUFFICIENT_EVIDENCE` once repairs are exhausted).
 A post-response check cannot undo tokens already consumed by the model server, and runs with
-missing usage rely on estimates; a `total_tokens` or context breach aborts immediately via the safe
-`INSUFFICIENT_EVIDENCE` path (`TOKEN_BUDGET_EXHAUSTED` or `CONTEXT_TOO_SMALL`), an output-limit
-breach rejects the reply for repair (`OUTPUT_TOO_LARGE`, aborting to `INSUFFICIENT_EVIDENCE` once
-repairs are exhausted), and the trace and brief keep the recorded totals and per-field
-reported/estimated flags.
+missing usage rely on estimates; the trace keeps per-turn counts and per-field reported/estimated
+flags while the brief keeps the recorded total and run-level `tokens_estimated` flag.
 
 Every policy reads under the same limits: 10 correlations, 10 alert links, 20 host flows and a
 300-second half-width around a returned record. A model that asks for more, or for an absolute time
@@ -109,7 +110,10 @@ HTTP server (`tests/loopback_mock_server.py`).
   `structured_output=True`, the runtime supplies a fixed action JSON schema while still validating
   every reply through `parse_action`. `disable_reasoning=True` sends
   `chat_template_kwargs: {"enable_thinking": false}` and accounts for
-  `completion_tokens_details.reasoning_tokens` when reported.
+  `completion_tokens_details.reasoning_tokens` when reported. When `usage.total_tokens` is
+  reported, the adapter validates it against `prompt_tokens`, `completion_tokens`, and
+  `reasoning_tokens`, deriving a single missing prompt or completion count only when exact and
+  consistent and rejecting contradictory or unattributable totals as `BAD_RESPONSE`.
 - **Not proof of local inference:** A loopback TCP address does **not** prove local inference. A
   local server could proxy or forward requests remotely; the operator attests to the server.
 

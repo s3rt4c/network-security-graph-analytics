@@ -658,11 +658,11 @@ class _Run:
         ):
             raise _Abort("CONTEXT_TOO_SMALL")
         try:
-            if used_out_final > output_limit:
-                raise InvalidOutput("OUTPUT_TOO_LARGE")
             if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
+            if out_reported and used_out > output_limit:
+                raise InvalidOutput("OUTPUT_TOO_LARGE")
             action = parse_action(raw_text)
         except InvalidOutput as invalid:
             return self._invalid(invalid.code)

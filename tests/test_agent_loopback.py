@@ -1059,3 +1059,221 @@ def test_f10_loopback_missing_usage_estimated_over_total_budget_aborts() -> None
         assert model_event["output_tokens"] == est_out
         assert model_event["input_tokens_estimated"] is True
         assert model_event["output_tokens_estimated"] is True
+
+
+def _raw_usage_response(content: str, usage: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+        "usage": usage,
+    }
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_abort", "expected_final", "expected_out"),
+    [
+        pytest.param(
+            {"prompt_tokens": 7_900, "total_tokens": 8_000},
+            None,
+            "INVESTIGATE_FURTHER",
+            100,
+            id="prompt-and-total-exact",
+        ),
+        pytest.param(
+            {"prompt_tokens": 7_900, "total_tokens": 8_001},
+            "TOKEN_BUDGET_EXHAUSTED",
+            "INSUFFICIENT_EVIDENCE",
+            101,
+            id="prompt-and-total-one-over",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 7_900,
+                "completion_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 8_000,
+            },
+            None,
+            "INVESTIGATE_FURTHER",
+            100,
+            id="prompt-zero-reasoning-and-total-exact",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 7_900,
+                "completion_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 8_001,
+            },
+            "TOKEN_BUDGET_EXHAUSTED",
+            "INSUFFICIENT_EVIDENCE",
+            101,
+            id="prompt-zero-reasoning-and-total-one-over",
+        ),
+    ],
+)
+def test_f10_01_prompt_and_total_without_completion_derives_output_and_enforces_budget(
+    usage: Dict[str, Any],
+    expected_abort: Optional[str],
+    expected_final: str,
+    expected_out: int,
+) -> None:
+    with LocalMockModelServer([_raw_usage_response(submit(), usage)]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=8_000),
+        )
+        assert result.abort_reason == expected_abort
+        assert result.final_disposition == expected_final
+        assert result.brief["run"]["tokens"] == 7_900 + expected_out
+        assert result.brief["run"]["tokens_estimated"] is False
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == 7_900
+        assert model_event["output_tokens"] == expected_out
+        assert model_event["input_tokens_estimated"] is False
+        assert model_event["output_tokens_estimated"] is False
+
+
+def test_f10_01_zero_reasoning_without_completion_or_total_falls_back_to_estimate() -> None:
+    reply_text = submit()
+    expected_est_out = len(reply_text) // 2 + 1
+    usage = {"prompt_tokens": 500, "completion_tokens_details": {"reasoning_tokens": 0}}
+    with LocalMockModelServer([_raw_usage_response(reply_text, usage)]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
+        assert result.abort_reason is None
+        assert result.brief["run"]["tokens"] == 500 + expected_est_out
+        assert result.brief["run"]["tokens_estimated"] is True
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == 500
+        assert model_event["output_tokens"] == expected_est_out
+        assert model_event["input_tokens_estimated"] is False
+        assert model_event["output_tokens_estimated"] is True
+
+
+@pytest.mark.parametrize(
+    ("usage", "budgets", "expected_abort", "expected_final", "expected_in", "expected_out"),
+    [
+        pytest.param(
+            {"completion_tokens": 100, "total_tokens": 8_000},
+            Budgets(total_tokens=8_000),
+            None,
+            "INVESTIGATE_FURTHER",
+            7_900,
+            100,
+            id="completion-and-total-exact",
+        ),
+        pytest.param(
+            {"completion_tokens": 101, "total_tokens": 8_001},
+            Budgets(total_tokens=8_000),
+            "TOKEN_BUDGET_EXHAUSTED",
+            "INSUFFICIENT_EVIDENCE",
+            7_900,
+            101,
+            id="completion-and-total-one-over-total",
+        ),
+        pytest.param(
+            {"completion_tokens": 100, "total_tokens": 4_101},
+            Budgets(input_context_tokens=4_000, total_tokens=200_000),
+            "CONTEXT_TOO_SMALL",
+            "INSUFFICIENT_EVIDENCE",
+            4_001,
+            100,
+            id="completion-and-total-one-over-input-context",
+        ),
+    ],
+)
+def test_f10_01_symmetric_completion_and_total_without_prompt_derives_input(
+    usage: Dict[str, Any],
+    budgets: Budgets,
+    expected_abort: Optional[str],
+    expected_final: str,
+    expected_in: int,
+    expected_out: int,
+) -> None:
+    with LocalMockModelServer([_raw_usage_response(submit(), usage)]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=budgets,
+        )
+        assert result.abort_reason == expected_abort
+        assert result.final_disposition == expected_final
+        assert result.brief["run"]["tokens"] == expected_in + expected_out
+        assert result.brief["run"]["tokens_estimated"] is False
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == expected_in
+        assert model_event["output_tokens"] == expected_out
+        assert model_event["input_tokens_estimated"] is False
+        assert model_event["output_tokens_estimated"] is False
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        pytest.param(
+            {"prompt_tokens": 5_900, "completion_tokens": 0, "total_tokens": 6_100},
+            id="total-above-prompt-plus-completion",
+        ),
+        pytest.param(
+            {"prompt_tokens": 5_000, "completion_tokens": 2_000, "total_tokens": 6_000},
+            id="total-below-prompt-plus-completion",
+        ),
+        pytest.param(
+            {"prompt_tokens": 6_100, "total_tokens": 6_000},
+            id="total-below-prompt",
+        ),
+        pytest.param(
+            {"completion_tokens": 500, "total_tokens": 400},
+            id="total-below-completion",
+        ),
+        pytest.param(
+            {
+                "prompt_tokens": 100,
+                "completion_tokens_details": {"reasoning_tokens": 250},
+                "total_tokens": 300,
+            },
+            id="derived-output-below-reasoning",
+        ),
+        pytest.param(
+            {
+                "completion_tokens": 40,
+                "completion_tokens_details": {"reasoning_tokens": 250},
+                "total_tokens": 6_000,
+            },
+            id="reasoning-above-completion-without-prompt",
+        ),
+        pytest.param(
+            {"total_tokens": 6_100},
+            id="total-only-unattributable",
+        ),
+        pytest.param(
+            {"completion_tokens_details": {"reasoning_tokens": 250}, "total_tokens": 6_100},
+            id="total-and-reasoning-only-unattributable",
+        ),
+        pytest.param(
+            {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": -1},
+            id="negative-total",
+        ),
+        pytest.param(
+            {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": True},
+            id="bool-total",
+        ),
+        pytest.param(
+            {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": MAX_REPORTED_TOKENS + 1},
+            id="oversized-total",
+        ),
+    ],
+)
+def test_f10_01_contradictory_or_unattributable_total_tokens_rejected_as_bad_response(
+    usage: Dict[str, Any],
+) -> None:
+    with LocalMockModelServer([_raw_usage_response(submit(), usage)]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
+        assert result.abort_reason == "MODEL_BAD_RESPONSE"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
