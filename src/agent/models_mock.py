@@ -50,6 +50,9 @@ class ModelResponse:
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     finish_reason: str = "stop"
+    reasoning_tokens: Optional[int] = None
+    text_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
 
 
 class ModelAdapter(Protocol):

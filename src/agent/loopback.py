@@ -578,35 +578,33 @@ class LoopbackChatAdapter:
 
         input_tokens: Optional[int] = None
         output_tokens: Optional[int] = None
+        reasoning_tokens: Optional[int] = None
+        text_tokens: Optional[int] = None
+        total_tokens: Optional[int] = None
         usage = data.get("usage")
         if usage is not None:
             if type(usage) is not dict:
                 raise ModelError(BAD_RESPONSE)
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
-            if prompt_tokens is not None and not (
-                type(prompt_tokens) is int and 0 <= prompt_tokens <= MAX_REPORTED_TOKENS
-            ):
-                raise ModelError(BAD_RESPONSE)
-            if completion_tokens is not None and not (
-                type(completion_tokens) is int and 0 <= completion_tokens <= MAX_REPORTED_TOKENS
-            ):
-                raise ModelError(BAD_RESPONSE)
+            total_tokens = usage.get("total_tokens")
+            for count in (prompt_tokens, completion_tokens, total_tokens):
+                if count is not None and not (
+                    type(count) is int and 0 <= count <= MAX_REPORTED_TOKENS
+                ):
+                    raise ModelError(BAD_RESPONSE)
             details = usage.get("completion_tokens_details")
             if details is not None:
                 if type(details) is not dict:
                     raise ModelError(BAD_RESPONSE)
                 reasoning_tokens = details.get("reasoning_tokens")
-                if reasoning_tokens is not None:
-                    if not (
-                        type(reasoning_tokens) is int
-                        and 0 <= reasoning_tokens <= MAX_REPORTED_TOKENS
+                text_tokens = details.get("text_tokens")
+                for detail_count in (reasoning_tokens, text_tokens):
+                    if detail_count is not None and not (
+                        type(detail_count) is int
+                        and 0 <= detail_count <= MAX_REPORTED_TOKENS
                     ):
                         raise ModelError(BAD_RESPONSE)
-                    if completion_tokens is not None:
-                        completion_tokens = max(completion_tokens, reasoning_tokens)
-                    else:
-                        completion_tokens = reasoning_tokens
             input_tokens = prompt_tokens
             output_tokens = completion_tokens
 
@@ -615,6 +613,9 @@ class LoopbackChatAdapter:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             finish_reason=finish_reason,
+            reasoning_tokens=reasoning_tokens,
+            text_tokens=text_tokens,
+            total_tokens=total_tokens,
         )
 
     def count_tokens(self, request: ModelRequest, timeout_sec: float) -> Optional[int]:
