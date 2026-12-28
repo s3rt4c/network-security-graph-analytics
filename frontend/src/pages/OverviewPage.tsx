@@ -326,6 +326,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
     },
   ];
 
+  const showEndpointDomains = new Set(endpoints.map((ep) => ep.routing_domain_id)).size > 1;
+
   const getMetricModeNotice = (mode: string) => {
     switch (mode) {
       case 'none':
@@ -985,6 +987,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                         >
                           {ep.address}
                         </button>
+                        {showEndpointDomains && (
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            {` (${ep.routing_domain_id || 'unknown'})`}
+                          </span>
+                        )}
                       </td>
                       <td className="font-mono">{ep.distinct_outbound_peers}</td>
                       <td className="font-mono">{ep.distinct_inbound_peers}</td>

@@ -170,6 +170,15 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
     }
   }, [initialCenterIp, initialCenterIdentity]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // An edited address supersedes the query in flight and the domains offered for the old one.
+  const handleAddressEdit = (address: string) => {
+    graphReqIdRef.current += 1;
+    graphControllerRef.current?.abort();
+    setLoading(false);
+    setAmbiguity(null);
+    setCenter({ address });
+  };
+
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     handleFetchGraph(center);
@@ -191,10 +200,15 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
     selectedNode?.type === 'IPAddress' ? identityForNodeId(selectedNode.id) : null;
 
   const ipKey = (ip: IPAddressResponse) => ip.scoped_id || ip.address;
+  // Without a known domain only a domain-less entry can match: one listed page does not
+  // prove that an address exists in a single domain.
   const listedMatches = ipList.filter((ip) =>
     center.scopedId
       ? ipKey(ip) === center.scopedId
-      : ip.address === center.address && (!center.domain || ip.routing_domain_id === center.domain)
+      : ip.address === center.address &&
+        (center.domain
+          ? ip.routing_domain_id === center.domain
+          : !ambiguity && !ip.routing_domain_id)
   );
   const selectedKey = listedMatches.length === 1 ? ipKey(listedMatches[0]) : '';
   const showListDomains = new Set(ipList.map((ip) => ip.routing_domain_id)).size > 1;
@@ -228,7 +242,7 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
               id="center-ip-input"
               type="text"
               value={centerInput}
-              onChange={(e) => setCenter({ address: e.target.value })}
+              onChange={(e) => handleAddressEdit(e.target.value)}
               placeholder="e.g. 192.168.1.100"
               style={{ width: '155px', fontFamily: 'var(--font-family-mono)', fontSize: '0.825rem', padding: '0.35rem 0.6rem' }}
             />

@@ -96,6 +96,8 @@ export const App: React.FC = () => {
   }, []);
 
   // Cross-view investigation context
+  // Remounts the views that hold endpoint identities locally when the workspace is reset.
+  const [workspaceNonce, setWorkspaceNonce] = useState<number>(0);
   const [center, setCenter] = useState<IPIdentity | null>(null);
   const [pathSource, setPathSource] = useState<IPIdentity | null>(null);
   const [pathTarget, setPathTarget] = useState<IPIdentity | null>(null);
@@ -191,6 +193,7 @@ export const App: React.FC = () => {
     setCenter(null);
     setPathSource(null);
     setPathTarget(null);
+    setWorkspaceNonce((prev) => prev + 1);
     setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
     setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
   }, []);
@@ -538,6 +541,7 @@ export const App: React.FC = () => {
         {activeView === 'overview' && <OverviewPage onNavigate={handleNavigate} />}
         {activeView === 'network' && (
           <NetworkExplorerPage
+            key={workspaceNonce}
             initialCenterIdentity={center}
             onNavigate={handleNavigate}
           />
@@ -558,6 +562,7 @@ export const App: React.FC = () => {
         )}
         {activeView === 'path' && (
           <PathFinderPage
+            key={workspaceNonce}
             initialSourceIdentity={pathSource}
             initialTargetIdentity={pathTarget}
             onNavigate={handleNavigate}

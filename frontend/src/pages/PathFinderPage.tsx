@@ -36,6 +36,8 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
     side: 'source' | 'target';
     address: string;
     domains: string[];
+    from: IPIdentity;
+    to: IPIdentity;
   } | null>(null);
   const [maxHops, setMaxHops] = useState<number>(5);
 
@@ -63,6 +65,15 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
     if (initialTargetIdentity) setTarget(initialTargetIdentity);
     else if (initialTargetIp) setTarget({ address: initialTargetIp });
   }, [initialSourceIp, initialTargetIp, initialSourceIdentity, initialTargetIdentity]);
+
+  // An edited address supersedes the query in flight and the domains offered for the old one.
+  const handleAddressEdit = (setEndpoint: (identity: IPIdentity) => void, address: string) => {
+    pathReqIdRef.current += 1;
+    pathControllerRef.current?.abort();
+    setLoading(false);
+    setAmbiguity(null);
+    setEndpoint({ address });
+  };
 
   const handleSearchPath = (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,7 +133,7 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
           const isSource =
             !from.domain &&
             (sameAddress(fromAddress, ambiguous.address) || Boolean(to.domain));
-          setAmbiguity({ side: isSource ? 'source' : 'target', ...ambiguous });
+          setAmbiguity({ side: isSource ? 'source' : 'target', ...ambiguous, from, to });
         }
         setLoading(false);
       });
@@ -131,8 +142,8 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
   const chooseDomain = (domain: string) => {
     if (!ambiguity) return;
     const chosen = { address: ambiguity.address, domain };
-    const from = ambiguity.side === 'source' ? chosen : source;
-    const to = ambiguity.side === 'target' ? chosen : target;
+    const from = ambiguity.side === 'source' ? chosen : ambiguity.from;
+    const to = ambiguity.side === 'target' ? chosen : ambiguity.to;
     setSource(from);
     setTarget(to);
     searchPath(from, to);
@@ -174,7 +185,7 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
               id="source-ip"
               type="text"
               value={source.address}
-              onChange={(e) => setSource({ address: e.target.value })}
+              onChange={(e) => handleAddressEdit(setSource, e.target.value)}
               placeholder="e.g. 192.168.1.100"
               style={{ width: '100%', fontFamily: 'var(--font-family-mono)', fontSize: '0.825rem', padding: '0.38rem 0.65rem' }}
             />
@@ -189,7 +200,7 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
               id="target-ip"
               type="text"
               value={target.address}
-              onChange={(e) => setTarget({ address: e.target.value })}
+              onChange={(e) => handleAddressEdit(setTarget, e.target.value)}
               placeholder="e.g. 10.0.0.5"
               style={{ width: '100%', fontFamily: 'var(--font-family-mono)', fontSize: '0.825rem', padding: '0.38rem 0.65rem' }}
             />
