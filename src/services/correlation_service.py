@@ -77,6 +77,10 @@ class CorrelationRunSummary:
     - `has_more` and `next_cursor` report exact keyset pagination state: when
       `has_more=True`, additional matching AlertEvents remain beyond this page and
       callers should resume with `after_cursor=summary.next_cursor`.
+    - `alerts_excluded` and `excluded_event_ids` report existing AlertEvents that
+      were excluded by active selection filters (`routing_domain_id`, `sensor_id`,
+      or `only_uncorrelated=True`, including alerts correlated concurrently before
+      lock acquisition) and were therefore neither evaluated nor written.
     """
 
     dry_run: bool
@@ -97,6 +101,8 @@ class CorrelationRunSummary:
     batches_committed: int
     has_more: bool = False
     next_cursor: Optional[AlertSelectionCursor] = None
+    alerts_excluded: int = 0
+    excluded_event_ids: Tuple[str, ...] = ()
 
 
 def run_alert_flow_correlation(
@@ -123,8 +129,14 @@ def run_alert_flow_correlation(
       workspace coverage on a limited page.
     - Passing `event_ids` with more than `max_alerts` distinct IDs raises `ValueError`
       (explicit selections are never silently truncated).
+    - Explicit `event_ids` intersect with every supplied selection filter
+      (`routing_domain_id`, `sensor_id`, `only_uncorrelated=True`) in both dry-run and
+      write mode. Excluded alerts are not evaluated or written and are reported via
+      `alerts_excluded` / `excluded_event_ids` (missing IDs still raise `LookupError`).
     - `only_uncorrelated=True` is intended only for incremental correlation of newly
-      ingested unlinked alerts and is unsuitable for stale-edge revalidation.
+      ingested unlinked alerts and is unsuitable for stale-edge revalidation. In write
+      mode, it is rechecked under the per-AlertEvent node write lock for both explicit
+      `event_ids` and paged runs so concurrently linked alerts are not rewritten.
 
     Multi-batch progress semantics:
     Each batch of up to `batch_size` AlertEvents commits in its own managed Neo4j
@@ -196,6 +208,8 @@ def run_alert_flow_correlation(
     active_driver = driver
 
     alerts_evaluated = 0
+    alerts_excluded = 0
+    excluded_event_ids: List[str] = []
     strong = 0
     ambiguous = 0
     insufficient = 0
@@ -249,6 +263,9 @@ def run_alert_flow_correlation(
                     batch_ids,
                     policy=active_policy,
                     dry_run=dry_run,
+                    routing_domain_id=norm_domain,
+                    sensor_id=norm_sensor,
+                    only_uncorrelated=only_uncorrelated,
                 )
             except Exception as exc:
                 logger.error(
@@ -259,6 +276,8 @@ def run_alert_flow_correlation(
                 raise
 
             alerts_evaluated += batch_res.alerts_evaluated
+            alerts_excluded += batch_res.alerts_excluded
+            excluded_event_ids.extend(batch_res.excluded_event_ids)
             strong += batch_res.strong
             ambiguous += batch_res.ambiguous
             insufficient += batch_res.insufficient
@@ -270,7 +289,7 @@ def run_alert_flow_correlation(
             candidate_cap_exceeded += batch_res.candidate_cap_exceeded
             retrieval_errors += batch_res.retrieval_errors
             incomplete_evaluations += batch_res.incomplete_evaluations
-            if not dry_run:
+            if not dry_run and batch_res.alerts_evaluated > 0:
                 batches_committed += 1
     finally:
         if owns_driver and active_driver is not None:
@@ -295,6 +314,8 @@ def run_alert_flow_correlation(
         batches_committed=batches_committed,
         has_more=has_more,
         next_cursor=next_cursor,
+        alerts_excluded=alerts_excluded,
+        excluded_event_ids=tuple(sorted(excluded_event_ids)),
     )
 
 
@@ -792,6 +813,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "policy_fingerprint": summary.policy_fingerprint,
         "evidence_version": summary.evidence_version,
         "alerts_evaluated": summary.alerts_evaluated,
+        "alerts_excluded": summary.alerts_excluded,
+        "excluded_event_ids": list(summary.excluded_event_ids),
         "strong": summary.strong,
         "ambiguous": summary.ambiguous,
         "insufficient": summary.insufficient,

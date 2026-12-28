@@ -931,3 +931,470 @@ def test_review_incomplete_reevaluation_marks_existing_edge_unverified_non_destr
     assert len(corrs_3) == 1
     assert corrs_3[0]["verification_status"] == VERIFICATION_STATUS_VERIFIED
     assert corrs_3[0]["last_incomplete_reason"] is None
+
+
+# ---------------------------------------------------------------------------
+# 7. F01 — Explicit Event ID Selection Filter Intersection & Lock Recheck
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_f01_explicit_event_ids_intersect_with_routing_domain_filter(dry_run: bool):
+    a_branch_new = _alert_row(event_id="ae-branch-new", domain="branch", sensor_id="suricata-01")
+    f_branch_new = _flow_row(obs_id="obs-branch-new", domain="branch", sensor_id="zeek-01")
+
+    # Existing branch alert with a verified correlation + competing flow that would
+    # otherwise delete the edge as AMBIGUOUS if evaluated out of scope.
+    a_branch_linked = _alert_row(
+        event_id="ae-branch-linked",
+        domain="branch",
+        sensor_id="suricata-01",
+        src_ip="192.0.2.21",
+        dst_ip="198.51.100.21",
+    )
+    f_branch_l1 = _flow_row(
+        obs_id="obs-branch-l1",
+        zeek_uid="ZBL1",
+        domain="branch",
+        src_ip="192.0.2.21",
+        dst_ip="198.51.100.21",
+    )
+    f_branch_l2 = _flow_row(
+        obs_id="obs-branch-l2",
+        zeek_uid="ZBL2",
+        domain="branch",
+        src_ip="192.0.2.21",
+        dst_ip="198.51.100.21",
+    )
+    existing_branch_rel = {
+        "rel_id": "rel-branch-orig",
+        "observation_id": "obs-branch-l1",
+        "evidence_digest": "orig-branch-digest",
+        "policy_fingerprint": "orig-fp",
+        "verification_status": VERIFICATION_STATUS_VERIFIED,
+    }
+
+    driver = _FakeDriver(
+        alerts={
+            "ae-branch-new": a_branch_new,
+            "ae-branch-linked": a_branch_linked,
+        },
+        path_a_by_event={
+            "ae-branch-new": [f_branch_new],
+            "ae-branch-linked": [f_branch_l1, f_branch_l2],
+        },
+        path_b_by_event={
+            "ae-branch-new": [f_branch_new],
+            "ae-branch-linked": [f_branch_l1, f_branch_l2],
+        },
+        existing_rels={"ae-branch-linked": [existing_branch_rel]},
+    )
+
+    summary = run_alert_flow_correlation(
+        event_ids=["ae-branch-new", "ae-branch-linked"],
+        routing_domain_id=" CORP ",
+        dry_run=dry_run,
+        driver=driver,
+    )
+
+    assert summary.alerts_evaluated == 0
+    assert summary.alerts_excluded == 2
+    assert summary.excluded_event_ids == ("ae-branch-linked", "ae-branch-new")
+    assert summary.strong == 0
+    assert summary.ambiguous == 0
+    assert summary.insufficient == 0
+    assert summary.rejected == 0
+    assert summary.correlations_created == 0
+    assert summary.correlations_updated == 0
+    assert summary.correlations_unchanged == 0
+    assert summary.stale_correlations_removed == 0
+    assert summary.batches_committed == 0
+    assert driver.existing_rels.get("ae-branch-new", []) == []
+    assert driver.existing_rels["ae-branch-linked"] == [existing_branch_rel]
+    # Excluded out-of-domain alerts must not acquire write locks or run candidate queries.
+    assert not any(q == CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE for _, q, _ in driver.calls)
+    assert not any("FlowObservation" in q and "CALL {" in q for _, q, _ in driver.calls)
+    assert not any("{community_id: $community_id}" in q for _, q, _ in driver.calls)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_f01_explicit_event_ids_intersect_with_sensor_filter(dry_run: bool):
+    a_other_sensor = _alert_row(event_id="ae-sensor-2", domain="corp", sensor_id="Suricata-02")
+    f_match = _flow_row(obs_id="obs-sensor-2", domain="corp", sensor_id="zeek-01")
+    driver = _FakeDriver(
+        alerts={"ae-sensor-2": a_other_sensor},
+        path_a_by_event={"ae-sensor-2": [f_match]},
+        path_b_by_event={"ae-sensor-2": [f_match]},
+    )
+
+    summary = run_alert_flow_correlation(
+        event_ids=["ae-sensor-2"],
+        sensor_id=" suricata-01 ",
+        dry_run=dry_run,
+        driver=driver,
+    )
+
+    assert summary.alerts_evaluated == 0
+    assert summary.alerts_excluded == 1
+    assert summary.excluded_event_ids == ("ae-sensor-2",)
+    assert summary.strong == 0
+    assert summary.correlations_created == 0
+    assert summary.batches_committed == 0
+    assert driver.existing_rels.get("ae-sensor-2", []) == []
+    assert not any(q == CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE for _, q, _ in driver.calls)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "verification_status",
+    [VERIFICATION_STATUS_VERIFIED, VERIFICATION_STATUS_UNVERIFIED_INCOMPLETE],
+)
+def test_f01_explicit_event_ids_only_uncorrelated_excludes_verified_and_unverified_links(
+    dry_run: bool,
+    verification_status: str,
+):
+    a_linked = _alert_row(event_id="ae-linked", domain="corp", sensor_id="suricata-01")
+    # Provide two competing flows so evaluation WOULD delete the stale edge if not excluded.
+    f1 = _flow_row(obs_id="obs-1", zeek_uid="Z1", domain="corp")
+    f2 = _flow_row(obs_id="obs-2", zeek_uid="Z2", domain="corp")
+    orig_rel = {
+        "rel_id": "rel-existing",
+        "observation_id": "obs-1",
+        "evidence_digest": "existing-digest",
+        "policy_fingerprint": "old-fp",
+        "verification_status": verification_status,
+        "last_incomplete_reason": (
+            "CANDIDATE_SET_TRUNCATED"
+            if verification_status == VERIFICATION_STATUS_UNVERIFIED_INCOMPLETE
+            else None
+        ),
+    }
+    driver = _FakeDriver(
+        alerts={"ae-linked": a_linked},
+        path_a_by_event={"ae-linked": [f1, f2]},
+        path_b_by_event={"ae-linked": [f1, f2]},
+        existing_rels={"ae-linked": [dict(orig_rel)]},
+    )
+
+    summary = run_alert_flow_correlation(
+        event_ids=["ae-linked"],
+        policy=CorrelationPolicy(candidate_cap=1),
+        only_uncorrelated=True,
+        dry_run=dry_run,
+        driver=driver,
+    )
+
+    assert summary.alerts_evaluated == 0
+    assert summary.alerts_excluded == 1
+    assert summary.excluded_event_ids == ("ae-linked",)
+    assert summary.ambiguous == 0
+    assert summary.incomplete_evaluations == 0
+    assert summary.candidate_cap_exceeded == 0
+    assert summary.stale_correlations_removed == 0
+    assert summary.correlations_updated == 0
+    assert summary.batches_committed == 0
+    assert driver.existing_rels["ae-linked"] == [orig_rel]
+    assert not any("CALL {" in q for _, q, _ in driver.calls)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("use_domain", "use_sensor", "use_uncorr"),
+    [
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+        (True, True, True),
+    ],
+)
+def test_f01_explicit_event_ids_all_filter_combinations_matching_and_non_matching(
+    dry_run: bool,
+    use_domain: bool,
+    use_sensor: bool,
+    use_uncorr: bool,
+):
+    a_match = _alert_row(event_id="ae-match", domain="corp", sensor_id="Suricata-01")
+    f_match = _flow_row(obs_id="obs-match", domain="corp", sensor_id="zeek-01")
+
+    alerts: Dict[str, Dict[str, Any]] = {"ae-match": a_match}
+    path_a: Dict[str, List[Dict[str, Any]]] = {"ae-match": [f_match]}
+    path_b: Dict[str, List[Dict[str, Any]]] = {"ae-match": [f_match]}
+    existing_rels: Dict[str, List[Dict[str, Any]]] = {}
+    expected_excluded: List[str] = []
+
+    if use_domain:
+        a_bad_dom = _alert_row(event_id="ae-bad-dom", domain="branch", sensor_id="Suricata-01")
+        f_bad_dom = _flow_row(obs_id="obs-bad-dom", domain="branch", sensor_id="zeek-01")
+        alerts["ae-bad-dom"] = a_bad_dom
+        path_a["ae-bad-dom"] = [f_bad_dom]
+        path_b["ae-bad-dom"] = [f_bad_dom]
+        expected_excluded.append("ae-bad-dom")
+    if use_sensor:
+        a_bad_sensor = _alert_row(event_id="ae-bad-sensor", domain="corp", sensor_id="Suricata-02")
+        alerts["ae-bad-sensor"] = a_bad_sensor
+        path_a["ae-bad-sensor"] = [f_match]
+        path_b["ae-bad-sensor"] = [f_match]
+        expected_excluded.append("ae-bad-sensor")
+    if use_uncorr:
+        a_bad_linked = _alert_row(event_id="ae-bad-linked", domain="corp", sensor_id="Suricata-01")
+        alerts["ae-bad-linked"] = a_bad_linked
+        path_a["ae-bad-linked"] = [f_match]
+        path_b["ae-bad-linked"] = [f_match]
+        existing_rels["ae-bad-linked"] = [
+            {
+                "rel_id": "rel-bad-linked",
+                "observation_id": "obs-match",
+                "evidence_digest": "prior-digest",
+                "policy_fingerprint": "prior-fp",
+                "verification_status": VERIFICATION_STATUS_VERIFIED,
+            }
+        ]
+        expected_excluded.append("ae-bad-linked")
+
+    driver = _FakeDriver(
+        alerts=alerts,
+        path_a_by_event=path_a,
+        path_b_by_event=path_b,
+        existing_rels=existing_rels,
+    )
+
+    summary = run_alert_flow_correlation(
+        event_ids=list(alerts.keys()),
+        routing_domain_id=" CORP " if use_domain else None,
+        sensor_id=" suricata-01 " if use_sensor else None,
+        only_uncorrelated=use_uncorr,
+        dry_run=dry_run,
+        driver=driver,
+    )
+
+    assert summary.alerts_evaluated == 1
+    assert summary.alerts_excluded == len(expected_excluded)
+    assert summary.excluded_event_ids == tuple(sorted(expected_excluded))
+    assert summary.strong == 1
+    assert summary.correlations_created == (0 if dry_run else 1)
+    assert summary.correlations_updated == 0
+    assert summary.correlations_unchanged == 0
+    assert summary.batches_committed == (0 if dry_run else 1)
+    if use_domain:
+        assert driver.existing_rels.get("ae-bad-dom", []) == []
+    if use_sensor:
+        assert driver.existing_rels.get("ae-bad-sensor", []) == []
+    if use_uncorr:
+        assert driver.existing_rels["ae-bad-linked"] == existing_rels["ae-bad-linked"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 10])
+def test_f01_mixed_explicit_ids_evaluates_only_intersection_and_preserves_missing_lookup_error(
+    dry_run: bool,
+    batch_size: int,
+):
+    a_ok = _alert_row(event_id="ae-1-ok", domain="corp", sensor_id="suricata-01")
+    a_wrong_dom = _alert_row(event_id="ae-2-branch", domain="branch", sensor_id="suricata-01")
+    a_wrong_sensor = _alert_row(event_id="ae-3-sensor", domain="corp", sensor_id="suricata-02")
+    a_linked = _alert_row(event_id="ae-4-linked", domain="corp", sensor_id="suricata-01")
+
+    f_corp = _flow_row(obs_id="obs-corp", domain="corp", sensor_id="zeek-01")
+    f_branch = _flow_row(obs_id="obs-branch", domain="branch", sensor_id="zeek-01")
+    linked_rel = {
+        "rel_id": "rel-4",
+        "observation_id": "obs-corp",
+        "evidence_digest": "digest-4",
+        "policy_fingerprint": "fp-4",
+        "verification_status": VERIFICATION_STATUS_VERIFIED,
+    }
+
+    driver = _FakeDriver(
+        alerts={
+            "ae-1-ok": a_ok,
+            "ae-2-branch": a_wrong_dom,
+            "ae-3-sensor": a_wrong_sensor,
+            "ae-4-linked": a_linked,
+        },
+        path_a_by_event={
+            "ae-1-ok": [f_corp],
+            "ae-2-branch": [f_branch],
+            "ae-3-sensor": [f_corp],
+            "ae-4-linked": [f_corp],
+        },
+        path_b_by_event={
+            "ae-1-ok": [f_corp],
+            "ae-2-branch": [f_branch],
+            "ae-3-sensor": [f_corp],
+            "ae-4-linked": [f_corp],
+        },
+        existing_rels={"ae-4-linked": [dict(linked_rel)]},
+    )
+
+    summary = run_alert_flow_correlation(
+        event_ids=["ae-4-linked", "ae-2-branch", "ae-1-ok", "ae-3-sensor", "ae-1-ok"],
+        routing_domain_id="corp",
+        sensor_id="suricata-01",
+        only_uncorrelated=True,
+        batch_size=batch_size,
+        dry_run=dry_run,
+        driver=driver,
+    )
+
+    assert summary.alerts_evaluated == 1
+    assert summary.alerts_excluded == 3
+    assert summary.excluded_event_ids == ("ae-2-branch", "ae-3-sensor", "ae-4-linked")
+    assert summary.strong == 1
+    assert summary.correlations_created == (0 if dry_run else 1)
+    assert summary.batches_committed == (0 if dry_run else 1)
+    assert len(driver.existing_rels.get("ae-1-ok", [])) == (0 if dry_run else 1)
+    assert driver.existing_rels.get("ae-2-branch", []) == []
+    assert driver.existing_rels.get("ae-3-sensor", []) == []
+    assert driver.existing_rels["ae-4-linked"] == [linked_rel]
+
+    # Missing IDs MUST still raise LookupError even when selection filters are supplied.
+    with pytest.raises(LookupError, match="ae-missing"):
+        run_alert_flow_correlation(
+            event_ids=["ae-2-branch", "ae-missing"],
+            routing_domain_id="corp",
+            sensor_id="suricata-01",
+            only_uncorrelated=True,
+            dry_run=dry_run,
+            driver=driver,
+        )
+
+    # Empty explicit event_ids list with filters evaluates and excludes nothing.
+    empty_sum = run_alert_flow_correlation(
+        event_ids=[],
+        routing_domain_id="corp",
+        sensor_id="suricata-01",
+        only_uncorrelated=True,
+        dry_run=dry_run,
+        driver=driver,
+    )
+    assert empty_sum.alerts_evaluated == 0
+    assert empty_sum.alerts_excluded == 0
+    assert empty_sum.excluded_event_ids == ()
+    assert empty_sum.batches_committed == 0
+
+
+@pytest.mark.parametrize("use_explicit_ids", [False, True])
+def test_f01_only_uncorrelated_rechecks_under_write_lock_for_paged_and_explicit_paths(
+    use_explicit_ids: bool,
+):
+    """Simulate a concurrent worker committing a CORRELATED_WITH edge right before this
+    worker acquires the per-AlertEvent write lock: both paged and explicit-ID runs MUST
+    recheck under the lock and skip rewriting the already-correlated alert.
+    """
+    a1 = _alert_row(event_id="ae-race-1", domain="corp", sensor_id="suricata-01")
+    f1 = _flow_row(obs_id="obs-race-1", domain="corp", sensor_id="zeek-01")
+    concurrent_rel = {
+        "rel_id": "rel-from-worker-b",
+        "observation_id": "obs-race-1",
+        "evidence_digest": "worker-b-digest",
+        "policy_fingerprint": "worker-b-fp",
+        "verification_status": VERIFICATION_STATUS_VERIFIED,
+    }
+
+    class _ConcurrentRaceDriver(_FakeDriver):
+        """Injects a committed correlation immediately when the write lock query runs,
+        mirroring Worker B committing before Worker A acquires the exclusive node lock.
+        """
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._race_injected = False
+
+        def session(self):
+            outer_session = super().session()
+            driver = self
+
+            class _WrappingSession:
+                def __enter__(self):
+                    self._inner = outer_session.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return outer_session.__exit__(exc_type, exc, tb)
+
+                def run(self, query: str, **params):
+                    return self._inner.run(query, **params)
+
+                def execute_read(self, fn):
+                    return self._inner.execute_read(fn)
+
+                def execute_write(self, fn):
+                    def _wrapped(tx):
+                        orig_run = tx.run
+
+                        def _racing_run(query: str, **params):
+                            res = orig_run(query, **params)
+                            if (
+                                query == CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE
+                                and not driver._race_injected
+                            ):
+                                driver._race_injected = True
+                                driver.existing_rels["ae-race-1"] = [dict(concurrent_rel)]
+                            return res
+
+                        tx.run = _racing_run
+                        return fn(tx)
+
+                    return self._inner.execute_write(_wrapped)
+
+            return _WrappingSession()
+
+    driver = _ConcurrentRaceDriver(
+        alerts={"ae-race-1": a1},
+        path_a_by_event={"ae-race-1": [f1]},
+        path_b_by_event={"ae-race-1": [f1]},
+    )
+
+    # Worker A uses a different policy that would UPDATE the edge if it did not recheck under lock.
+    worker_a_policy = CorrelationPolicy(
+        post_end_tolerance_sec=Decimal("2"),
+        allow_tolerance_match=True,
+    )
+    kwargs: Dict[str, Any] = {
+        "policy": worker_a_policy,
+        "routing_domain_id": "corp",
+        "only_uncorrelated": True,
+        "dry_run": False,
+        "driver": driver,
+    }
+    if use_explicit_ids:
+        kwargs["event_ids"] = ["ae-race-1"]
+
+    summary = run_alert_flow_correlation(**kwargs)
+
+    assert summary.alerts_evaluated == 0
+    assert summary.alerts_excluded == 1
+    assert summary.excluded_event_ids == ("ae-race-1",)
+    assert summary.correlations_created == 0
+    assert summary.correlations_updated == 0
+    assert summary.correlations_unchanged == 0
+    assert summary.stale_correlations_removed == 0
+    assert summary.batches_committed == 0
+    # Worker B's committed edge MUST remain untouched!
+    assert driver.existing_rels["ae-race-1"] == [concurrent_rel]
+
+    # Verify lock acquisition occurred strictly before the existing-correlation recheck.
+    write_queries = [q for mode, q, _ in driver.calls if mode == "write"]
+    lock_idx = write_queries.index(CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE)
+    recheck_idx = write_queries.index(CYPHER_LIST_EXISTING_CORRELATIONS)
+    assert lock_idx < recheck_idx
+    assert not any(
+        q in (CYPHER_CREATE_CORRELATION, CYPHER_UPDATE_CORRELATION_BY_ELEMENT_ID, CYPHER_DELETE_CORRELATIONS_BY_ELEMENT_IDS)
+        for q in write_queries
+    )
+
+
+def test_f01_repository_correlate_alert_batch_filter_validation():
+    driver = _FakeDriver()
+    repo = Neo4jCorrelationRepository(driver)
+
+    with pytest.raises(ValueError, match="only_uncorrelated"):
+        repo.correlate_alert_batch([], only_uncorrelated="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="routing_domain_id"):
+        repo.correlate_alert_batch([], routing_domain_id="  ")
+    with pytest.raises(ValueError, match="routing_domain_id"):
+        repo.correlate_alert_batch([], routing_domain_id="corp#bad")
+    with pytest.raises(ValueError, match="sensor_id"):
+        repo.correlate_alert_batch([], sensor_id="  ")

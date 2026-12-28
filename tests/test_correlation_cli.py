@@ -599,7 +599,64 @@ def test_main_passes_exact_policy_and_prints_json_summary(monkeypatch, capsys, t
     assert out["dry_run"] is True
     assert out["policy_fingerprint"] == policy.policy_fingerprint
     assert out["alerts_evaluated"] == 3
+    assert out["alerts_excluded"] == 0
+    assert out["excluded_event_ids"] == []
     assert out["correlations_created"] == 0
+
+
+def test_main_forwards_explicit_event_ids_with_selection_filters_and_reports_exclusions(
+    monkeypatch, capsys
+):
+    captured: Dict[str, Any] = {}
+
+    def _fake_runner(**kwargs):
+        captured.update(kwargs)
+        base = _dummy_summary(kwargs["policy"], dry_run=kwargs["dry_run"])
+        return CorrelationRunSummary(
+            dry_run=base.dry_run,
+            policy_fingerprint=base.policy_fingerprint,
+            evidence_version=base.evidence_version,
+            alerts_evaluated=1,
+            strong=1,
+            ambiguous=0,
+            insufficient=0,
+            rejected=0,
+            correlations_created=0,
+            correlations_unchanged=0,
+            correlations_updated=0,
+            stale_correlations_removed=0,
+            candidate_cap_exceeded=0,
+            retrieval_errors=0,
+            incomplete_evaluations=0,
+            batches_committed=0,
+            has_more=False,
+            next_cursor=None,
+            alerts_excluded=2,
+            excluded_event_ids=("ae-branch", "ae-linked"),
+        )
+
+    monkeypatch.setattr("src.services.correlation_service.run_alert_flow_correlation", _fake_runner)
+
+    rc = cli_main([
+        "--event-id", "ae-corp",
+        "--event-id", "ae-branch",
+        "--event-id", "ae-linked",
+        "--routing-domain-id", "corp",
+        "--sensor-id", "suricata-01",
+        "--only-uncorrelated",
+        "--dry-run",
+    ])
+    assert rc == 0
+    assert captured["event_ids"] == ["ae-corp", "ae-branch", "ae-linked"]
+    assert captured["routing_domain_id"] == "corp"
+    assert captured["sensor_id"] == "suricata-01"
+    assert captured["only_uncorrelated"] is True
+    assert captured["dry_run"] is True
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["alerts_evaluated"] == 1
+    assert out["alerts_excluded"] == 2
+    assert out["excluded_event_ids"] == ["ae-branch", "ae-linked"]
 
 
 @pytest.mark.parametrize(
