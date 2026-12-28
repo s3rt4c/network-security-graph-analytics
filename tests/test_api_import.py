@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from src.api.app import create_app
 from src.api.dependencies import get_write_repository
+from src.graph.repository import CYPHER_WRITE_ALERT_BATCH, Neo4jRepository
 from src.services.import_service import _IMPORT_MUTATION_LOCK
 
 
@@ -486,3 +487,59 @@ def test_temp_files_unlinked_when_second_file_oversized(client, monkeypatch):
 
 
 import src.services.import_service
+
+
+# Three rows, two unique facts: the first and last differ only in IPv6 spelling.
+DUPLICATE_ALERTS_JSON = json.dumps([
+    {"src_ip": "2001:db8::1", "dst_ip": "2001:db8::2", "sid": 2001, "message": "Synthetic alert", "priority": 1},
+    {"src_ip": "2001:db8::1", "dst_ip": "2001:db8::3", "sid": 2001, "message": "Synthetic alert", "priority": 1},
+    {"src_ip": "2001:0db8:0:0:0:0:0:1", "dst_ip": "2001:db8::2", "sid": 2001, "message": "Synthetic alert", "priority": 1},
+]).encode("utf-8")
+
+
+def _client_with_real_repository(app, tx):
+    """Back the import endpoint with a real Neo4jRepository over a mocked transaction."""
+    driver = MagicMock()
+    session = driver.session.return_value.__enter__.return_value
+    session.execute_write.side_effect = lambda work_fn: work_fn(tx)
+    app.dependency_overrides[get_write_repository] = lambda: Neo4jRepository(driver)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_import_alerts_only_reports_unique_alert_facts(app_with_repo, monkeypatch):
+    """Parsed rows and persisted AlertFacts are reported separately when the input has duplicates."""
+    monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+    client = _client_with_real_repository(app_with_repo, MagicMock())
+    files = {"alerts_file": ("alerts.json", io.BytesIO(DUPLICATE_ALERTS_JSON), "application/json")}
+
+    validation = client.post("/api/v1/import/validate", files=files).json()
+    assert validation["alerts"]["valid_records"] == 3
+
+    files = {"alerts_file": ("alerts.json", io.BytesIO(DUPLICATE_ALERTS_JSON), "application/json")}
+    resp = client.post("/api/v1/import", files=files)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["alert_facts_persisted"] == 2
+    assert data["message"].endswith("0 traffic records and 2 alert facts.")
+    assert data["capabilities"]["alert_facts"] is True
+
+
+def test_import_failed_alert_write_reports_no_success(app_with_repo, monkeypatch):
+    """A failed alert batch write returns an error without any persisted count."""
+    monkeypatch.setenv("DATA_IMPORT_ENABLED", "true")
+    tx = MagicMock()
+
+    def fail_on_alert_batch(query, **_kwargs):
+        if query == CYPHER_WRITE_ALERT_BATCH:
+            raise RuntimeError("Simulated alert batch failure")
+        return MagicMock()
+
+    tx.run.side_effect = fail_on_alert_batch
+    client = _client_with_real_repository(app_with_repo, tx)
+
+    files = {"alerts_file": ("alerts.json", io.BytesIO(DUPLICATE_ALERTS_JSON), "application/json")}
+    resp = client.post("/api/v1/import", files=files)
+
+    assert resp.status_code == 500
+    assert "alert_facts_persisted" not in resp.json()
+    assert "success" not in resp.json()

@@ -1313,7 +1313,8 @@ class Neo4jRepository:
         rolled back by the driver, leaving the previous analysis workspace completely intact.
 
         Returns:
-            Tuple of (traffic_records_persisted_count, alert_facts_persisted_count)
+            Tuple of (traffic_records_persisted_count, alert_facts_persisted_count), where
+            the alert count is the number of unique fact_keys rather than of input rows.
         """
         norm_domain = domain_id.strip().lower() if domain_id and domain_id.strip() else "default"
         if "#" in norm_domain:
@@ -1379,7 +1380,8 @@ class Neo4jRepository:
                     res = tx.run(CYPHER_WRITE_ALERT_BATCH, batch=batch)
                     res.consume()
 
-            return len(traffic_payload), len(alert_payload)
+            # AlertFacts are MERGEd on fact_key, so rows sharing a key are one fact
+            return len(traffic_payload), len({row["fact_key"] for row in alert_payload})
 
         with self.driver.session() as session:
             persisted_traffic, persisted_alerts = self._execute_write(session, _work)

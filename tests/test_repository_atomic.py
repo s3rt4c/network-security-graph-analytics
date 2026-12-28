@@ -91,3 +91,43 @@ def test_cli_methods_remain_backward_compatible(mock_driver):
     p_count = repo.write_traffic_records(traffic_records)
     assert p_count == 1
     session.execute_write.assert_called_once()
+
+
+def _alert(dst_ip="192.168.1.2", sid=1001):
+    return AlertRecord("192.168.1.1", dst_ip, sid=sid, message="Synthetic alert", priority=1)
+
+
+def _replace_alerts(mock_driver, alert_records, batch_size):
+    """Run an alerts-only replacement; return (persisted alert count, written alert batches)."""
+    driver, session = mock_driver
+    tx = MagicMock()
+    session.execute_write.side_effect = lambda work_fn: work_fn(tx)
+    repo = Neo4jRepository(driver, batch_size=batch_size)
+
+    persisted_traffic, persisted_alerts = repo.replace_workspace_data(alert_records=alert_records)
+
+    assert persisted_traffic == 0
+    batches = [
+        call.kwargs["batch"]
+        for call in tx.run.call_args_list
+        if call.args[0] == CYPHER_WRITE_ALERT_BATCH
+    ]
+    return persisted_alerts, batches
+
+
+@pytest.mark.parametrize(
+    "alert_records, batch_size, expected_facts, expected_batch_sizes",
+    [
+        pytest.param([_alert(), _alert()], 100, 1, [2], id="duplicate-in-same-batch"),
+        pytest.param([_alert(), _alert(sid=1002), _alert()], 1, 2, [1, 1, 1], id="duplicate-across-batches"),
+        pytest.param([_alert(), _alert(sid=1002), _alert("192.168.1.3")], 2, 3, [2, 1], id="distinct-facts"),
+    ],
+)
+def test_replace_workspace_data_counts_unique_alert_facts(
+    mock_driver, alert_records, batch_size, expected_facts, expected_batch_sizes
+):
+    """The returned alert count is the number of unique fact_keys; every row is still written."""
+    persisted_alerts, batches = _replace_alerts(mock_driver, alert_records, batch_size)
+
+    assert persisted_alerts == expected_facts
+    assert [len(batch) for batch in batches] == expected_batch_sizes
