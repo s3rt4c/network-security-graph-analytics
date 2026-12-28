@@ -52,6 +52,7 @@ from src.anomaly.detectors import (
 )
 from src.anomaly.evaluation import (
     CaptureEvalProtocol,
+    _validate_unique_observation_ids,
     build_deterministic_pilot_fixtures,
     evaluate_capture,
 )
@@ -94,6 +95,11 @@ def _load_single_capture(
         observations = list(stream)
         summary = stream.summary
 
+    _validate_unique_observation_ids(
+        (rec.observation_id for rec in gt_records),
+        context=f"capture {capture_id!r} ground-truth records",
+        item_noun="record",
+    )
     gt_map = {rec.observation_id: rec for rec in gt_records}
     parse_summary = {
         "capture_id": summary.capture_id,

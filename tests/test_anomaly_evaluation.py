@@ -8,12 +8,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+import hashlib
 import json
+import tracemalloc
 from typing import Dict, List
 
 import pytest
 
-from src.anomaly.dataset import GroundTruthRecord
+from src.anomaly.dataset import (
+    GroundTruthRecord,
+    iter_zeek_labeled_conn_lines,
+    load_ground_truth_manifest,
+    stream_zeek_labeled_conn_file,
+    write_ground_truth_manifest,
+)
 from src.anomaly.detectors import (
     NewConnectionDetector,
     NodeDegreeAnomalyDetector,
@@ -1022,3 +1030,469 @@ def test_pilot_cli_fixtures_and_streaming_benchmark_smoke(tmp_path):
     assert po["output_equivalence_stream_vs_run_all"] is True
     assert po["stream_anomalous_only"]["completed"] is True
     assert po["stream_anomalous_only"]["peak_memory_bytes"] < po["run_all"]["peak_memory_bytes"]
+
+
+# ---------------------------------------------------------------------------
+# 10. F08 — Fail-Closed Duplicate observation_id Rejection in Offline Evaluation
+# ---------------------------------------------------------------------------
+
+def _make_labeled_jsonl_row(
+    *,
+    ts: str,
+    uid: str,
+    src_ip: str = "10.20.0.1",
+    src_port: int = 41000,
+    dst_ip: str = "10.20.1.1",
+    dst_port: int = 443,
+    proto: str = "tcp",
+    duration: str | None = "0.5",
+    label: str = "Benign",
+    detailed_label: str | None = None,
+) -> str:
+    row: Dict[str, object] = {
+        "ts": ts,
+        "uid": uid,
+        "id.orig_h": src_ip,
+        "id.orig_p": src_port,
+        "id.resp_h": dst_ip,
+        "id.resp_p": dst_port,
+        "proto": proto,
+        "label": label,
+    }
+    if duration is not None:
+        row["duration"] = duration
+    if detailed_label is not None:
+        row["detailedlabel"] = detailed_label
+    return json.dumps(row)
+
+
+def test_load_single_capture_rejects_identical_and_conflicting_duplicate_observation_ids(tmp_path):
+    """F08: _load_single_capture rejects repeated observation_ids before building gt_map without leaking labels/raw data."""
+    import scripts.run_anomaly_pilot as pilot_cli
+
+    # 1. Identical duplicate records (same telemetry and identical label/detailed_label)
+    identical_lines = [
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupIdent01", label="Benign", detailed_label="SecretIdentDetail"),
+        _make_labeled_jsonl_row(ts="1725148805.1", uid="CUnique01", label="Benign", detailed_label="OtherDetail"),
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupIdent01", label="Benign", detailed_label="SecretIdentDetail"),
+    ]
+    ident_log = tmp_path / "dup_identical.conn-labeled.log"
+    ident_log.write_text("\n".join(identical_lines) + "\n", encoding="utf-8")
+    expected_oid = list(iter_zeek_labeled_conn_lines([identical_lines[0]], capture_id="cap-ident"))[0].observation_id
+
+    with pytest.raises(ValueError) as exc_ident:
+        pilot_cli._load_single_capture(ident_log, "cap-ident")
+    msg_ident = str(exc_ident.value)
+    assert "duplicate" in msg_ident.lower()
+    assert "1 duplicate record(s)" in msg_ident
+    assert "1 unique observation_id(s)" in msg_ident
+    assert expected_oid in msg_ident
+    for forbidden in ("Benign", "BENIGN", "SecretIdentDetail", "CDupIdent01", "10.20.0.1", "10.20.1.1"):
+        assert forbidden not in msg_ident
+
+    # 2. Conflicting label duplicate (Benign vs Malicious)
+    conflicting_label_lines = [
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupConflict01", label="Benign", detailed_label="CleanTag"),
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupConflict01", label="Malicious", detailed_label="SecretAttackTag"),
+    ]
+    conflict_log = tmp_path / "dup_conflict.conn-labeled.log"
+    conflict_log.write_text("\n".join(conflicting_label_lines) + "\n", encoding="utf-8")
+    conflict_oid = list(iter_zeek_labeled_conn_lines([conflicting_label_lines[0]], capture_id="cap-conflict"))[0].observation_id
+
+    with pytest.raises(ValueError) as exc_conflict:
+        pilot_cli._load_single_capture(conflict_log, "cap-conflict")
+    msg_conflict = str(exc_conflict.value)
+    assert "1 duplicate record(s)" in msg_conflict
+    assert "1 unique observation_id(s)" in msg_conflict
+    assert conflict_oid in msg_conflict
+    for forbidden in ("Benign", "Malicious", "BENIGN", "MALICIOUS", "CleanTag", "SecretAttackTag", "CDupConflict01", "10.20.0.1"):
+        assert forbidden not in msg_conflict
+
+    # 3. Conflicting detailed_label duplicate (same normalized label, different detailed_label)
+    detail_lines = [
+        _make_labeled_jsonl_row(ts="1725148810.1", uid="CDupDetail01", label="Malicious", detailed_label="DetailAlpha"),
+        _make_labeled_jsonl_row(ts="1725148810.1", uid="CDupDetail01", label="Malicious", detailed_label="DetailBeta"),
+    ]
+    detail_log = tmp_path / "dup_detail.conn-labeled.log"
+    detail_log.write_text("\n".join(detail_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_detail:
+        pilot_cli._load_single_capture(detail_log, "cap-detail")
+    msg_detail = str(exc_detail.value)
+    assert "1 duplicate record(s)" in msg_detail
+    assert "DetailAlpha" not in msg_detail
+    assert "DetailBeta" not in msg_detail
+
+    # 4. Same observation_id with different duration
+    duration_lines = [
+        _make_labeled_jsonl_row(ts="1725148820.0", uid="CDupDur01", duration="0.5", label="Benign"),
+        _make_labeled_jsonl_row(ts="1725148820.0", uid="CDupDur01", duration="900.0", label="Malicious"),
+    ]
+    dur_log = tmp_path / "dup_duration.conn-labeled.log"
+    dur_log.write_text("\n".join(duration_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_dur:
+        pilot_cli._load_single_capture(dur_log, "cap-dur")
+    msg_dur = str(exc_dur.value)
+    assert "1 duplicate record(s)" in msg_dur
+    assert "900.0" not in msg_dur
+    assert "Malicious" not in msg_dur
+
+    # 4b. Zeek ASCII TSV duplicate (CTU trailing space-delimited label columns)
+    tsv_lines = [
+        "#separator \\x09",
+        "#empty_field\t(empty)",
+        "#unset_field\t-",
+        "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tduration\ttunnel_parents   label   detailed-label",
+        "1725148830.0\tCDupTsv01\t10.20.0.1\t41000\t10.20.1.1\t443\ttcp\t0.5\t(empty)   Benign   TsvClean",
+        "1725148830.0\tCDupTsv01\t10.20.0.1\t41000\t10.20.1.1\t443\ttcp\t0.5\t(empty)   Malicious   TsvAttack",
+    ]
+    tsv_log = tmp_path / "dup_tsv.conn-labeled.log"
+    tsv_log.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_tsv:
+        pilot_cli._load_single_capture(tsv_log, "cap-tsv")
+    msg_tsv = str(exc_tsv.value)
+    assert "1 duplicate record(s)" in msg_tsv
+    assert "1 unique observation_id(s)" in msg_tsv
+    for forbidden in ("Benign", "Malicious", "TsvClean", "TsvAttack", "CDupTsv01"):
+        assert forbidden not in msg_tsv
+
+    # 5. Many duplicates (> sample bound): exact counts + bounded deterministic sample of 5 IDs
+    many_lines: List[str] = []
+    expected_dup_oids: List[str] = []
+    for i in range(8):
+        base_row = _make_labeled_jsonl_row(
+            ts=f"{1725148900 + i}.0",
+            uid=f"CDupMany{i:02d}",
+            src_port=42000 + i,
+            label="Malicious" if i % 2 else "Benign",
+            detailed_label=f"SecretManyDetail{i}",
+        )
+        oid = list(iter_zeek_labeled_conn_lines([base_row], capture_id="cap-many"))[0].observation_id
+        expected_dup_oids.append(oid)
+        # First 3 IDs appear 3 times (+2 duplicates each), next 5 IDs appear 2 times (+1 duplicate each)
+        # Total duplicate occurrences = 3*2 + 5*1 = 11 across 8 unique observation_ids
+        repeats = 3 if i < 3 else 2
+        for _ in range(repeats):
+            many_lines.append(base_row)
+    many_lines.append(_make_labeled_jsonl_row(ts="1725149999.0", uid="CUniqueTail", label="Benign"))
+    many_log = tmp_path / "dup_many.conn-labeled.log"
+    many_log.write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as exc_many:
+        pilot_cli._load_single_capture(many_log, "cap-many")
+    msg_many = str(exc_many.value)
+    assert "11 duplicate record(s)" in msg_many
+    assert "8 unique observation_id(s)" in msg_many
+    assert "+3 more" in msg_many
+    sorted_dup_oids = sorted(expected_dup_oids)
+    for included_oid in sorted_dup_oids[:5]:
+        assert included_oid in msg_many
+    for omitted_oid in sorted_dup_oids[5:]:
+        assert omitted_oid not in msg_many
+    for forbidden in ("SecretManyDetail", "Benign", "Malicious", "CDupMany", "10.20.0.1"):
+        assert forbidden not in msg_many
+
+
+def test_evaluate_capture_rejects_duplicate_accepted_event_ids_before_modelling(monkeypatch):
+    """F08: evaluate_capture rejects duplicate accepted event IDs (including cross-split duration pairs) before modelling/scoring."""
+    import src.anomaly.evaluation as eval_mod
+
+    # 1. Cross-split duplicate: same observation_id with different duration landing in baseline (W0) vs test (W2)
+    base_ts = 1725148800  # multiple of 60
+    raw_lines = [
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CDupCrossSplit",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45000,
+            "id.resp_h": "10.30.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # availability_time = base_ts + 6 -> window 0 (baseline)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 65}.0",
+            "uid": "CValFlow",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45001,
+            "id.resp_h": "10.30.1.2",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 1 (validation)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CDupCrossSplit",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45000,
+            "id.resp_h": "10.30.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "150.0",  # availability_time = base_ts + 155 -> window 2 (test)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 130}.0",
+            "uid": "CTestFlow",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45002,
+            "id.resp_h": "10.30.1.3",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 2 (test)
+        }),
+    ]
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="dup-dom"))
+    # Sanity check: the two duration variants truly share one observation_id across different windows
+    assert obs[0].observation_id == obs[2].observation_id
+    assert obs[0].end_epoch == Decimal(f"{base_ts + 6}.0")
+    assert obs[2].end_epoch == Decimal(f"{base_ts + 155}.0")
+
+    gt_map = {
+        obs[0].observation_id: GroundTruthRecord("cap-split", obs[0].observation_id, "SecretRawLabel", "MALICIOUS", "SecretDetail", 1),
+        obs[1].observation_id: GroundTruthRecord("cap-split", obs[1].observation_id, "Benign", "BENIGN", None, 2),
+        obs[3].observation_id: GroundTruthRecord("cap-split", obs[3].observation_id, "Benign", "BENIGN", None, 4),
+    }
+
+    def _forbid_call(*args, **kwargs):
+        raise AssertionError("Modelling or split planning must not execute when duplicate observation_ids are present")
+
+    monkeypatch.setattr(eval_mod, "plan_chronological_split", _forbid_call)
+    monkeypatch.setattr(eval_mod, "NewConnectionDetector", _forbid_call)
+    monkeypatch.setattr(eval_mod, "RareConnectionDetector", _forbid_call)
+    monkeypatch.setattr(eval_mod, "NodeDegreeAnomalyDetector", _forbid_call)
+
+    was_tracing_before = tracemalloc.is_tracing()
+    with pytest.raises(ValueError) as exc_split:
+        evaluate_capture(
+            obs,
+            gt_map,
+            capture_id="cap-split",
+            protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=True,
+        )
+    assert tracemalloc.is_tracing() == was_tracing_before
+    msg_split = str(exc_split.value)
+    assert "1 duplicate event(s)" in msg_split
+    assert "1 unique observation_id(s)" in msg_split
+    assert obs[0].observation_id in msg_split
+    for forbidden in ("SecretRawLabel", "MALICIOUS", "SecretDetail", "CDupCrossSplit", "10.30.0.1", "150.0"):
+        assert forbidden not in msg_split
+
+    # 2. Identical duplicate observations passed directly to evaluate_capture
+    ident_obs = [obs[1], obs[1], obs[3]]
+    with pytest.raises(ValueError) as exc_ident:
+        evaluate_capture(
+            ident_obs,
+            gt_map,
+            capture_id="cap-direct-ident",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=False,
+        )
+    msg_ident = str(exc_ident.value)
+    assert "1 duplicate event(s)" in msg_ident
+    assert "1 unique observation_id(s)" in msg_ident
+    assert obs[1].observation_id in msg_ident
+
+    # 3. Many duplicated accepted events (> sample bound): exact counts + bounded sample of 5 IDs
+    many_raw = [
+        json.dumps({
+            "ts": f"{base_ts + i * 10}.0",
+            "uid": f"CDupEv{i:02d}",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 46000 + i,
+            "id.resp_h": "10.30.1.9",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",
+        })
+        for i in range(7)
+    ]
+    base_many_obs = list(iter_zeek_conn_lines(many_raw, sensor_id="s1", routing_domain_id="dup-dom"))
+    # First 2 repeated 3x (+2 each), remaining 5 repeated 2x (+1 each) => 9 duplicate events across 7 unique IDs
+    many_obs = []
+    for idx, o in enumerate(base_many_obs):
+        many_obs.extend([o] * (3 if idx < 2 else 2))
+    many_gt = {
+        o.observation_id: GroundTruthRecord("cap-many-ev", o.observation_id, "Benign", "BENIGN", "SecretEvDetail", idx)
+        for idx, o in enumerate(base_many_obs, start=1)
+    }
+    with pytest.raises(ValueError) as exc_many:
+        evaluate_capture(
+            many_obs,
+            many_gt,
+            capture_id="cap-many-ev",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=False,
+        )
+    msg_many = str(exc_many.value)
+    assert "9 duplicate event(s)" in msg_many
+    assert "7 unique observation_id(s)" in msg_many
+    assert "+2 more" in msg_many
+    sorted_oids = sorted(o.observation_id for o in base_many_obs)
+    for oid in sorted_oids[:5]:
+        assert oid in msg_many
+    for oid in sorted_oids[5:]:
+        assert oid not in msg_many
+    assert "SecretEvDetail" not in msg_many
+    assert "CDupEv" not in msg_many
+
+
+def test_evaluate_capture_checks_accepted_events_only_when_duplicate_excluded_by_timestamp_policy():
+    """F08: when a duplicate observation is excluded by END_TIME_REQUIRED, unique accepted events still evaluate."""
+    base_ts = 1725148800
+    raw_lines = [
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CExclDup",
+            "id.orig_h": "10.31.0.1",
+            "id.orig_p": 47000,
+            "id.resp_h": "10.31.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            # Missing duration -> excluded under END_TIME_REQUIRED
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CExclDup",
+            "id.orig_h": "10.31.0.1",
+            "id.orig_p": 47000,
+            "id.resp_h": "10.31.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # Accepted under END_TIME_REQUIRED
+        }),
+    ]
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="excl-dom"))
+    assert obs[0].observation_id == obs[1].observation_id
+    gt = {
+        obs[1].observation_id: GroundTruthRecord("cap-excl", obs[1].observation_id, "Benign", "BENIGN", None, 2)
+    }
+
+    rep = evaluate_capture(
+        obs,
+        gt,
+        capture_id="cap-excl",
+        protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+        config=AnalyticsConfig(timestamp_policy=TimestampAvailabilityPolicy.END_TIME_REQUIRED),
+        measure_memory=False,
+    )
+    assert rep.ingestion_quality["total_input"] == 2
+    assert rep.ingestion_quality["accepted"] == 1
+    assert rep.ingestion_quality["excluded_missing_end_ts"] == 1
+    assert rep.total_events_evaluated == 1
+
+
+def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_unique_fixture_results(tmp_path):
+    """F08: separate captures, report variants, manifest check, streaming parser/adapter, and unique fixture results stay unchanged."""
+    import scripts.run_anomaly_pilot as pilot_cli
+
+    # 1. Same observation_id across separate captures and report variants keeps its current meaning
+    base_ts = 1725148800
+    rows = [
+        _make_labeled_jsonl_row(ts=f"{base_ts + 10}.0", uid="CShared01", duration="1.0", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 70}.0", uid="CShared02", duration="1.0", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 130}.0", uid="CShared03", duration="1.0", label="Benign"),
+    ]
+    cap_a_log = tmp_path / "cap_a.conn-labeled.log"
+    cap_b_log = tmp_path / "cap_b.conn-labeled.log"
+    cap_a_log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    cap_b_log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    obs_a, gt_a, _ = pilot_cli._load_single_capture(cap_a_log, "cap-alpha")
+    obs_b, gt_b, _ = pilot_cli._load_single_capture(cap_b_log, "cap-alpha")
+    assert [o.observation_id for o in obs_a] == [o.observation_id for o in obs_b]
+
+    # Separate evaluate_capture calls with identical IDs and report-variant capture_ids (mismatching gt.capture_id)
+    rep_var_1 = evaluate_capture(
+        obs_a,
+        gt_a,
+        capture_id="cap-alpha__2way",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60),
+        measure_memory=False,
+    )
+    rep_var_2 = evaluate_capture(
+        obs_a,
+        gt_a,
+        capture_id="cap-alpha__suppress_ll_mcast",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(
+            window_seconds=60,
+            d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST,
+        ),
+        measure_memory=False,
+    )
+    rep_separate = evaluate_capture(
+        obs_b,
+        gt_b,
+        capture_id="cap-beta-separate",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60),
+        measure_memory=False,
+    )
+    assert rep_var_1.total_events_evaluated == 3
+    assert rep_var_2.total_events_evaluated == 3
+    assert rep_separate.total_events_evaluated == 3
+
+    # 2. load_ground_truth_manifest keeps existing semantics (identical duplicates accepted; conflicting rejected)
+    rec1 = GroundTruthRecord("cap-m", "oid-1", "Benign", "BENIGN", "Det1", 1)
+    rec1_same = GroundTruthRecord("cap-m", "oid-1", "Benign", "BENIGN", "Det1", 1)
+    rec1_conflict = GroundTruthRecord("cap-m", "oid-1", "Malicious", "MALICIOUS", "Det2", 2)
+    same_manifest = tmp_path / "same_dup_manifest.jsonl"
+    write_ground_truth_manifest([rec1, rec1_same], same_manifest)
+    loaded_same = load_ground_truth_manifest(same_manifest)
+    assert loaded_same == {"oid-1": rec1}
+
+    conflict_manifest = tmp_path / "conflict_dup_manifest.jsonl"
+    write_ground_truth_manifest([rec1, rec1_conflict], conflict_manifest)
+    with pytest.raises(ValueError, match="Conflicting duplicate observation_id 'oid-1'"):
+        load_ground_truth_manifest(conflict_manifest)
+
+    # 3. Streaming parser and OfflineReplayAdapter stay unchanged (no unbounded ID set / rejection)
+    dup_log = tmp_path / "stream_dup.conn-labeled.log"
+    dup_log.write_text("\n".join([rows[0], rows[0]]) + "\n", encoding="utf-8")
+    streamed_gt: List[GroundTruthRecord] = []
+    with stream_zeek_labeled_conn_file(dup_log, capture_id="cap-stream", ground_truth_sink=streamed_gt) as stream:
+        streamed_obs = list(stream)
+    assert len(streamed_obs) == 2
+    assert len(streamed_gt) == 2
+    assert streamed_obs[0].observation_id == streamed_obs[1].observation_id
+    adapted_events, quality = OfflineReplayAdapter().adapt(streamed_obs)
+    assert quality.accepted == 2
+    assert len(adapted_events) == 2
+    ordered_events = list(OfflineReplayAdapter().iter_ordered_events(streamed_obs))
+    assert len(ordered_events) == 2
+
+    # 4. Deterministic synthetic fixture results & report schema are bit-for-bit unchanged
+    expected_keys = [
+        "capture_id",
+        "protocol",
+        "config_fingerprint",
+        "config",
+        "ingestion_quality",
+        "split_plan",
+        "metrics_by_detector",
+        "benign_tail_metrics_by_detector",
+        "throughput_events_per_sec",
+        "elapsed_seconds",
+        "peak_memory_bytes",
+        "total_events_evaluated",
+    ]
+    expected_hashes = {
+        0.01: "d5d780dd8a64624628a810f722d485f347f5d3d206f7d0520736ccd8f32be972",
+        None: "7804b2252d3bf676e47e6941c0d39525109cf8e2a142623ffbef35ef1c73074a",
+    }
+    for fpr_budget, expected_sha256 in expected_hashes.items():
+        report = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
+        assert list(report.keys()) == expected_keys
+        deterministic_part = {
+            k: v
+            for k, v in report.items()
+            if k not in ("throughput_events_per_sec", "elapsed_seconds", "peak_memory_bytes")
+        }
+        actual_sha256 = hashlib.sha256(
+            json.dumps(deterministic_part, sort_keys=True, allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        assert actual_sha256 == expected_sha256

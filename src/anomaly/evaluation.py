@@ -1315,6 +1315,47 @@ class CaptureEvaluationReport:
         }
 
 
+_MAX_DUPLICATE_OBSERVATION_ID_SAMPLE = 5
+
+
+def _validate_unique_observation_ids(
+    observation_ids: Iterable[str],
+    *,
+    context: str,
+    item_noun: str,
+    max_sample: int = _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE,
+) -> None:
+    """Fail closed when any ``observation_id`` repeats within a single offline capture.
+
+    Raises ``ValueError`` with exact duplicate counts and a deterministic bounded sample of
+    repeated ``observation_id`` strings, without printing labels or raw records.
+    """
+    seen: Set[str] = set()
+    duplicate_ids: Set[str] = set()
+    duplicate_occurrences = 0
+
+    for oid in observation_ids:
+        if oid in seen:
+            duplicate_occurrences += 1
+            duplicate_ids.add(oid)
+        else:
+            seen.add(oid)
+
+    if duplicate_occurrences > 0:
+        distinct_duplicates = len(duplicate_ids)
+        sample = sorted(duplicate_ids)[:max_sample]
+        sample_items = ", ".join(repr(oid) for oid in sample)
+        if distinct_duplicates > len(sample):
+            sample_str = f"[{sample_items}, ... (+{distinct_duplicates - len(sample)} more)]"
+        else:
+            sample_str = f"[{sample_items}]"
+        raise ValueError(
+            f"Duplicate observation_id detected in {context}: "
+            f"{duplicate_occurrences} duplicate {item_noun}(s) across "
+            f"{distinct_duplicates} unique observation_id(s) (sample: {sample_str})"
+        )
+
+
 def evaluate_capture(
     observations: Iterable[ZeekConnectionObservation],
     ground_truth: Mapping[str, GroundTruthRecord],
@@ -1334,6 +1375,8 @@ def evaluate_capture(
     """Run strictly prequential detectors + causal baselines and evaluate one capture honestly.
 
     Guarantees:
+    - Rejects duplicate accepted ``observation_id`` values before split planning, modelling,
+      or scoring so neither ground-truth mappings nor split assignments are silently overwritten.
     - Detectors NEVER see ground-truth labels.
     - Thresholds are selected strictly on ``validation`` (bounded by ``max_validation_fpr``
       when set, default ``0.01``) and applied unchanged to ``test`` (and ``benign_tail`` if present).
@@ -1351,6 +1394,11 @@ def evaluate_capture(
 
     adapter = OfflineReplayAdapter(policy=cfg.timestamp_policy, max_events=max_events)
     events, quality = adapter.adapt(observations)
+    _validate_unique_observation_ids(
+        (ev.observation_id for ev in events),
+        context=f"accepted events for capture {capture_id!r}",
+        item_noun="event",
+    )
     missing_ts_or_end = (
         quality.excluded_missing_start_ts
         + quality.excluded_missing_end_ts
