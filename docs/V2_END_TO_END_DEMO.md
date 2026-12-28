@@ -27,7 +27,7 @@ Synthetic Zeek conn.log JSONL + Suricata EVE JSONL (tests/fixtures/demo_v2/)
 ## 2. Prerequisites
 
 - Python `3.10+` with project dependencies installed (`pip install -r requirements.txt`)
-- Node.js `>=20.19.0` (CI uses Node `24`) with frontend dependencies installed (`cd frontend && npm ci`)
+- Node.js `^24.15.0` (CI checks the frontend on `24.15.0` and runs the browser smoke on the newest `24.x`) with frontend dependencies installed (`cd frontend && npm ci`)
 - Docker Desktop / Docker Engine + Docker Compose (to run the disposable `neo4j-test` container from [compose.yaml](../compose.yaml))
 - Optional (for automated browser smoke execution `scripts/v2_browser_smoke.py`): `pip install playwright && python -m playwright install chromium`
 

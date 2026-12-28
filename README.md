@@ -41,7 +41,7 @@ Security analysts often inspect IDS alerts and flow logs in separate tools witho
 | **Bounded Graph & Fail-Closed Reads** | Single-`execute_read` traversal capped by `max_correlations`; strict Pydantic `ConfigDict(strict=True)` validation | Prevents shared-IP graph explosion and returns `HTTP 500` rather than silently coercing corrupt or contradictory database state. |
 | **Read-Only V2 Investigation API & UI** | `GET`-only V2 endpoints + accessible React 19 / Cytoscape.js views with non-color-only badges and focus management | Separates analyst inspection cleanly from CLI/service mutations; viewing never triggers correlation runs or mutates Neo4j. |
 | **Prequential Anomaly Analytics & Streaming** | Pure-Python `src/anomaly/` (`D1`/`D2`/`D3`/`B0`), FPR-budgeted calibration, `O(K)` bounded evidence, generator streaming, frozen `finding_id` contracts | Detects novel/rare edges and degree spikes without lookahead leakage or graph writes, reducing pipeline peak RAM by `93%–99.98%` under anomalous-only streaming. |
-| **Real Neo4j + Chromium Verification** | GitHub Actions CI (6 job definitions, 8 jobs with matrices) testing Python 3.10/3.14, Node 24 frontend quality, live Neo4j 5.26.29, real Playwright Chromium, and the optional MCP adapter (Python 3.11/3.14 with live Neo4j, Windows Python 3.14 without) | Exercises real database constraints, exact queries, and real browser rendering on every change. |
+| **Real Neo4j + Chromium Verification** | GitHub Actions CI (6 job definitions, 8 jobs with matrices) testing Python 3.10/3.14, frontend quality on Node 24.15.0, live Neo4j 5.26.29, real Playwright Chromium on the newest Node 24.x, and the optional MCP adapter (Python 3.11/3.14 with live Neo4j, Windows Python 3.14 without) | Exercises real database constraints, exact queries, and real browser rendering on every change. |
 
 ---
 
@@ -132,7 +132,7 @@ When two overlapping Zeek flows (`CDemoCorpAmbig01` and `CDemoCorpAmbig02`) shar
 ### Prerequisites
 
 - Python `3.10+` with backend dependencies installed (`pip install -r requirements.txt`)
-- Node.js `>=20.19.0` with frontend dependencies installed (`npm --prefix frontend ci`)
+- Node.js `^24.15.0` (24.15.0 or a newer 24.x) with frontend dependencies installed (`npm --prefix frontend ci`)
 - Docker Engine + Docker Compose (or another dedicated disposable local Neo4j 5.x instance on loopback)
 - Available local ports `17474`, `17687`, `8000`, and `5173` (see note below if `8000` is unavailable)
 
@@ -297,9 +297,9 @@ Every pull request and push to `main` runs a [GitHub Actions CI workflow](.githu
 |---|---|---|
 | **Backend Unit Tests (Python 3.10)** | Ubuntu, Python 3.10 | `1,820` unit, API, anomaly, investigation & agent tests in the configured CI matrix (`pytest -m "not integration"`) + `pip check` + `compileall` |
 | **Backend Unit Tests (Python 3.14)** | Ubuntu, Python 3.14 | Same `1,820` unit, API, anomaly, investigation & agent tests in the configured CI matrix (`pytest -m "not integration"`) + `pip check` + `compileall` |
-| **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24 | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
+| **Frontend Quality & Build (Node 24)** | Ubuntu, Node 24.15.0 (declared minimum) | `193` Vitest tests (`18` test files), `tsc -b && vite build`, `oxlint` (`0` errors), `npm audit --omit=dev` (`0` vulnerabilities) |
 | **Live Neo4j Integration Tests** | `neo4j:5.26.29-community` | `116` live Neo4j integration tests (`pytest -m integration`) covering constraints, migrations, ingestion, reconciliation, V2 APIs, read-only anomaly streaming parity, Phase 7A investigation core, and Phase 7C agent runtime |
-| **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
+| **V2 Browser E2E Smoke** | `neo4j:5.26.29-community` + Chromium, floating Node 24 | `scripts/v2_browser_smoke.py`: real seeding, `uvicorn`, Vite, Playwright Chromium interactions, read-only DB invariant check, and owned cleanup |
 
 Additional jobs test the optional MCP server on Ubuntu (Python 3.11 and 3.14, with live Neo4j) and Windows (Python 3.14, without Neo4j).
 
