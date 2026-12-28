@@ -9,6 +9,7 @@ import ipaddress
 import json
 import logging
 import os
+from decimal import Decimal, InvalidOperation
 from typing import List, Tuple, Dict, Any, Optional
 
 from src.ingestion.models import AlertRecord, IngestionSummary
@@ -16,6 +17,44 @@ from src.ingestion.models import AlertRecord, IngestionSummary
 logger = logging.getLogger(__name__)
 
 MAX_SAMPLE_ERRORS = 10
+
+# Neo4j stores integers as signed 64-bit values.
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+# Longer digit runs are rejected without converting them (CPython's default limit).
+_MAX_INT_DIGITS = 4300
+
+
+class _JsonFloat(float):
+    """A JSON float that remembers its literal text, so exactness can be checked.
+
+    It prints and formats exactly like the float it replaces.
+    """
+
+    def __new__(cls, literal: str) -> "_JsonFloat":
+        number = super().__new__(cls, literal)
+        number.literal = literal
+        return number
+
+
+class _OversizedInt:
+    """A JSON integer literal too long to convert; prints as its literal text."""
+
+    def __init__(self, literal: str) -> None:
+        self.literal = literal
+
+    def __repr__(self) -> str:
+        return self.literal
+
+
+def _parse_json_int(literal: str) -> Any:
+    """Convert a JSON integer literal, without failing on an oversized one."""
+    if len(literal.lstrip("-")) <= _MAX_INT_DIGITS:
+        try:
+            return int(literal)
+        except ValueError:  # interpreter digit limit set below the default
+            pass
+    return _OversizedInt(literal)
 
 
 def _is_valid_ip(ip_str: Any) -> bool:
@@ -30,13 +69,32 @@ def _is_valid_ip(ip_str: Any) -> bool:
 
 
 def _safe_coerce_int(val: Any) -> Optional[int]:
-    """Coerce value to integer if possible, otherwise return None."""
-    if val is None or val == "":
+    """Coerce value to a signed 64-bit integer without changing it, otherwise return None.
+
+    Booleans, fractional, non-finite and out-of-range values are rejected. Strings
+    are accepted in the forms int() accepts.
+    """
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
-        return int(val)
-    except (ValueError, TypeError):
+        if isinstance(val, float):
+            # Check the JSON literal itself: the binary float may already be rounded.
+            number = Decimal(val.literal if isinstance(val, _JsonFloat) else val)
+            # The range check comes first so a huge exponent is never expanded.
+            if not (
+                number.is_finite()
+                and _INT64_MIN <= number <= _INT64_MAX
+                and number == number.to_integral_value()
+            ):
+                return None
+        elif isinstance(val, str) and sum(map(str.isdecimal, val)) > _MAX_INT_DIGITS:
+            return None
+        else:
+            number = val
+        result = int(number)
+    except (ValueError, TypeError, InvalidOperation):
         return None
+    return result if _INT64_MIN <= result <= _INT64_MAX else None
 
 
 def _validate_positive_int(val: Any) -> Optional[int]:
@@ -82,14 +140,16 @@ def parse_alert_file(file_path: str) -> Tuple[List[AlertRecord], IngestionSummar
 
     try:
         with open(file_path, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
+            raw_data = json.load(f, parse_float=_JsonFloat, parse_int=_parse_json_int)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Malformed JSON in alert file {file_path}: {exc}") from exc
     except Exception as exc:
         raise ValueError(f"Error reading alert file {file_path}: {exc}") from exc
 
     if not isinstance(raw_data, list):
-        raise ValueError(f"Expected JSON array at top level of {file_path}, got {type(raw_data).__name__}")
+        json_type_names = {_JsonFloat: "float", _OversizedInt: "int"}
+        type_name = json_type_names.get(type(raw_data), type(raw_data).__name__)
+        raise ValueError(f"Expected JSON array at top level of {file_path}, got {type_name}")
 
     total_raw = len(raw_data)
     warning_counts: Dict[str, int] = {}
