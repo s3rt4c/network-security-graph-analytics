@@ -8,21 +8,41 @@ import {
   formatObservationWindow,
 } from '../../utils/formatters';
 import { ArrowRight, Shield } from 'lucide-react';
+import { identityArgs, identityFromNodeId, type IPIdentity } from '../../utils/ipIdentity';
 
 interface CommunicationEdgePanelProps {
   edge: CytoscapeEdgeData;
-  onSelectCenter?: (address: string) => void;
-  onSetPathEndpoints?: (source: string, target: string) => void;
+  sourceIdentity?: IPIdentity;
+  targetIdentity?: IPIdentity;
+  onSelectCenter?: (address: string, identity?: IPIdentity) => void;
+  onSetPathEndpoints?: (
+    source: string,
+    target: string,
+    sourceIdentity?: IPIdentity,
+    targetIdentity?: IPIdentity
+  ) => void;
 }
 
 export const CommunicationEdgePanel: React.FC<CommunicationEdgePanelProps> = ({
   edge,
+  sourceIdentity,
+  targetIdentity,
   onSelectCenter,
   onSetPathEndpoints,
 }) => {
   // Strip node ID prefixes (e.g., 'ip:192.168.1.1' -> '192.168.1.1')
   const cleanSource = edge.source.replace(/^ip:/, '');
   const cleanTarget = edge.target.replace(/^ip:/, '');
+
+  const source = sourceIdentity ?? identityFromNodeId(edge.source);
+  const target = targetIdentity ?? identityFromNodeId(edge.target);
+  const setPathEndpoints = () => {
+    if (source.domain || target.domain) {
+      onSetPathEndpoints?.(source.address, target.address, source, target);
+    } else {
+      onSetPathEndpoints?.(source.address, target.address);
+    }
+  };
 
   const hasMetrics =
     edge.observed_packet_count !== null ||
@@ -60,14 +80,14 @@ export const CommunicationEdgePanel: React.FC<CommunicationEdgePanelProps> = ({
           <>
             <button
               className="btn-secondary"
-              onClick={() => onSelectCenter(cleanSource)}
+              onClick={() => onSelectCenter(...identityArgs(source))}
               style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem' }}
             >
               Center on Source
             </button>
             <button
               className="btn-secondary"
-              onClick={() => onSelectCenter(cleanTarget)}
+              onClick={() => onSelectCenter(...identityArgs(target))}
               style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem' }}
             >
               Center on Target
@@ -77,7 +97,7 @@ export const CommunicationEdgePanel: React.FC<CommunicationEdgePanelProps> = ({
         {onSetPathEndpoints && (
           <button
             className="btn-primary"
-            onClick={() => onSetPathEndpoints(cleanSource, cleanTarget)}
+            onClick={setPathEndpoints}
             style={{ fontSize: '0.75rem', padding: '0.3rem 0.6rem' }}
           >
             Find Shortest Path

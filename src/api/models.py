@@ -939,6 +939,8 @@ class GraphNodeResponse(BaseModel):
     id: str = Field(description="Application-level node identifier (e.g., 'ip:10.0.0.1')")
     type: Literal["IPAddress", "Layer2Identifier"] = Field(description="Graph node entity type")
     value: str = Field(description="Domain value (address or identifier)")
+    scoped_id: Optional[str] = Field(default=None, description="Scoped IP identifier (IP nodes)")
+    routing_domain_id: Optional[str] = Field(default=None, description="Routing domain identifier (IP nodes)")
 
 
 class GraphEdgeResponse(BaseModel):
@@ -960,9 +962,17 @@ class GraphEdgeResponse(BaseModel):
 class GraphNeighborhoodResponse(BaseModel):
     """Bounded local graph neighborhood response model."""
     center: str = Field(description="Canonical center IP address")
+    center_id: Optional[str] = Field(default=None, description="Node ID of the center within 'nodes'")
     depth: int = Field(description="Traversal depth (1 or 2)")
     nodes: List[GraphNodeResponse] = Field(description="Unique graph nodes in neighborhood")
     edges: List[GraphEdgeResponse] = Field(description="Relationships spanning the returned nodes")
+
+
+class PathHopIdentity(BaseModel):
+    """Scoped identity of one path hop."""
+    address: str = Field(description="Canonical IP address of the hop")
+    scoped_id: Optional[str] = Field(default=None, description="Scoped IP identifier")
+    routing_domain_id: Optional[str] = Field(default=None, description="Routing domain identifier")
 
 
 class PathResponse(BaseModel):
@@ -972,6 +982,9 @@ class PathResponse(BaseModel):
     hops: List[str] = Field(description="Ordered sequence of IP addresses on path")
     protocols: List[str] = Field(description="Observed protocols along each hop")
     length: int = Field(description="Number of communication hops")
+    hop_identities: Optional[List[PathHopIdentity]] = Field(
+        default=None, description="Scoped identity of each entry in 'hops', in the same order"
+    )
 
 
 # --- V2 Alert-Centered Investigation Graph Schemas (Read-Only) ---

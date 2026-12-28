@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { isAbortError } from '../api/client';
+import { ApiError, isAbortError } from '../api/client';
 import { getShortestPath } from '../api/graph';
 import type { PathResponse } from '../api/types';
 import { formatCompactReadError } from '../utils/apiErrorHelpers';
@@ -7,20 +7,38 @@ import { Tag } from '../components/common/Badge';
 import { Skeleton } from '../components/common/Skeleton';
 import type { ActiveView } from '../components/layout/Header';
 import { Route, ArrowRight, Network } from 'lucide-react';
+import { DomainChoice } from '../components/common/DomainChoice';
+import { identityArgs, sameAddress, toIdentity, type IPIdentity } from '../utils/ipIdentity';
+import type { NavigationContext } from '../App';
 
 interface PathFinderPageProps {
   initialSourceIp?: string | null;
   initialTargetIp?: string | null;
-  onNavigate?: (view: ActiveView, context?: { centerIp?: string }) => void;
+  initialSourceIdentity?: IPIdentity | null;
+  initialTargetIdentity?: IPIdentity | null;
+  onNavigate?: (view: ActiveView, context?: NavigationContext) => void;
 }
 
 export const PathFinderPage: React.FC<PathFinderPageProps> = ({
   initialSourceIp,
   initialTargetIp,
+  initialSourceIdentity,
+  initialTargetIdentity,
   onNavigate,
 }) => {
-  const [source, setSource] = useState<string>(initialSourceIp || '');
-  const [target, setTarget] = useState<string>(initialTargetIp || '');
+  const [source, setSource] = useState<IPIdentity>(
+    () => initialSourceIdentity ?? { address: initialSourceIp || '' }
+  );
+  const [target, setTarget] = useState<IPIdentity>(
+    () => initialTargetIdentity ?? { address: initialTargetIp || '' }
+  );
+  const [ambiguity, setAmbiguity] = useState<{
+    side: 'source' | 'target';
+    address: string;
+    domains: string[];
+    from: IPIdentity;
+    to: IPIdentity;
+  } | null>(null);
   const [maxHops, setMaxHops] = useState<number>(5);
 
   const [pathResult, setPathResult] = useState<PathResponse | null>(null);
@@ -42,13 +60,31 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
   }, []);
 
   useEffect(() => {
-    if (initialSourceIp) setSource(initialSourceIp);
-    if (initialTargetIp) setTarget(initialTargetIp);
-  }, [initialSourceIp, initialTargetIp]);
+    if (initialSourceIdentity) setSource(initialSourceIdentity);
+    else if (initialSourceIp) setSource({ address: initialSourceIp });
+    if (initialTargetIdentity) setTarget(initialTargetIdentity);
+    else if (initialTargetIp) setTarget({ address: initialTargetIp });
+  }, [initialSourceIp, initialTargetIp, initialSourceIdentity, initialTargetIdentity]);
+
+  // An edited address supersedes the query in flight and the domains offered for the old one.
+  const handleAddressEdit = (setEndpoint: (identity: IPIdentity) => void, address: string) => {
+    pathReqIdRef.current += 1;
+    pathControllerRef.current?.abort();
+    setLoading(false);
+    setAmbiguity(null);
+    setEndpoint({ address });
+  };
 
   const handleSearchPath = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!source.trim() || !target.trim()) {
+    searchPath(source, target);
+  };
+
+  const searchPath = (from: IPIdentity, to: IPIdentity) => {
+    const fromAddress = from.address.trim();
+    const toAddress = to.address.trim();
+    setAmbiguity(null);
+    if (!fromAddress || !toAddress) {
       setError('Please provide both Source and Destination IP addresses.');
       return;
     }
@@ -62,7 +98,14 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
     setError(null);
     setPathResult(null);
 
-    getShortestPath(source.trim(), target.trim(), maxHops, controller.signal)
+    getShortestPath(
+      fromAddress,
+      toAddress,
+      maxHops,
+      controller.signal,
+      from.domain,
+      to.domain
+    )
       .then((res) => {
         if (
           controller.signal.aborted ||
@@ -84,9 +127,34 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
           return;
         }
         setError(formatCompactReadError(err, 'Failed to calculate communication path'));
+        const ambiguous = err instanceof ApiError ? err.ambiguousEndpoint : undefined;
+        if (ambiguous) {
+          // The backend resolves the source first, so it wins when both sides match.
+          const isSource =
+            !from.domain &&
+            (sameAddress(fromAddress, ambiguous.address) || Boolean(to.domain));
+          setAmbiguity({ side: isSource ? 'source' : 'target', ...ambiguous, from, to });
+        }
         setLoading(false);
       });
   };
+
+  const chooseDomain = (domain: string) => {
+    if (!ambiguity) return;
+    const chosen = { address: ambiguity.address, domain };
+    const from = ambiguity.side === 'source' ? chosen : ambiguity.from;
+    const to = ambiguity.side === 'target' ? chosen : ambiguity.to;
+    setSource(from);
+    setTarget(to);
+    searchPath(from, to);
+  };
+
+  const domainHint = (identity: IPIdentity) =>
+    identity.domain && identity.domain !== 'default' ? (
+      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.2rem' }}>
+        Routing domain: {identity.domain}
+      </div>
+    ) : null;
 
   return (
     <div style={{ maxWidth: '1440px', width: '100%', margin: '0 auto', padding: '2rem 2.5rem', display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
@@ -116,11 +184,12 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
             <input
               id="source-ip"
               type="text"
-              value={source}
-              onChange={(e) => setSource(e.target.value)}
+              value={source.address}
+              onChange={(e) => handleAddressEdit(setSource, e.target.value)}
               placeholder="e.g. 192.168.1.100"
               style={{ width: '100%', fontFamily: 'var(--font-family-mono)', fontSize: '0.825rem', padding: '0.38rem 0.65rem' }}
             />
+            {domainHint(source)}
           </div>
 
           <div>
@@ -130,11 +199,12 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
             <input
               id="target-ip"
               type="text"
-              value={target}
-              onChange={(e) => setTarget(e.target.value)}
+              value={target.address}
+              onChange={(e) => handleAddressEdit(setTarget, e.target.value)}
               placeholder="e.g. 10.0.0.5"
               style={{ width: '100%', fontFamily: 'var(--font-family-mono)', fontSize: '0.825rem', padding: '0.38rem 0.65rem' }}
             />
+            {domainHint(target)}
           </div>
 
           <div>
@@ -171,6 +241,13 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
         <div className="warning-banner" style={{ borderLeftColor: 'var(--accent-rose)', color: 'var(--accent-rose)' }}>
           <strong>Path Query Result:</strong>
           <div style={{ marginTop: '0.25rem' }}>{error}</div>
+          {ambiguity && (
+            <DomainChoice
+              label={`Choose a routing domain for ${ambiguity.side} ${ambiguity.address}`}
+              domains={ambiguity.domains}
+              onChoose={chooseDomain}
+            />
+          )}
         </div>
       )}
 
@@ -241,7 +318,13 @@ export const PathFinderPage: React.FC<PathFinderPageProps> = ({
                       {onNavigate && (
                         <button
                           className="btn-secondary"
-                          onClick={() => onNavigate('network', { centerIp: hopIp })}
+                          onClick={() => {
+                            const hop = pathResult.hop_identities?.[index];
+                            const [centerIp, centerIdentity] = identityArgs(
+                              toIdentity(hopIp, hop?.routing_domain_id, hop?.scoped_id)
+                            );
+                            onNavigate('network', { centerIp, centerIdentity });
+                          }}
                           style={{ fontSize: '0.7rem', padding: '0.1rem 0.35rem', marginTop: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.2rem' }}
                           title="Inspect in graph"
                         >

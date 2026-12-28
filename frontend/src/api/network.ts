@@ -47,8 +47,16 @@ export function listIPs(
   return request<PaginatedResponse<IPAddressResponse>>('/api/v1/network/ips', { signal }, { limit, offset });
 }
 
-export function getIPDetail(address: string, signal?: AbortSignal): Promise<IPDetailResponse> {
-  return request<IPDetailResponse>(`/api/v1/network/ips/${encodeURIComponent(address)}`, { signal });
+export function getIPDetail(
+  address: string,
+  signal?: AbortSignal,
+  domain?: string
+): Promise<IPDetailResponse> {
+  return request<IPDetailResponse>(
+    `/api/v1/network/ips/${encodeURIComponent(address)}`,
+    { signal },
+    { domain }
+  );
 }
 
 export function listIPPeers(
@@ -56,12 +64,13 @@ export function listIPPeers(
   direction: 'all' | 'outbound' | 'inbound' = 'all',
   limit: number = 50,
   offset: number = 0,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  domain?: string
 ): Promise<PaginatedResponse<PeerResponse>> {
   return request<PaginatedResponse<PeerResponse>>(
     `/api/v1/network/ips/${encodeURIComponent(address)}/peers`,
     { signal },
-    { direction, limit, offset }
+    { direction, limit, offset, domain }
   );
 }
 

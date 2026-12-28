@@ -19,11 +19,16 @@ import {
   writeUncertainImportMarker,
   type UncertainImportRecord,
 } from './utils/apiErrorHelpers';
+import type { IPIdentity } from './utils/ipIdentity';
 
 export interface NavigationContext {
   centerIp?: string;
   sourceIp?: string;
   targetIp?: string;
+  /** Routing-domain identity of the matching *Ip field, when known. */
+  centerIdentity?: IPIdentity;
+  sourceIdentity?: IPIdentity;
+  targetIdentity?: IPIdentity;
   alertTab?: 'legacy' | 'suricata' | 'zeek';
   correlationTab?: 'legacy' | 'v2';
 }
@@ -91,9 +96,11 @@ export const App: React.FC = () => {
   }, []);
 
   // Cross-view investigation context
-  const [centerIp, setCenterIp] = useState<string | null>(null);
-  const [pathSourceIp, setPathSourceIp] = useState<string | null>(null);
-  const [pathTargetIp, setPathTargetIp] = useState<string | null>(null);
+  // Remounts the views that hold endpoint identities locally when the workspace is reset.
+  const [workspaceNonce, setWorkspaceNonce] = useState<number>(0);
+  const [center, setCenter] = useState<IPIdentity | null>(null);
+  const [pathSource, setPathSource] = useState<IPIdentity | null>(null);
+  const [pathTarget, setPathTarget] = useState<IPIdentity | null>(null);
   const [alertTabIntent, setAlertTabIntent] = useState<{
     tab: 'legacy' | 'suricata' | 'zeek';
     nonce: number;
@@ -183,9 +190,10 @@ export const App: React.FC = () => {
   }, [checkHealth]);
 
   const resetCrossViewInvestigationContext = useCallback(() => {
-    setCenterIp(null);
-    setPathSourceIp(null);
-    setPathTargetIp(null);
+    setCenter(null);
+    setPathSource(null);
+    setPathTarget(null);
+    setWorkspaceNonce((prev) => prev + 1);
     setAlertTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
     setCorrelationTabIntent((prev) => ({ tab: 'legacy', nonce: prev.nonce + 1 }));
   }, []);
@@ -438,9 +446,9 @@ export const App: React.FC = () => {
 
   // Unified navigation handler supporting explicit V2 tab launch intents
   const handleNavigate = (view: ActiveView, context?: NavigationContext) => {
-    if (context?.centerIp) setCenterIp(context.centerIp);
-    if (context?.sourceIp) setPathSourceIp(context.sourceIp);
-    if (context?.targetIp) setPathTargetIp(context.targetIp);
+    if (context?.centerIp) setCenter(context.centerIdentity ?? { address: context.centerIp });
+    if (context?.sourceIp) setPathSource(context.sourceIdentity ?? { address: context.sourceIp });
+    if (context?.targetIp) setPathTarget(context.targetIdentity ?? { address: context.targetIp });
     if (view === 'alerts') {
       setAlertTabIntent((prev) => ({ tab: context?.alertTab ?? 'legacy', nonce: prev.nonce + 1 }));
     }
@@ -533,7 +541,8 @@ export const App: React.FC = () => {
         {activeView === 'overview' && <OverviewPage onNavigate={handleNavigate} />}
         {activeView === 'network' && (
           <NetworkExplorerPage
-            initialCenterIp={centerIp}
+            key={workspaceNonce}
+            initialCenterIdentity={center}
             onNavigate={handleNavigate}
           />
         )}
@@ -553,8 +562,9 @@ export const App: React.FC = () => {
         )}
         {activeView === 'path' && (
           <PathFinderPage
-            initialSourceIp={pathSourceIp}
-            initialTargetIp={pathTargetIp}
+            key={workspaceNonce}
+            initialSourceIdentity={pathSource}
+            initialTargetIdentity={pathTarget}
             onNavigate={handleNavigate}
           />
         )}

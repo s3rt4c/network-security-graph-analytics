@@ -13,6 +13,7 @@ import { listAlertFlowCorrelations, listTrafficAlertCorrelations } from '../api/
 import { listAlertEvents } from '../api/observations';
 import { formatCompactReadError } from '../utils/apiErrorHelpers';
 import type { NavigationContext } from '../App';
+import { toIdentity } from '../utils/ipIdentity';
 import type {
   ActiveView,
 } from '../components/layout/Header';
@@ -324,6 +325,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
       description: 'Observed traffic flows matching security alert facts',
     },
   ];
+
+  const showEndpointDomains = new Set(endpoints.map((ep) => ep.routing_domain_id)).size > 1;
 
   const getMetricModeNotice = (mode: string) => {
     switch (mode) {
@@ -960,10 +963,17 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                   </tr>
                 ) : (
                   endpoints.map((ep) => (
-                    <tr key={ep.address}>
+                    <tr key={ep.scoped_id || ep.address}>
                       <td>
                         <button
-                          onClick={() => onNavigate('network', { centerIp: ep.address })}
+                          onClick={() =>
+                            onNavigate('network', {
+                              centerIp: ep.address,
+                              centerIdentity: ep.routing_domain_id
+                                ? toIdentity(ep.address, ep.routing_domain_id, ep.scoped_id)
+                                : undefined,
+                            })
+                          }
                           style={{
                             fontFamily: 'var(--font-family-mono)',
                             fontSize: '0.82rem',
@@ -977,6 +987,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                         >
                           {ep.address}
                         </button>
+                        {showEndpointDomains && (
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                            {` (${ep.routing_domain_id || 'unknown'})`}
+                          </span>
+                        )}
                       </td>
                       <td className="font-mono">{ep.distinct_outbound_peers}</td>
                       <td className="font-mono">{ep.distinct_inbound_peers}</td>
@@ -1000,7 +1015,14 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ onNavigate }) => {
                       <td>
                         <button
                           className="btn-secondary"
-                          onClick={() => onNavigate('network', { centerIp: ep.address })}
+                          onClick={() =>
+                            onNavigate('network', {
+                              centerIp: ep.address,
+                              centerIdentity: ep.routing_domain_id
+                                ? toIdentity(ep.address, ep.routing_domain_id, ep.scoped_id)
+                                : undefined,
+                            })
+                          }
                           style={{ fontSize: '0.75rem', padding: '0.2rem 0.5rem' }}
                         >
                           Graph

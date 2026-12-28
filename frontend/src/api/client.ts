@@ -34,6 +34,12 @@ export interface ApiErrorOptions {
   isValidationErrorArray?: boolean;
   dispatched?: boolean;
   cause?: unknown;
+  ambiguousEndpoint?: AmbiguousEndpoint;
+}
+
+export interface AmbiguousEndpoint {
+  readonly address: string;
+  readonly domains: string[];
 }
 
 export interface ApiRequestOptions extends RequestInit {
@@ -56,6 +62,7 @@ export class ApiError extends Error {
   public readonly isJsonDetail: boolean;
   public readonly isValidationErrorArray: boolean;
   public readonly dispatched: boolean;
+  public readonly ambiguousEndpoint?: AmbiguousEndpoint;
 
   constructor(
     status: number,
@@ -72,6 +79,7 @@ export class ApiError extends Error {
     this.isJsonDetail = options?.isJsonDetail ?? false;
     this.isValidationErrorArray = options?.isValidationErrorArray ?? false;
     this.dispatched = options?.dispatched ?? true;
+    this.ambiguousEndpoint = options?.ambiguousEndpoint;
   }
 
   public get isTimeout(): boolean {
@@ -353,6 +361,17 @@ function defaultDetailForStatus(status: number): string {
 interface ExtractedErrorDetail {
   detail: string | null;
   kind: 'string' | 'validation_array' | 'ambiguous_endpoint' | 'none';
+  ambiguousEndpoint?: AmbiguousEndpoint;
+}
+
+function extractAmbiguousEndpoint(detail: Record<string, unknown>): AmbiguousEndpoint | undefined {
+  const { address, matching_domains: domains } = detail;
+  const safe = (value: unknown): value is string =>
+    typeof value === 'string' && isSafePublicDetail(value);
+  if (!safe(address) || !Array.isArray(domains) || domains.length === 0 || !domains.every(safe)) {
+    return undefined;
+  }
+  return { address, domains };
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -510,7 +529,11 @@ function extractDetailFromErrorJson(errorJson: unknown): ExtractedErrorDetail {
   }
   if (isPlainRecord(detail)) {
     if (detail.code === 'AMBIGUOUS_ENDPOINT' && typeof detail.message === 'string') {
-      return { detail: detail.message, kind: 'ambiguous_endpoint' };
+      return {
+        detail: detail.message,
+        kind: 'ambiguous_endpoint',
+        ambiguousEndpoint: extractAmbiguousEndpoint(detail),
+      };
     }
   }
   return { detail: null, kind: 'none' };
@@ -837,6 +860,7 @@ export async function request<T>(
         kind: 'HTTP',
         isJsonDetail: sanitized.matchedJsonContract,
         isValidationErrorArray: sanitized.isValidationErrorArray,
+        ambiguousEndpoint: extracted.ambiguousEndpoint,
         dispatched: true,
       });
     }

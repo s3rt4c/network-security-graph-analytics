@@ -11,16 +11,21 @@ import {
   formatObservedPackets,
   formatEpochSeconds,
 } from '../../utils/formatters';
+import { identityArgs, toIdentity, type IPIdentity } from '../../utils/ipIdentity';
 
 interface IPDetailPanelProps {
   address: string;
-  onSelectCenter?: (address: string) => void;
-  onSetPathSource?: (address: string) => void;
-  onSetPathTarget?: (address: string) => void;
+  domain?: string;
+  scopedId?: string;
+  onSelectCenter?: (address: string, identity?: IPIdentity) => void;
+  onSetPathSource?: (address: string, identity?: IPIdentity) => void;
+  onSetPathTarget?: (address: string, identity?: IPIdentity) => void;
 }
 
 export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
   address,
+  domain,
+  scopedId,
   onSelectCenter,
   onSetPathSource,
   onSetPathTarget,
@@ -43,7 +48,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
     setLoading(true);
     setError(null);
 
-    getIPDetail(address, controller.signal)
+    getIPDetail(address, controller.signal, domain)
       .then((res) => {
         if (!isCancelled && !controller.signal.aborted) {
           setDetail(res);
@@ -61,7 +66,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
       isCancelled = true;
       controller.abort();
     };
-  }, [address]);
+  }, [address, domain]);
 
   // Fetch Peers
   useEffect(() => {
@@ -69,7 +74,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
     const controller = new AbortController();
     setPeersLoading(true);
 
-    listIPPeers(address, peerDirection, 10, peerOffset, controller.signal)
+    listIPPeers(address, peerDirection, 10, peerOffset, controller.signal, domain)
       .then((res) => {
         if (!isCancelled && !controller.signal.aborted) {
           setPeers(res.items);
@@ -88,7 +93,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
       isCancelled = true;
       controller.abort();
     };
-  }, [address, peerDirection, peerOffset]);
+  }, [address, domain, peerDirection, peerOffset]);
 
   if (loading) {
     return (
@@ -110,6 +115,14 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
       </div>
     );
   }
+
+  const identity = toIdentity(
+    detail.address,
+    detail.routing_domain_id ?? domain,
+    detail.scoped_id ?? scopedId
+  );
+  // Communications never cross routing domains, so a peer shares this endpoint's domain.
+  const peerIdentity = (peerAddress: string) => toIdentity(peerAddress, identity.domain);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
@@ -142,7 +155,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
         {onSelectCenter && (
           <button
             className="btn-primary"
-            onClick={() => onSelectCenter(detail.address)}
+            onClick={() => onSelectCenter(...identityArgs(identity))}
             style={{ fontSize: '0.8rem', padding: '0.35rem 0.7rem' }}
           >
             Investigate as Center
@@ -151,7 +164,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
         {onSetPathSource && (
           <button
             className="btn-secondary"
-            onClick={() => onSetPathSource(detail.address)}
+            onClick={() => onSetPathSource(...identityArgs(identity))}
             style={{ fontSize: '0.8rem', padding: '0.35rem 0.7rem' }}
           >
             Path From Here
@@ -160,7 +173,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
         {onSetPathTarget && (
           <button
             className="btn-secondary"
-            onClick={() => onSetPathTarget(detail.address)}
+            onClick={() => onSetPathTarget(...identityArgs(identity))}
             style={{ fontSize: '0.8rem', padding: '0.35rem 0.7rem' }}
           >
             Path To Here
@@ -374,7 +387,7 @@ export const IPDetailPanel: React.FC<IPDetailPanelProps> = ({
                 {onSelectCenter && (
                   <button
                     className="btn-secondary"
-                    onClick={() => onSelectCenter(peer.peer_address)}
+                    onClick={() => onSelectCenter(...identityArgs(peerIdentity(peer.peer_address)))}
                     style={{ fontSize: '0.75rem', padding: '0.2rem 0.5rem' }}
                     title="Center graph on peer"
                   >

@@ -22,10 +22,14 @@ export type TrafficMetricsMode = 'none' | 'basic' | 'enriched' | 'mixed';
 // Network & topology
 export interface IPAddressResponse {
   address: string;
+  scoped_id?: string | null;
+  routing_domain_id?: string | null;
 }
 
 export interface IPDetailResponse {
   address: string;
+  scoped_id?: string | null;
+  routing_domain_id?: string | null;
   layer2_identifiers: string[];
   outbound_flows: number;
   inbound_flows: number;
@@ -109,6 +113,8 @@ export interface TrafficAnalyticsSummaryResponse {
 
 export interface EndpointAnalyticsResponse {
   address: string;
+  scoped_id?: string | null;
+  routing_domain_id?: string | null;
   outbound_communication_aggregates: number;
   inbound_communication_aggregates: number;
   distinct_outbound_peers: number;
@@ -354,6 +360,8 @@ export interface GraphNodeResponse {
   id: string;
   type: 'IPAddress' | 'Layer2Identifier';
   value: string;
+  scoped_id?: string | null;
+  routing_domain_id?: string | null;
 }
 
 export interface GraphEdgeResponse {
@@ -373,6 +381,7 @@ export interface GraphEdgeResponse {
 
 export interface GraphNeighborhoodResponse {
   center: string;
+  center_id?: string | null;
   depth: number;
   nodes: GraphNodeResponse[];
   edges: GraphEdgeResponse[];
@@ -384,6 +393,7 @@ export interface PathResponse {
   hops: string[];
   protocols: string[];
   length: number;
+  hop_identities?: ({ address: string } & Pick<GraphNodeResponse, 'scoped_id' | 'routing_domain_id'>)[] | null;
 }
 
 // V2 Read-Only Alert-Centered Investigation Graph (Phase 4G.1)
