@@ -612,12 +612,14 @@ class _Run:
             raw_text = response.text
             used_in = response.input_tokens
             used_out = response.output_tokens
+            used_reasoning = response.reasoning_tokens
             finish_reason = response.finish_reason
             if (
                 type(raw_text) is not str
                 or type(finish_reason) is not str
                 or (type(used_in) is int and used_in > MAX_REPORTED_TOKENS)
                 or (type(used_out) is int and used_out > MAX_REPORTED_TOKENS)
+                or (type(used_reasoning) is int and used_reasoning > MAX_REPORTED_TOKENS)
             ):
                 raise ModelError(BAD_RESPONSE)
         except ModelError as error:
@@ -628,8 +630,15 @@ class _Run:
             raise _Abort(f"MODEL_{TIMEOUT}")
         in_reported = type(used_in) is int and used_in >= 0
         out_reported = type(used_out) is int and used_out >= 0
+        reasoning_reported = type(used_reasoning) is int and used_reasoning >= 0
         used_in_final = used_in if in_reported else estimate
-        used_out_final = used_out if out_reported else len(raw_text) // chars_per_token + 1
+        if out_reported:
+            used_out_final = used_out
+        else:
+            visible_out_est = len(raw_text) // chars_per_token + 1
+            used_out_final = (
+                used_reasoning + visible_out_est if reasoning_reported else visible_out_est
+            )
         if not (in_reported and out_reported):
             self.tokens_estimated = True
         self.tokens += used_in_final + used_out_final
@@ -661,7 +670,9 @@ class _Run:
             if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
-            if out_reported and used_out > output_limit:
+            if (out_reported and used_out > output_limit) or (
+                not out_reported and reasoning_reported and used_reasoning > output_limit
+            ):
                 raise InvalidOutput("OUTPUT_TOO_LARGE")
             action = parse_action(raw_text)
         except InvalidOutput as invalid:

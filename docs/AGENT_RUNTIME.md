@@ -110,10 +110,14 @@ HTTP server (`tests/loopback_mock_server.py`).
   `structured_output=True`, the runtime supplies a fixed action JSON schema while still validating
   every reply through `parse_action`. `disable_reasoning=True` sends
   `chat_template_kwargs: {"enable_thinking": false}` and accounts for
-  `completion_tokens_details.reasoning_tokens` when reported. When `usage.total_tokens` is
-  reported, the adapter validates it against `prompt_tokens`, `completion_tokens`, and
-  `reasoning_tokens`, deriving a single missing prompt or completion count only when exact and
-  consistent and rejecting contradictory or unattributable totals as `BAD_RESPONSE`.
+  `completion_tokens_details.reasoning_tokens` when reported. When `completion_tokens` and
+  `total_tokens` are both absent, reported `reasoning_tokens` is treated only as a lower bound:
+  the runtime adds the visible-reply estimate, marks the output as estimated, and still triggers
+  `OUTPUT_TOO_LARGE` when reported reasoning alone exceeds the turn's output limit. When
+  `usage.total_tokens` is reported, the adapter validates it against `prompt_tokens`,
+  `completion_tokens`, and `reasoning_tokens`, deriving a single missing prompt or completion
+  count only when exact and consistent and rejecting contradictory or unattributable totals as
+  `BAD_RESPONSE`.
 - **Not proof of local inference:** A loopback TCP address does **not** prove local inference. A
   local server could proxy or forward requests remotely; the operator attests to the server.
 

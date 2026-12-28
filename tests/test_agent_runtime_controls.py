@@ -1416,3 +1416,13 @@ def test_f10_03_truncated_reply_over_output_limit_keeps_long_output_recovery() -
     assert [r.max_output_tokens for r in model.requests] == [1024, 4096]
     assert "PREVIOUS OUTPUT_TRUNCATED" in model.requests[1].user
     assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TRUNCATED" for e in result.trace)
+
+
+def test_f10_04_huge_reported_reasoning_tokens_aborts_cleanly() -> None:
+    model = ScriptedModel(
+        [ModelResponse(submit(), input_tokens=10, output_tokens=None, reasoning_tokens=10**5000)]
+    )
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason == "MODEL_BAD_RESPONSE"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert json.dumps([result.brief, result.trace, result.claimcheck])
