@@ -5,6 +5,7 @@ import type { GraphNeighborhoodResponse } from '../../api/types';
 import {
   transformGraphToElements,
   formatBreadthfirstRootSelector,
+  getCenterNodeId,
 } from './transformGraphData';
 import type { CytoscapeEdgeData } from './transformGraphData';
 import { cytoscapeStylesheet } from './cytoscapeStyle';
@@ -66,7 +67,7 @@ export const CytoscapeCanvas = forwardRef<CytoscapeCanvasHandle, CytoscapeCanvas
       if (!containerRef.current) return;
 
       const elements = transformGraphToElements(data);
-      const centerId = `ip:${data.center}`;
+      const centerId = getCenterNodeId(data);
 
       // Layout configuration
       let layoutOptions: cytoscape.LayoutOptions;

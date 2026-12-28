@@ -1128,14 +1128,18 @@ class Neo4jReadRepository:
                                 THEN 'ip:' + out_ip.address
                                 ELSE 'ip:' + coalesce(out_ip.scoped_id, out_ip.address) END,
                        type: 'IPAddress',
-                       value: out_ip.address
+                       value: out_ip.address,
+                       scoped_id: out_ip.scoped_id,
+                       routing_domain_id: out_ip.routing_domain_id
                    }) AS out_ips,
                    collect(DISTINCT {
                        id: CASE WHEN in_ip.routing_domain_id = 'default' OR in_ip.routing_domain_id IS NULL
                                 THEN 'ip:' + in_ip.address
                                 ELSE 'ip:' + coalesce(in_ip.scoped_id, in_ip.address) END,
                        type: 'IPAddress',
-                       value: in_ip.address
+                       value: in_ip.address,
+                       scoped_id: in_ip.scoped_id,
+                       routing_domain_id: in_ip.routing_domain_id
                    }) AS in_ips,
                    collect(DISTINCT {id: 'l2:' + l2.identifier, type: 'Layer2Identifier', value: l2.identifier}) AS l2_nodes,
                    collect(DISTINCT {
@@ -1216,7 +1220,13 @@ class Neo4jReadRepository:
                 return None
 
             center_id = f"ip:{scoped_id_val}" if (dom_val and dom_val != "default" and scoped_id_val) else f"ip:{addr_val}"
-            nodes_map = {center_id: {"id": center_id, "type": "IPAddress", "value": addr_val}}
+            nodes_map = {center_id: {
+                "id": center_id,
+                "type": "IPAddress",
+                "value": addr_val,
+                "scoped_id": scoped_id_val,
+                "routing_domain_id": dom_val,
+            }}
             candidate_edges = []
 
             if depth == 1:
@@ -1240,7 +1250,13 @@ class Neo4jReadRepository:
                                 r_dom = n.get("routing_domain_id")
                                 r_scoped = n.get("scoped_id")
                                 nid = f"ip:{r_scoped}" if (r_dom and r_dom != "default" and r_scoped) else f"ip:{n['address']}"
-                                nodes_map[nid] = {"id": nid, "type": "IPAddress", "value": n["address"]}
+                                nodes_map[nid] = {
+                                    "id": nid,
+                                    "type": "IPAddress",
+                                    "value": n["address"],
+                                    "scoped_id": r_scoped,
+                                    "routing_domain_id": r_dom,
+                                }
                             elif "Layer2Identifier" in n.labels:
                                 nid = f"l2:{n['identifier']}"
                                 nodes_map[nid] = {"id": nid, "type": "Layer2Identifier", "value": n["identifier"]}
@@ -1318,6 +1334,7 @@ class Neo4jReadRepository:
 
             return {
                 "center": addr_val,
+                "center_id": center_id,
                 "depth": depth,
                 "nodes": retained_nodes,
                 "edges": sorted_edges,
@@ -1345,7 +1362,7 @@ class Neo4jReadRepository:
             raise ConnectionError("Database driver unavailable")
 
         def _work(tx) -> Dict[str, Any]:
-            src_scoped, src_addr, _ = self._resolve_endpoint(
+            src_scoped, src_addr, src_dom = self._resolve_endpoint(
                 tx, address=source, domain=source_domain, scoped_id=source_scoped_id
             )
             if src_addr is None:
@@ -1364,6 +1381,9 @@ class Neo4jReadRepository:
                     "hops": [src_addr],
                     "protocols": [],
                     "length": 0,
+                    "hop_identities": [
+                        {"address": src_addr, "scoped_id": src_scoped, "routing_domain_id": src_dom}
+                    ],
                 }
 
             src_match = "(src:IPAddress {scoped_id: $src_scoped})" if src_scoped else "(src:IPAddress {address: $source})"
@@ -1374,7 +1394,9 @@ class Neo4jReadRepository:
             WHERE length(p) <= $max_hops
             RETURN [n IN nodes(p) | n.address] AS hops,
                    [r IN relationships(p) | r.protocol] AS protocols,
-                   length(p) AS length
+                   length(p) AS length,
+                   [n IN nodes(p) | n.scoped_id] AS hop_scoped_ids,
+                   [n IN nodes(p) | n.routing_domain_id] AS hop_domains
             """
             res = tx.run(
                 cypher,
@@ -1389,13 +1411,21 @@ class Neo4jReadRepository:
             if not record:
                 return {"error": "no_path"}
 
-            return {
+            result = {
                 "source": src_addr,
                 "target": dst_addr,
                 "hops": [str(h) for h in record["hops"]],
                 "protocols": [str(p) for p in record["protocols"]],
                 "length": int(record["length"]),
             }
+            scoped_ids = record.get("hop_scoped_ids")
+            domains = record.get("hop_domains")
+            if scoped_ids is not None and domains is not None:
+                result["hop_identities"] = [
+                    {"address": address, "scoped_id": scoped, "routing_domain_id": domain}
+                    for address, scoped, domain in zip(result["hops"], scoped_ids, domains)
+                ]
+            return result
 
         with self.driver.session() as session:
             return self._execute_read(session, _work)

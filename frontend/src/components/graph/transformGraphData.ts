@@ -48,13 +48,18 @@ export function generateFrontendEdgeId(
   return `edge:${encodeURIComponent(source)}|${encodeURIComponent(target)}|${encodeURIComponent(type)}|${safeProto}`;
 }
 
+/** Node id of the center; address-based only for responses without center_id. */
+export function getCenterNodeId(data: GraphNeighborhoodResponse): string {
+  return data.center_id || `ip:${data.center}`;
+}
+
 /**
  * Transform GraphNeighborhoodResponse into Cytoscape element definitions.
  */
 export function transformGraphToElements(
   data: GraphNeighborhoodResponse
 ): CytoscapeElement[] {
-  const centerId = `ip:${data.center}`;
+  const centerId = getCenterNodeId(data);
   const elements: CytoscapeElement[] = [];
 
   // Add nodes

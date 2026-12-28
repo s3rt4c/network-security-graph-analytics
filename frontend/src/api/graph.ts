@@ -31,12 +31,13 @@ export function getNeighborhood(
   address: string,
   depth: 1 | 2 = 1,
   max_nodes: number = 50,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  domain?: string
 ): Promise<GraphNeighborhoodResponse> {
   return request<GraphNeighborhoodResponse>(
     `/api/v1/graph/neighborhood/${encodeURIComponent(address)}`,
     { signal },
-    { depth, max_nodes }
+    { depth, max_nodes, domain }
   );
 }
 
@@ -44,11 +45,13 @@ export function getShortestPath(
   source: string,
   target: string,
   max_hops: number = 5,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  source_domain?: string,
+  target_domain?: string
 ): Promise<PathResponse> {
   return request<PathResponse>(
     '/api/v1/graph/path',
     { signal },
-    { source, target, max_hops }
+    { source, target, max_hops, source_domain, target_domain }
   );
 }
