@@ -1602,10 +1602,14 @@ _PARITY_EST_OUT = len(_PARITY_SUBMIT) // 2 + 1
         # Authoritative total_tokens: consistent and derivable
         pytest.param(500, 80, None, None, 580, None, 500, 80, False, False, id="total-matches-prompt-comp"),
         pytest.param(500, 100, 40, 60, 600, None, 500, 100, False, False, id="total-matches-all-parts"),
-        pytest.param(500, 80, 40, 60, 600, None, 500, 100, False, False, id="total-matches-prompt-and-safe-parts"),
+        pytest.param(500, 100, 30, 50, 600, None, 500, 100, False, False, id="total-matches-with-parts-below-comp"),
         pytest.param(500, None, 40, 60, 620, None, 500, 120, False, False, id="total-derives-output-consistent-with-parts"),
         pytest.param(None, 100, 40, 60, 600, None, 500, 100, False, False, id="total-derives-input-consistent-with-parts"),
         # Authoritative total_tokens: contradictory or unattributable -> MODEL_BAD_RESPONSE
+        pytest.param(500, 80, 40, 60, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-contradicts-prompt-plus-comp-even-if-parts-match"),
+        pytest.param(500, 10, 0, 100, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-contradicts-prompt-plus-comp-text-100"),
+        pytest.param(500, 100, 60, 60, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="parts-exceed-comp-with-consistent-total"),
+        pytest.param(500, 100, 101, None, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="reasoning-exceeds-comp-with-consistent-total"),
         pytest.param(500, 80, 40, 60, 580, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-contradicts-details-with-comp"),
         pytest.param(500, None, 40, 60, 599, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-below-prompt-plus-details"),
         pytest.param(None, 80, 40, 60, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="comp-below-details-with-total-no-prompt"),
@@ -1687,3 +1691,72 @@ def test_f10_single_point_usage_accounting_parity_scripted_vs_loopback(
     assert lb_res.final_disposition == direct_res.final_disposition
     assert lb_res.brief["run"]["tokens"] == direct_res.brief["run"]["tokens"]
     assert lb_res.brief["run"]["tokens_estimated"] == direct_res.brief["run"]["tokens_estimated"]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "completion", "reasoning", "text_tok", "total", "should_run_tool"),
+    [
+        pytest.param(500, 10, 0, 100, 600, False, id="repro-500-10-total-600-text-100"),
+        pytest.param(500, 100, 60, 60, 600, False, id="parts-exceed-comp-consistent-total"),
+        pytest.param(500, 100, 30, 50, 600, True, id="consistent-total-and-parts-below-comp"),
+    ],
+)
+def test_f10_07_total_with_prompt_and_completion_strict_check_on_tool_turn_both_adapters(
+    prompt: int,
+    completion: int,
+    reasoning: int,
+    text_tok: int,
+    total: int,
+    should_run_tool: bool,
+) -> None:
+    from src.agent.models_mock import ModelResponse
+    from tests.agent_scripts import seed_handle
+
+    usage = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "completion_tokens_details": {
+            "reasoning_tokens": reasoning,
+            "text_tokens": text_tok,
+        },
+    }
+
+    def lb_tool_reply(payload: Dict[str, Any]) -> Dict[str, Any]:
+        return _raw_usage_response(
+            call(DIAGNOSE, event_ref=_seed_handle_from_payload(payload)), usage
+        )
+
+    lb_port = FakePort()
+    with LocalMockModelServer([lb_tool_reply, chat_response(submit())]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        lb_res = run(lb_port, policy="tool-using", model=adapter, allow_loopback_model=True)
+
+    direct_port = FakePort()
+    direct_model = ScriptedModel(
+        [
+            lambda r: ModelResponse(
+                call(DIAGNOSE, event_ref=seed_handle(r)),
+                input_tokens=prompt,
+                output_tokens=completion,
+                reasoning_tokens=reasoning,
+                text_tokens=text_tok,
+                total_tokens=total,
+            ),
+            ModelResponse(submit(), input_tokens=100, output_tokens=40, total_tokens=140),
+        ]
+    )
+    direct_res = run(direct_port, policy="tool-using", model=direct_model)
+
+    for res, port in ((lb_res, lb_port), (direct_res, direct_port)):
+        if should_run_tool:
+            assert res.abort_reason is None
+            assert res.final_disposition == "INVESTIGATE_FURTHER"
+            assert [c[0] for c in port.calls] == ["alert_graph", "diagnose"]
+            assert res.brief["run"]["tool_calls"] == 2
+        else:
+            assert res.abort_reason == "MODEL_BAD_RESPONSE"
+            assert res.final_disposition == "INSUFFICIENT_EVIDENCE"
+            assert [c[0] for c in port.calls] == ["alert_graph"]
+            assert res.brief["run"]["tool_calls"] == 1
+            assert res.brief["run"]["tokens"] == 0

@@ -60,14 +60,16 @@ plus the turn's output reserve) and again after each model response is recorded,
 is parsed, accepted as a submission, executed as a tool call, or repaired. Usage accounting is
 performed in one place at the runtime boundary (`src/agent/runtime.py`); adapters only forward
 validated raw counts (`input_tokens`, `output_tokens`, `reasoning_tokens`, `text_tokens`,
-`total_tokens`). When `total_tokens` is reported it is authoritative: consistent parts are used,
-a single missing prompt or completion count is derived only when exact and consistent with known
-detail parts, and contradictory or unattributable totals abort as `MODEL_BAD_RESPONSE`. When
-`total_tokens` is absent, each known component uses its reported value and unknown components fall
-back to estimates; output is at least the sum of known parts (`text_tokens` + `reasoning_tokens`,
-without double-counting reasoning) and takes the larger of known parts and the fallback estimate
-when completion is missing (or the larger of `output_tokens` and known parts when completion is
-reported). Post-response checks enforce `total_tokens`, `input_context_tokens`, and the adapter's
+`total_tokens`). When `total_tokens` is reported it is authoritative: when `input_tokens` and
+`output_tokens` are both reported, `input_tokens + output_tokens` must equal `total_tokens` and
+reported detail parts (`reasoning_tokens` + `text_tokens`) must not exceed `output_tokens`; when
+one of `input_tokens` or `output_tokens` is missing, it is derived only when exact and consistent
+with known detail parts; contradictory or unattributable totals abort as `MODEL_BAD_RESPONSE`
+before any action is parsed or any tool runs. When `total_tokens` is absent, each known component
+uses its reported value and unknown components fall back to estimates; output is at least the sum
+of known parts (`text_tokens` + `reasoning_tokens`, without double-counting reasoning) and takes
+the larger of known parts and the fallback estimate when completion is missing (or the larger of
+`output_tokens` and known parts when completion is reported). Post-response checks enforce `total_tokens`, `input_context_tokens`, and the adapter's
 declared `context_tokens`, aborting immediately via the safe `INSUFFICIENT_EVIDENCE` path
 (`TOKEN_BUDGET_EXHAUSTED` or `CONTEXT_TOO_SMALL`). After those checks, truncation
 (`finish_reason != "stop"`, `OUTPUT_TRUNCATED`) is checked first, and a reported output bound

@@ -592,10 +592,9 @@ class _Run:
 
         if total_reported:
             if in_reported and out_reported:
-                effective_out = max(used_out, known_out_parts)
-                if used_in + effective_out != used_total:
+                if used_in + used_out != used_total or known_out_parts > used_out:
                     raise ModelError(BAD_RESPONSE)
-                return used_in, effective_out, False, False, effective_out
+                return used_in, used_out, False, False, used_out
             if in_reported:
                 derived_out = used_total - used_in
                 if derived_out < 0 or derived_out < known_out_parts:
