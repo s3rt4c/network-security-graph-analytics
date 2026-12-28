@@ -1292,12 +1292,32 @@ class Neo4jReadRepository:
                                 "observed_window_seconds": rel.get("observed_window_seconds"),
                             })
 
-            # Deterministic node trimming (always retaining center node)
-            sorted_other_nodes = sorted(
-                [n for nid, n in nodes_map.items() if nid != center_id],
-                key=lambda x: (x["type"], x["value"], x["id"]),
+            # Shortest hop distance from the center, ignoring edge direction
+            adjacent: Dict[str, List[str]] = {}
+            for e in candidate_edges:
+                adjacent.setdefault(e["source"], []).append(e["target"])
+                adjacent.setdefault(e["target"], []).append(e["source"])
+            hops = {center_id: 0}
+            frontier = [center_id]
+            while frontier:
+                reached = []
+                for nid in frontier:
+                    for other in adjacent.get(nid, []):
+                        if other in nodes_map and other not in hops:
+                            hops[other] = hops[nid] + 1
+                            reached.append(other)
+                frontier = reached
+
+            def node_key(x):
+                return (x["type"], x["value"], x["id"])
+
+            # Trim nearest first so every retained node keeps a retained route to the center
+            nearest = sorted(
+                (nodes_map[nid] for nid in hops if nid != center_id),
+                key=lambda x: (hops[x["id"]], node_key(x)),
             )
-            retained_nodes = [nodes_map[center_id]] + sorted_other_nodes[: max_nodes - 1]
+            retained_nodes = [nodes_map[center_id]] + sorted(nearest[: max_nodes - 1], key=node_key)
+            omitted_node_count = len(nodes_map) - len(retained_nodes)
             retained_node_ids = {n["id"] for n in retained_nodes}
 
             # Filter edges to only those where both endpoints are in retained nodes
@@ -1338,6 +1358,8 @@ class Neo4jReadRepository:
                 "depth": depth,
                 "nodes": retained_nodes,
                 "edges": sorted_edges,
+                "has_more_nodes": omitted_node_count > 0,
+                "omitted_node_count": omitted_node_count,
             }
 
         with self.driver.session() as session:

@@ -73,6 +73,8 @@ Allows multi-attribute filtering by `source_ip`, `target_ip`, `protocol`, `src_p
 Extracts a bounded subgraph (up to depth 2) around an IP. Relationships preserve composite element IDs (`${flow_key}`) to allow Cytoscape.js to render distinct parallel edges between the same node pair.
 Supports optional `domain` query parameter for multi-domain networks.
 
+`center_id` is the node ID of the center within `nodes`. When `max_nodes` (default `50`, `1..100`) is too small, nodes are kept by shortest hop distance from the center (ties keep the `(type, value, id)` order), so every returned node reaches the center through returned edges and the center is always kept. `has_more_nodes` is then `true` and `omitted_node_count` gives the number of nodes within `depth` hops that were left out; otherwise they are `false` and `0`.
+
 ### 5. `GET /api/v1/graph/path`
 Finds the shortest Layer 3 communication path between `source` and `target`. When operating across multi-tenant or segmented networks, callers can disambiguate endpoints using `source_domain` and `target_domain`.
 
