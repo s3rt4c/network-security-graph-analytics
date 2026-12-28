@@ -71,6 +71,8 @@ alerts, summary = parse_suricata_eve_alert_file(
 | `alert` | *(container)* | Must be a JSON object (`dict`). |
 | `alert.signature_id` | `sid` | Non-negative integer (strict non-bool). |
 
+IPv6 zone identifiers (`%eth0`, `%1`) in `src_ip` or `dest_ip` are not supported: the record is skipped with an `invalid_src_ip` or `invalid_dst_ip` warning, and the zone is never stripped, because that would merge distinct addresses. `suricata_alert_to_payload()` applies the same rule before any write. Existing data is not migrated or cleaned up; whether databases written before this rule contain such values is unknown.
+
 ### Optional EVE Alert Fields (Absent Fields Remain `None`)
 
 | EVE Field | Normalized Field | Semantics & Invalid Handling |

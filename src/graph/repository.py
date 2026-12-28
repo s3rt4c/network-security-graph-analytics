@@ -26,6 +26,7 @@ from src.ingestion.v2_models import (
     alert_definition_id,
     compute_v2_flow_key,
     format_canonical_decimal,
+    parse_v2_endpoint_ip,
     scoped_ip_id,
 )
 
@@ -642,11 +643,11 @@ def zeek_observation_to_payload(obs: ZeekConnectionObservation) -> Dict[str, Any
     raw_src_ip = _validate_required_str(obs.src_ip, "src_ip")
     raw_dst_ip = _validate_required_str(obs.dst_ip, "dst_ip")
     try:
-        src_ip_obj = ipaddress.ip_address(raw_src_ip)
+        src_ip_obj = parse_v2_endpoint_ip(raw_src_ip)
     except ValueError as exc:
         raise ValueError(f"Invalid src_ip '{raw_src_ip}': {exc}") from exc
     try:
-        dst_ip_obj = ipaddress.ip_address(raw_dst_ip)
+        dst_ip_obj = parse_v2_endpoint_ip(raw_dst_ip)
     except ValueError as exc:
         raise ValueError(f"Invalid dst_ip '{raw_dst_ip}': {exc}") from exc
 
@@ -771,12 +772,12 @@ def suricata_alert_to_payload(obs: SuricataAlertObservation) -> Dict[str, Any]:
     raw_dst_ip = _validate_required_str(obs.dst_ip, "dst_ip", model_name="SuricataAlertObservation")
 
     try:
-        src_ip_obj = ipaddress.ip_address(raw_src_ip)
+        src_ip_obj = parse_v2_endpoint_ip(raw_src_ip)
     except ValueError as exc:
         raise ValueError(f"Invalid src_ip '{raw_src_ip}': {exc}") from exc
 
     try:
-        dst_ip_obj = ipaddress.ip_address(raw_dst_ip)
+        dst_ip_obj = parse_v2_endpoint_ip(raw_dst_ip)
     except ValueError as exc:
         raise ValueError(f"Invalid dst_ip '{raw_dst_ip}': {exc}") from exc
 
