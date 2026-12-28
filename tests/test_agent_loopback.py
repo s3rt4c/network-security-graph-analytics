@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pytest
 
@@ -918,3 +918,144 @@ def test_r2_01_single_line_header_trickle_aborts_within_total_deadline() -> None
         elapsed = time.monotonic() - t0
         assert exc.value.code == TIMEOUT
         assert elapsed < 0.5
+
+
+# -- 7. F10 post-response token budget enforcement over loopback -------------
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="loopback-exact-total-accepted"),
+        pytest.param(1, "TOKEN_BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE", id="loopback-one-over-total-aborted"),
+    ],
+)
+def test_f10_loopback_final_submit_total_token_budget_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    resp = chat_response(submit(), prompt_tokens=7_900, completion_tokens=100 + over_by)
+    with LocalMockModelServer([resp]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=8_000),
+        )
+        assert result.abort_reason == expected_abort
+        assert result.final_disposition == expected_final
+        assert result.brief["run"]["tokens"] == 8_000 + over_by
+        assert result.brief["run"]["tokens_estimated"] is False
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == 7_900
+        assert model_event["output_tokens"] == 100 + over_by
+        assert model_event["input_tokens_estimated"] is False
+        assert model_event["output_tokens_estimated"] is False
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="loopback-reasoning-exact-accepted"),
+        pytest.param(1, "TOKEN_BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE", id="loopback-reasoning-one-over-aborted"),
+    ],
+)
+def test_f10_loopback_reasoning_tokens_total_budget_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    resp = chat_response(
+        submit(), prompt_tokens=7_000, completion_tokens=40, reasoning_tokens=1_000 + over_by
+    )
+    with LocalMockModelServer([resp]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=8_000),
+        )
+        assert result.abort_reason == expected_abort
+        assert result.final_disposition == expected_final
+        assert result.brief["run"]["tokens"] == 8_000 + over_by
+        assert result.brief["run"]["tokens_estimated"] is False
+
+
+def test_f10_loopback_tool_turn_over_total_budget_aborts_before_executing_tool() -> None:
+    def tool_reply(payload: Dict[str, Any]) -> Dict[str, Any]:
+        return chat_response(
+            call(DIAGNOSE, event_ref=_seed_handle_from_payload(payload)),
+            prompt_tokens=15_500,
+            completion_tokens=501,
+        )
+
+    port = FakePort()
+    with LocalMockModelServer([tool_reply, submit()]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port, context_tokens=32_000))
+        result = run(
+            port,
+            policy="tool-using",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=16_000, input_context_tokens=20_000),
+        )
+        assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+        assert [c[0] for c in port.calls] == ["alert_graph"]
+        assert result.brief["run"]["tool_calls"] == 1
+        assert result.brief["run"]["tokens"] == 16_001
+        assert len(srv.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="loopback-input-limit-exact"),
+        pytest.param(1, "CONTEXT_TOO_SMALL", "INSUFFICIENT_EVIDENCE", id="loopback-input-limit-one-over"),
+    ],
+)
+def test_f10_loopback_reported_input_context_limit_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    resp = chat_response(submit(), prompt_tokens=4_000 + over_by, completion_tokens=100)
+    with LocalMockModelServer([resp]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(input_context_tokens=4_000, total_tokens=200_000),
+        )
+        assert result.abort_reason == expected_abort
+        assert result.final_disposition == expected_final
+        assert result.brief["run"]["tokens"] == 4_100 + over_by
+        assert result.brief["run"]["tokens_estimated"] is False
+
+
+def test_f10_loopback_missing_usage_estimated_over_total_budget_aborts() -> None:
+    reply_text = submit(narrative="n" * 300)
+    est_out = len(reply_text) // 2 + 1
+    assert est_out > 128
+    with LocalMockModelServer(
+        [chat_response(reply_text, include_usage=False)],
+        tokenize_handler=lambda _: (200, {"count": 1_000}),
+    ) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port, tokenize_path="/tokenize"))
+        result = run(
+            FakePort(),
+            policy="one-shot",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=1_000 + est_out - 1, submit_output_tokens=128),
+        )
+        assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+        assert result.brief["run"]["tokens"] == 1_000 + est_out
+        assert result.brief["run"]["tokens_estimated"] is True
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == 1_000
+        assert model_event["output_tokens"] == est_out
+        assert model_event["input_tokens_estimated"] is True
+        assert model_event["output_tokens_estimated"] is True

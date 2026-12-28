@@ -647,13 +647,22 @@ class _Run:
             reply_sha256=None if text is None else self._digest(text),
             input_tokens=used_in_final,
             output_tokens=used_out_final,
+            input_tokens_estimated=not in_reported,
+            output_tokens_estimated=not out_reported,
         )
+        if self.tokens > budgets.total_tokens:
+            raise _Abort("TOKEN_BUDGET_EXHAUSTED")
+        if (
+            used_in_final > budgets.input_context_tokens
+            or used_in_final + used_out_final > info.context_tokens
+        ):
+            raise _Abort("CONTEXT_TOO_SMALL")
         try:
+            if used_out_final > output_limit:
+                raise InvalidOutput("OUTPUT_TOO_LARGE")
             if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
-            if out_reported and used_out > output_limit:
-                raise InvalidOutput("OUTPUT_TOO_LARGE")
             action = parse_action(raw_text)
         except InvalidOutput as invalid:
             return self._invalid(invalid.code)

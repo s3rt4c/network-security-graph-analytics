@@ -55,6 +55,18 @@ Budgets cover tool calls, model turns, tokens, context size and wall-clock time,
 reserved for submitting. A page that is too large may be retried smaller, at most twice per run,
 without being charged; only the page size may differ.
 
+Token and context limits are checked before each model call (from counted or estimated input tokens
+plus the turn's output reserve) and again after each model response is recorded, before the reply
+is parsed, accepted as a submission, executed as a tool call, or repaired. Post-response checks
+enforce `total_tokens`, `input_context_tokens`, the adapter's declared `context_tokens`, and the
+turn output limit using reported usage when present or the existing fallback estimate otherwise.
+A post-response check cannot undo tokens already consumed by the model server, and runs with
+missing usage rely on estimates; a `total_tokens` or context breach aborts immediately via the safe
+`INSUFFICIENT_EVIDENCE` path (`TOKEN_BUDGET_EXHAUSTED` or `CONTEXT_TOO_SMALL`), an output-limit
+breach rejects the reply for repair (`OUTPUT_TOO_LARGE`, aborting to `INSUFFICIENT_EVIDENCE` once
+repairs are exhausted), and the trace and brief keep the recorded totals and per-field
+reported/estimated flags.
+
 Every policy reads under the same limits: 10 correlations, 10 alert links, 20 host flows and a
 300-second half-width around a returned record. A model that asks for more, or for an absolute time
 window, is refused before any query.

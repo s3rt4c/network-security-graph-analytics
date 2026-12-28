@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+from typing import Optional
+
 import pytest
 
 from src.agent.brief import build_brief, narrative_warnings
@@ -1109,3 +1111,299 @@ def test_m5a_r2_invalid_output_preserves_valid_input_in_trace_and_budget() -> No
     assert model_event["input_tokens"] == 500
     assert model_event["output_tokens"] == expected_out
     assert result.brief["run"]["tokens"] == 500 + expected_out
+
+
+# -- F10: Post-response token budget and context limit enforcement -----------
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="exact-total-accepted"),
+        pytest.param(1, "TOKEN_BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE", id="one-over-total-aborted"),
+    ],
+)
+def test_f10_final_submit_total_token_budget_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    budgets = Budgets(total_tokens=6_000)
+    model = ScriptedModel([ModelResponse(submit(), input_tokens=5_900, output_tokens=100 + over_by)])
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == expected_final
+    assert result.brief["run"]["tokens"] == 6_000 + over_by
+    assert result.brief["run"]["tokens_estimated"] is False
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == 5_900
+    assert model_event["output_tokens"] == 100 + over_by
+    assert model_event["input_tokens_estimated"] is False
+    assert model_event["output_tokens_estimated"] is False
+    if over_by:
+        assert result.brief["proposed_disposition"] is None
+        assert result.brief["gate_reasons"] == ["RUN_ABORTED"]
+
+
+def test_f10_tool_turn_over_total_budget_aborts_before_executing_tool() -> None:
+    budgets = Budgets(total_tokens=12_000)
+
+    # Exactly at total limit on tool turn: tool call executes, then next turn aborts pre-call.
+    port_exact = FakePort()
+    model_exact = ScriptedModel(
+        [
+            lambda r: ModelResponse(diagnose(r), input_tokens=11_500, output_tokens=500),
+            submit(),
+        ]
+    )
+    res_exact = run(port_exact, model=model_exact, policy="tool-using", budgets=budgets)
+    assert [c[0] for c in port_exact.calls] == ["alert_graph", "diagnose"]
+    assert res_exact.brief["run"]["tool_calls"] == 2
+    assert res_exact.brief["run"]["tokens"] == 12_000
+    assert len(model_exact.requests) == 1
+    assert res_exact.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+
+    # One token over total limit on tool turn: refused before parsing/executing the tool.
+    port_over = FakePort()
+    model_over = ScriptedModel(
+        [
+            lambda r: ModelResponse(diagnose(r), input_tokens=11_500, output_tokens=501),
+            submit(),
+        ]
+    )
+    res_over = run(port_over, model=model_over, policy="tool-using", budgets=budgets)
+    assert [c[0] for c in port_over.calls] == ["alert_graph"]
+    assert res_over.brief["run"]["tool_calls"] == 1
+    assert res_over.brief["run"]["tokens"] == 12_001
+    assert res_over.brief["run"]["tokens_estimated"] is False
+    assert res_over.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+    assert res_over.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="multi-turn-exact-accepted"),
+        pytest.param(1, "TOKEN_BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE", id="multi-turn-one-over-aborted"),
+    ],
+)
+def test_f10_multi_turn_tool_then_submit_total_budget_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    budgets = Budgets(total_tokens=12_000)
+    model = ScriptedModel(
+        [
+            lambda r: ModelResponse(diagnose(r), input_tokens=4_500, output_tokens=500),
+            ModelResponse(submit(), input_tokens=6_900, output_tokens=100 + over_by),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="tool-using", budgets=budgets)
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == expected_final
+    assert result.brief["run"]["tokens"] == 12_000 + over_by
+    assert result.brief["run"]["tokens_estimated"] is False
+    assert result.brief["run"]["model_turns"] == 2
+
+
+def test_f10_invalid_reply_over_total_budget_aborts_before_repair() -> None:
+    budgets = Budgets(total_tokens=6_000)
+    model = ScriptedModel([ModelResponse("not json", input_tokens=5_900, output_tokens=101), submit()])
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert result.brief["run"]["repairs"] == 0
+    assert result.brief["run"]["model_turns"] == 1
+    assert result.brief["run"]["tokens"] == 6_001
+    assert not any(e.get("event") == "invalid" for e in result.trace)
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="repair-exact-accepted"),
+        pytest.param(1, "TOKEN_BUDGET_EXHAUSTED", "INSUFFICIENT_EVIDENCE", id="repair-one-over-aborted"),
+    ],
+)
+def test_f10_repair_turn_total_token_budget_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    budgets = Budgets(total_tokens=6_500)
+    model = ScriptedModel(
+        [
+            ModelResponse("not json", input_tokens=200, output_tokens=50),
+            ModelResponse(submit(), input_tokens=6_150, output_tokens=100 + over_by),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == expected_final
+    assert result.brief["run"]["repairs"] == 1
+    assert result.brief["run"]["model_turns"] == 2
+    assert result.brief["run"]["tokens"] == 6_500 + over_by
+    assert result.brief["run"]["tokens_estimated"] is False
+
+
+def test_f10_missing_usage_estimated_total_over_budget_aborts_and_marks_estimated() -> None:
+    probe = ScriptedModel([submit()])
+    run(FakePort(), model=probe, policy="one-shot")
+    estimate = (len(SYSTEM_PROMPT) + len(probe.requests[0].user)) // 4 + 1
+
+    reply_text = submit(narrative="n" * 400)
+    est_out = len(reply_text) // 4 + 1
+    assert est_out > 100
+    budgets = Budgets(total_tokens=estimate + est_out - 1, submit_output_tokens=64)
+    # Missing usage: valid submit whose estimated output pushes total 1 token over budget.
+    model = ScriptedModel([ModelResponse(reply_text, input_tokens=None, output_tokens=None)])
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert result.brief["run"]["tokens"] == estimate + est_out
+    assert result.brief["run"]["tokens_estimated"] is True
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == estimate
+    assert model_event["output_tokens"] == est_out
+    assert model_event["input_tokens_estimated"] is True
+    assert model_event["output_tokens_estimated"] is True
+
+
+@pytest.mark.parametrize("over_by", [0, 1])
+def test_f10_partial_usage_separates_reported_and_estimated_on_budget_boundary(over_by: int) -> None:
+    reply_text = submit()
+    est_out = len(reply_text) // 4 + 1
+    budgets = Budgets(total_tokens=6_000)
+    reported_in = 6_000 - est_out + over_by
+    model = ScriptedModel([ModelResponse(reply_text, input_tokens=reported_in, output_tokens=None)])
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == ("TOKEN_BUDGET_EXHAUSTED" if over_by else None)
+    assert result.final_disposition == ("INSUFFICIENT_EVIDENCE" if over_by else "INVESTIGATE_FURTHER")
+    assert result.brief["run"]["tokens"] == 6_000 + over_by
+    assert result.brief["run"]["tokens_estimated"] is True
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == reported_in
+    assert model_event["output_tokens"] == est_out
+    assert model_event["input_tokens_estimated"] is False
+    assert model_event["output_tokens_estimated"] is True
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="exact-input-limit-accepted"),
+        pytest.param(1, "CONTEXT_TOO_SMALL", "INSUFFICIENT_EVIDENCE", id="one-over-input-limit-aborted"),
+    ],
+)
+def test_f10_reported_input_context_limit_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    budgets = Budgets(input_context_tokens=2_000, total_tokens=200_000)
+    model = ScriptedModel([ModelResponse(submit(), input_tokens=2_000 + over_by, output_tokens=50)])
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == expected_final
+    assert result.brief["run"]["tokens"] == 2_050 + over_by
+    assert result.brief["run"]["tokens_estimated"] is False
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == 2_000 + over_by
+    assert model_event["input_tokens_estimated"] is False
+
+
+def test_f10_tool_turn_over_input_context_limit_aborts_before_executing_tool() -> None:
+    port = FakePort()
+    budgets = Budgets(input_context_tokens=2_000, total_tokens=200_000)
+    model = ScriptedModel(
+        [lambda r: ModelResponse(diagnose(r), input_tokens=2_001, output_tokens=50), submit()]
+    )
+    result = run(port, model=model, policy="tool-using", budgets=budgets)
+    assert result.abort_reason == "CONTEXT_TOO_SMALL"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert [c[0] for c in port.calls] == ["alert_graph"]
+    assert result.brief["run"]["tool_calls"] == 1
+    assert result.brief["run"]["tokens"] == 2_051
+
+
+@pytest.mark.parametrize(
+    ("over_by", "expected_abort", "expected_final"),
+    [
+        pytest.param(0, None, "INVESTIGATE_FURTHER", id="exact-model-context-accepted"),
+        pytest.param(1, "CONTEXT_TOO_SMALL", "INSUFFICIENT_EVIDENCE", id="one-over-model-context-aborted"),
+    ],
+)
+def test_f10_reported_turn_usage_against_model_context_tokens_boundary(
+    over_by: int, expected_abort: Optional[str], expected_final: str
+) -> None:
+    budgets = Budgets(input_context_tokens=12_000, total_tokens=200_000)
+    model = ScriptedModel(
+        [ModelResponse(submit(), input_tokens=5_900, output_tokens=100 + over_by)],
+        context_tokens=6_000,
+    )
+    result = run(FakePort(), model=model, policy="one-shot", budgets=budgets)
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == expected_final
+    assert result.brief["run"]["tokens"] == 6_000 + over_by
+    assert result.brief["run"]["tokens_estimated"] is False
+
+
+def test_f10_output_limit_exact_vs_one_over_for_tool_submit_and_estimated() -> None:
+    # Tool turn: exact 1024 accepted, 1025 refused before tool call.
+    port_ok = FakePort()
+    res_ok = run(
+        port_ok,
+        model=ScriptedModel(
+            [lambda r: ModelResponse(diagnose(r), input_tokens=100, output_tokens=1024), submit()]
+        ),
+        policy="tool-using",
+    )
+    assert res_ok.abort_reason is None
+    assert [c[0] for c in port_ok.calls] == ["alert_graph", "diagnose"]
+
+    port_bad = FakePort()
+    res_bad = run(
+        port_bad,
+        model=ScriptedModel(
+            [lambda r: ModelResponse(diagnose(r), input_tokens=100, output_tokens=1025)] * 3
+        ),
+        policy="tool-using",
+    )
+    assert res_bad.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert res_bad.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert [c[0] for c in port_bad.calls] == ["alert_graph"]
+
+    # Submit turn: exact 4096 accepted, 4097 refused.
+    res_sub_ok = run(
+        FakePort(),
+        model=ScriptedModel([ModelResponse(submit(), input_tokens=100, output_tokens=4096)]),
+        policy="one-shot",
+    )
+    assert res_sub_ok.abort_reason is None
+    res_sub_bad = run(
+        FakePort(),
+        model=ScriptedModel([ModelResponse(submit(), input_tokens=100, output_tokens=4097)] * 3),
+        policy="one-shot",
+    )
+    assert res_sub_bad.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert res_sub_bad.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+    # Missing output usage: estimated output tokens checked against output_limit.
+    base = submit()
+    exact_text = base + " " * (63 * 4 + 3 - len(base))  # 255 chars -> 255 // 4 + 1 == 64
+    over_text = base + " " * (64 * 4 - len(base))  # 256 chars -> 256 // 4 + 1 == 65
+    assert len(exact_text) // 4 + 1 == 64
+    assert len(over_text) // 4 + 1 == 65
+    small_out = Budgets(submit_output_tokens=64)
+    res_est_ok = run(
+        FakePort(),
+        model=ScriptedModel([ModelResponse(exact_text, input_tokens=100, output_tokens=None)]),
+        policy="one-shot",
+        budgets=small_out,
+    )
+    assert res_est_ok.abort_reason is None
+    assert res_est_ok.brief["run"]["tokens_estimated"] is True
+
+    res_est_bad = run(
+        FakePort(),
+        model=ScriptedModel([ModelResponse(over_text, input_tokens=100, output_tokens=None)] * 3),
+        policy="one-shot",
+        budgets=small_out,
+    )
+    assert res_est_bad.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert res_est_bad.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert res_est_bad.brief["run"]["tokens_estimated"] is True
+    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TOO_LARGE" for e in res_est_bad.trace)
