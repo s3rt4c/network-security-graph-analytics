@@ -6,7 +6,7 @@ Processes network traffic data (tshark TSV export) and IDS/Snort alert data
 scoped graph schema (RoutingDomain, IPAddress, Layer2Identifier, AlertFact).
 
 Originally developed during a cybersecurity internship (September 2024).
-Modernized with a pandas-based ingestion pipeline, batched UNWIND persistence,
+Modernized with a standard-library (`csv`, `json`) ingestion pipeline, batched UNWIND persistence,
 scoped IP identity support, and idempotent graph schema management.
 
 SECURITY NOTE:
