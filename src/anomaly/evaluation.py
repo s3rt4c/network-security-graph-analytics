@@ -25,6 +25,7 @@ from decimal import Decimal
 from enum import Enum
 import json
 import math
+import re
 import time
 import tracemalloc
 from types import MappingProxyType
@@ -1315,6 +1316,90 @@ class CaptureEvaluationReport:
         }
 
 
+_CANONICAL_OBSERVATION_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_REDACTED_OBSERVATION_ID_PLACEHOLDER = "<redacted>"
+_MAX_DUPLICATE_OBSERVATION_ID_SAMPLE = 5
+_MAX_DUPLICATE_ERROR_MESSAGE_CHARS = 560
+
+
+def _format_safe_observation_id(value: Any) -> str:
+    """Print canonical 64-hex SHA-256 observation IDs verbatim; redact all other values."""
+    if type(value) is str and _CANONICAL_OBSERVATION_ID_RE.fullmatch(value):
+        return f"'{value}'"
+    return _REDACTED_OBSERVATION_ID_PLACEHOLDER
+
+
+def _format_duplicate_observation_id_error(
+    *,
+    duplicate_ids: Set[Any],
+    duplicate_occurrences: int,
+    scope: str,
+    item_noun: str,
+    max_sample: int = _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE,
+) -> str:
+    """Build a bounded, redacted error message for repeated observation IDs."""
+    distinct_duplicates = len(duplicate_ids)
+    effective_max_sample = (
+        max(1, min(max_sample, _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE))
+        if isinstance(max_sample, int) and not isinstance(max_sample, bool)
+        else _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE
+    )
+    sample = sorted(_format_safe_observation_id(oid) for oid in duplicate_ids)[:effective_max_sample]
+    sample_items = ", ".join(sample)
+    if distinct_duplicates > len(sample):
+        sample_str = f"[{sample_items}, ... (+{distinct_duplicates - len(sample)} more)]"
+    else:
+        sample_str = f"[{sample_items}]"
+    message = (
+        f"Duplicate observation_id detected in {scope}: "
+        f"{duplicate_occurrences} duplicate {item_noun}(s) across "
+        f"{distinct_duplicates} unique observation_id(s) (sample: {sample_str})"
+    )
+    if len(message) > _MAX_DUPLICATE_ERROR_MESSAGE_CHARS:
+        return message[: _MAX_DUPLICATE_ERROR_MESSAGE_CHARS - 3] + "..."
+    return message
+
+
+def _validate_unique_observation_ids(
+    observation_ids: Iterable[Any],
+    *,
+    scope: str,
+    item_noun: str,
+    max_sample: int = _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE,
+) -> None:
+    """Fail closed on unhashable or repeated ``observation_id`` values within one capture.
+
+    Uses ordinary Python ``set`` membership so uniqueness matches dictionary key equality.
+    """
+    seen: Set[Any] = set()
+    duplicate_ids: Set[Any] = set()
+    duplicate_occurrences = 0
+
+    for oid in observation_ids:
+        try:
+            is_seen = oid in seen
+        except TypeError:
+            raise ValueError(
+                f"Unhashable observation_id detected in {scope}: {_REDACTED_OBSERVATION_ID_PLACEHOLDER}"
+            ) from None
+        if is_seen:
+            duplicate_occurrences += 1
+            duplicate_ids.add(oid)
+        else:
+            seen.add(oid)
+
+    if duplicate_occurrences > 0:
+        raise ValueError(
+            _format_duplicate_observation_id_error(
+                duplicate_ids=duplicate_ids,
+                duplicate_occurrences=duplicate_occurrences,
+                scope=scope,
+                item_noun=item_noun,
+                max_sample=max_sample,
+            )
+        )
+
+
 def evaluate_capture(
     observations: Iterable[ZeekConnectionObservation],
     ground_truth: Mapping[str, GroundTruthRecord],
@@ -1334,6 +1419,8 @@ def evaluate_capture(
     """Run strictly prequential detectors + causal baselines and evaluate one capture honestly.
 
     Guarantees:
+    - Rejects duplicate accepted ``observation_id`` values before split planning, modelling,
+      or scoring so neither ground-truth mappings nor split assignments are silently overwritten.
     - Detectors NEVER see ground-truth labels.
     - Thresholds are selected strictly on ``validation`` (bounded by ``max_validation_fpr``
       when set, default ``0.01``) and applied unchanged to ``test`` (and ``benign_tail`` if present).
@@ -1351,6 +1438,11 @@ def evaluate_capture(
 
     adapter = OfflineReplayAdapter(policy=cfg.timestamp_policy, max_events=max_events)
     events, quality = adapter.adapt(observations)
+    _validate_unique_observation_ids(
+        (ev.observation_id for ev in events),
+        scope="accepted capture events",
+        item_noun="event",
+    )
     missing_ts_or_end = (
         quality.excluded_missing_start_ts
         + quality.excluded_missing_end_ts
