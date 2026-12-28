@@ -10,6 +10,7 @@ from dataclasses import replace
 from decimal import Decimal
 from enum import Enum
 import json
+import math
 import re
 import tracemalloc
 from types import SimpleNamespace
@@ -1556,6 +1557,9 @@ def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_uniq
         "ground_truth_raw_label",
         "ground_truth_detailed_label",
         "split_name",
+        "evaluation_prediction",
+        "evaluation_threshold",
+        "evaluation_outcome",
     ]
     canon_hex_re = re.compile(r"\A[0-9a-f]{64}\Z")
     fx_obs, fx_gt = build_deterministic_pilot_fixtures()
@@ -1823,9 +1827,9 @@ def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_uniq
                     assert esm[esm_float] == pytest.approx(exp["eligible_subset_metrics"][esm_float], rel=1e-12, abs=1e-12)
 
             # Verify sample findings & exact supporting_observation_ids integrity
-            for bucket_name, exp_subjects, exp_sup_counts in (
-                ("top_false_positives", exp["fp_subjects"], exp["fp_sup_counts"]),
-                ("sample_true_positives", exp["tp_subjects"], exp["tp_sup_counts"]),
+            for bucket_name, expected_outcome, exp_subjects, exp_sup_counts in (
+                ("top_false_positives", "FP", exp["fp_subjects"], exp["fp_sup_counts"]),
+                ("sample_true_positives", "TP", exp["tp_subjects"], exp["tp_sup_counts"]),
             ):
                 items = m[bucket_name]
                 assert [item["finding"]["subject_id"] for item in items] == exp_subjects
@@ -1833,6 +1837,9 @@ def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_uniq
                 for item, expected_sup_n in zip(items, exp_sup_counts):
                     assert list(item.keys()) == expected_sample_item_keys
                     assert item["split_name"] == "test"
+                    assert item["evaluation_prediction"] is True
+                    assert item["evaluation_threshold"] == m["threshold_used"]
+                    assert item["evaluation_outcome"] == expected_outcome
                     finding = item["finding"]
                     assert canon_hex_re.fullmatch(finding["finding_id"])
                     sup_ids = finding["supporting_observation_ids"]
@@ -2314,3 +2321,420 @@ def test_unhashable_observation_id_rejected_immediately_with_value_error_on_both
     assert "<redacted:" not in msg_gate
     for forbidden in ("Malicious", "secret-event"):
         assert forbidden not in msg_gate
+
+
+# ---------------------------------------------------------------------------
+# 11. F09 — Calibrated Evaluation Decision Fields on TP / FP Examples
+# ---------------------------------------------------------------------------
+
+_SERIALIZED_GATED_REASON_CODES = frozenset(
+    {
+        AnomalyReasonCode.COLD_START_GLOBAL_HISTORY.value,
+        AnomalyReasonCode.COLD_START_SOURCE_HISTORY.value,
+        AnomalyReasonCode.COLD_START_NODE_WINDOW_HISTORY.value,
+        AnomalyReasonCode.INSUFFICIENT_SOURCE_SUPPORT.value,
+        AnomalyReasonCode.INSUFFICIENT_DISTINCT_DESTINATIONS.value,
+        AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1.value,
+        AnomalyReasonCode.SEEN_DIRECTED_EDGE.value,
+        AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR.value,
+        AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED.value,
+    }
+)
+
+
+def _rederive_example_prediction(example: Dict[str, object]) -> bool:
+    """Re-derive the evaluation positive decision purely from one serialized example."""
+    finding = example["finding"]
+    assert isinstance(finding, dict)
+    hr = finding["historical_reference"]
+    assert isinstance(hr, dict)
+    is_gated = (
+        finding["reason_code"] in _SERIALIZED_GATED_REASON_CODES
+        or bool(hr.get("below_min_delta_floor", False))
+        or bool(hr.get("scope_suppressed", False))
+    )
+    if is_gated:
+        return False
+    score = finding["anomaly_score"]
+    threshold = example["evaluation_threshold"]
+    assert isinstance(score, float) and isinstance(threshold, float)
+    return score >= threshold
+
+
+def test_f09_calibrated_threshold_below_detector_and_exact_boundary_preserves_inner_finding():
+    """F09: calibrated threshold below detector config and score == threshold emit evaluation decision fields without rewriting finding."""
+    base_finding = AnomalyFinding(
+        detector_id=RareConnectionDetector.DETECTOR_ID,
+        subject_type="DIRECTED_EDGE",
+        subject_id="dom#10.70.0.1->dom#10.70.1.1",
+        routing_domain_id="dom",
+        sensor_id="s1",
+        window_start=Decimal("300"),
+        window_end=Decimal("600"),
+        observed_value=0.15,
+        historical_reference={
+            "global_prior_events": 100,
+            "src_prior_events": 40,
+            "edge_prior_count": 5,
+            "distinct_dst_count": 4,
+            "surprisal_threshold": 3.0,
+        },
+        anomaly_score=2.8,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.COMMON_DIRECTED_EDGE,
+        supporting_observation_ids=("obs-tp-above",),
+        total_supporting_observations=1,
+        data_quality_limitations=(),
+        config_fingerprint="0" * 64,
+    )
+    tp_at_boundary = replace(
+        base_finding,
+        subject_id="dom#10.70.0.1->dom#10.70.1.2",
+        anomaly_score=2.5,
+        supporting_observation_ids=("obs-tp-exact",),
+    )
+    fp_at_boundary = replace(
+        base_finding,
+        subject_id="dom#10.70.0.1->dom#10.70.1.3",
+        anomaly_score=2.5,
+        supporting_observation_ids=("obs-fp-exact",),
+    )
+    below_thresh = math.nextafter(2.5, -math.inf)
+    fn_just_below = replace(
+        base_finding,
+        subject_id="dom#10.70.0.1->dom#10.70.1.4",
+        anomaly_score=below_thresh,
+        supporting_observation_ids=("obs-fn-below",),
+    )
+    tn_just_below = replace(
+        base_finding,
+        subject_id="dom#10.70.0.1->dom#10.70.1.5",
+        anomaly_score=below_thresh,
+        supporting_observation_ids=("obs-tn-below",),
+    )
+
+    metrics = _score_finding_split(
+        detector_id=RareConnectionDetector.DETECTOR_ID,
+        evaluation_unit=EvaluationUnit.FLOW_EDGE,
+        split_name="test",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        findings_with_labels=[
+            (base_finding, "MALICIOUS", "Malicious", "CalibratedTP"),
+            (tp_at_boundary, "MALICIOUS", "Malicious", "ExactBoundaryTP"),
+            (fp_at_boundary, "BENIGN", "Benign", "ExactBoundaryFP"),
+            (fn_just_below, "MALICIOUS", "Malicious", "BelowThreshFN"),
+            (tn_just_below, "BENIGN", "Benign", "BelowThreshTN"),
+        ],
+        threshold=2.5,
+        threshold_selection_status="SELECTED_ON_VALIDATION",
+        threshold_selection_detail={"default_threshold": 3.0, "selected_threshold": 2.5},
+        missing_timestamp_or_end_count=0,
+    )
+
+    assert (metrics.tp, metrics.fp, metrics.tn, metrics.fn) == (2, 1, 1, 1)
+    assert metrics.threshold_used == 2.5
+
+    payload = json.loads(json.dumps(metrics.to_dict(), allow_nan=False))
+    assert payload["threshold_used"] == 2.5
+    assert len(payload["sample_true_positives"]) == 2
+    assert len(payload["top_false_positives"]) == 1
+
+    # Verify TP ordering (2.8 before 2.5) and untouched inner findings
+    tp_0, tp_1 = payload["sample_true_positives"]
+    assert tp_0["finding"] == base_finding.to_dict()
+    assert tp_1["finding"] == tp_at_boundary.to_dict()
+    assert tp_0["finding"]["finding_id"] == base_finding.finding_id
+    assert tp_1["finding"]["finding_id"] == tp_at_boundary.finding_id
+    for tp_ex in (tp_0, tp_1):
+        assert tp_ex["finding"]["is_anomalous"] is False
+        assert tp_ex["finding"]["reason_code"] == AnomalyReasonCode.COMMON_DIRECTED_EDGE.value
+        assert tp_ex["split_name"] == "test"
+        assert tp_ex["evaluation_prediction"] is True
+        assert tp_ex["evaluation_threshold"] == payload["threshold_used"] == 2.5
+        assert tp_ex["evaluation_outcome"] == "TP"
+        assert _rederive_example_prediction(tp_ex) is True
+    assert tp_1["finding"]["anomaly_score"] == tp_1["evaluation_threshold"] == 2.5
+
+    # Verify exact-threshold FP example
+    fp_0 = payload["top_false_positives"][0]
+    assert fp_0["finding"] == fp_at_boundary.to_dict()
+    assert fp_0["finding"]["finding_id"] == fp_at_boundary.finding_id
+    assert fp_0["finding"]["is_anomalous"] is False
+    assert fp_0["finding"]["reason_code"] == AnomalyReasonCode.COMMON_DIRECTED_EDGE.value
+    assert fp_0["finding"]["anomaly_score"] == fp_0["evaluation_threshold"] == 2.5
+    assert fp_0["split_name"] == "test"
+    assert fp_0["evaluation_prediction"] is True
+    assert fp_0["evaluation_threshold"] == payload["threshold_used"] == 2.5
+    assert fp_0["evaluation_outcome"] == "FP"
+    assert _rederive_example_prediction(fp_0) is True
+
+
+def test_f09_gated_findings_never_appear_as_positive_examples():
+    """F09: every structurally gated finding is excluded from TP/FP examples even when score >> threshold."""
+    base = AnomalyFinding(
+        detector_id=NodeDegreeAnomalyDetector.DETECTOR_ID,
+        subject_type="NODE_OUTBOUND_DEGREE",
+        subject_id="dom#10.71.0.1",
+        routing_domain_id="dom",
+        sensor_id="s1",
+        window_start=Decimal("300"),
+        window_end=Decimal("600"),
+        observed_value=1.0,
+        historical_reference={"direction": "OUTBOUND"},
+        anomaly_score=99.0,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.DEGREE_WITHIN_BASELINE,
+        supporting_observation_ids=("obs-base",),
+        total_supporting_observations=1,
+        data_quality_limitations=(),
+        config_fingerprint="0" * 64,
+    )
+    gated_specs = [
+        ("cold_global", AnomalyReasonCode.COLD_START_GLOBAL_HISTORY, {"direction": "OUTBOUND"}),
+        ("cold_src", AnomalyReasonCode.COLD_START_SOURCE_HISTORY, {"direction": "OUTBOUND"}),
+        ("cold_node", AnomalyReasonCode.COLD_START_NODE_WINDOW_HISTORY, {"direction": "OUTBOUND"}),
+        ("insuff_src", AnomalyReasonCode.INSUFFICIENT_SOURCE_SUPPORT, {"direction": "OUTBOUND"}),
+        ("insuff_dst", AnomalyReasonCode.INSUFFICIENT_DISTINCT_DESTINATIONS, {"direction": "OUTBOUND"}),
+        ("d2_def", AnomalyReasonCode.UNSEEN_EDGE_DEFERRED_TO_D1, {"direction": "OUTBOUND"}),
+        ("d1_seen", AnomalyReasonCode.SEEN_DIRECTED_EDGE, {"direction": "OUTBOUND"}),
+        ("min_delta_code", AnomalyReasonCode.DEGREE_BELOW_MIN_DELTA_FLOOR, {"direction": "OUTBOUND"}),
+        ("scope_code", AnomalyReasonCode.NON_UNICAST_SCOPE_SUPPRESSED, {"direction": "OUTBOUND"}),
+        ("min_delta_flag", AnomalyReasonCode.DEGREE_WITHIN_BASELINE, {"direction": "OUTBOUND", "below_min_delta_floor": True}),
+        ("scope_flag", AnomalyReasonCode.DEGREE_WITHIN_BASELINE, {"direction": "OUTBOUND", "scope_suppressed": True}),
+    ]
+    labeled_rows = []
+    gated_ids = set()
+    for idx, (tag, rc, hr) in enumerate(gated_specs):
+        f_mal = replace(
+            base,
+            subject_id=f"dom#10.71.1.{idx}",
+            reason_code=rc,
+            historical_reference=hr,
+            supporting_observation_ids=(f"obs-mal-{tag}",),
+        )
+        f_ben = replace(
+            base,
+            subject_id=f"dom#10.71.2.{idx}",
+            reason_code=rc,
+            historical_reference=hr,
+            supporting_observation_ids=(f"obs-ben-{tag}",),
+        )
+        gated_ids.add(f_mal.finding_id)
+        gated_ids.add(f_ben.finding_id)
+        labeled_rows.append((f_mal, "MALICIOUS", "Malicious", f"GatedMal-{tag}"))
+        labeled_rows.append((f_ben, "BENIGN", "Benign", f"GatedBen-{tag}"))
+
+    ungated_tp = replace(
+        base,
+        subject_id="dom#10.71.9.1",
+        anomaly_score=0.5,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.DEGREE_WITHIN_BASELINE,
+        supporting_observation_ids=("obs-ungated-tp",),
+    )
+    ungated_fp = replace(
+        base,
+        subject_id="dom#10.71.9.2",
+        anomaly_score=0.5,
+        is_anomalous=False,
+        reason_code=AnomalyReasonCode.DEGREE_WITHIN_BASELINE,
+        supporting_observation_ids=("obs-ungated-fp",),
+    )
+    labeled_rows.append((ungated_tp, "MALICIOUS", "Malicious", "UngatedTP"))
+    labeled_rows.append((ungated_fp, "BENIGN", "Benign", "UngatedFP"))
+
+    metrics = _score_finding_split(
+        detector_id=NodeDegreeAnomalyDetector.DETECTOR_ID,
+        evaluation_unit=EvaluationUnit.NODE_WINDOW,
+        split_name="test",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        findings_with_labels=labeled_rows,
+        threshold=0.0001,
+        threshold_selection_status="SELECTED_ON_VALIDATION",
+        threshold_selection_detail={},
+        missing_timestamp_or_end_count=0,
+        max_examples=50,
+    )
+
+    assert metrics.tp == 1
+    assert metrics.fp == 1
+    assert metrics.fn == len(gated_specs)
+    assert metrics.tn == len(gated_specs)
+    assert len(metrics.sample_true_positives) == 1
+    assert len(metrics.top_false_positives) == 1
+
+    tp_ex = metrics.sample_true_positives[0]
+    fp_ex = metrics.top_false_positives[0]
+    assert tp_ex["finding"]["finding_id"] == ungated_tp.finding_id
+    assert fp_ex["finding"]["finding_id"] == ungated_fp.finding_id
+    assert tp_ex["finding"]["finding_id"] not in gated_ids
+    assert fp_ex["finding"]["finding_id"] not in gated_ids
+    assert tp_ex["evaluation_prediction"] is True
+    assert tp_ex["evaluation_threshold"] == metrics.threshold_used == 0.0001
+    assert tp_ex["evaluation_outcome"] == "TP"
+    assert fp_ex["evaluation_prediction"] is True
+    assert fp_ex["evaluation_threshold"] == metrics.threshold_used == 0.0001
+    assert fp_ex["evaluation_outcome"] == "FP"
+
+
+def test_f09_main_and_benign_tail_paths_emit_tp_and_fp_calibrated_examples_and_json_roundtrip():
+    """F09: ACTIVE_PHASE_PLUS_BENIGN_TAIL emits calibrated TP and FP examples on both test and benign_tail splits."""
+    base_ts = 1725148800  # exact multiple of 60
+    window_seconds = 60
+    raw_lines: List[str] = []
+    label_specs: List[tuple[str, str, str]] = []
+    uid_seq = 0
+
+    def _emit(win_idx: int, offset: int, src: str, dst: str, raw_lbl: str, norm_lbl: str, detail: str) -> None:
+        nonlocal uid_seq
+        uid_seq += 1
+        raw_lines.append(
+            json.dumps(
+                {
+                    "ts": f"{base_ts + win_idx * window_seconds + offset}.0",
+                    "uid": f"CF09Tail{uid_seq:05d}",
+                    "id.orig_h": src,
+                    "id.orig_p": 42000 + uid_seq,
+                    "id.resp_h": dst,
+                    "id.resp_p": 443,
+                    "proto": "tcp",
+                    "duration": "0.5",
+                }
+            )
+        )
+        label_specs.append((raw_lbl, norm_lbl, detail))
+
+    # Active phase: windows 0..9 (10 windows); active_end_epoch at end of window 9 -> tail_start = window 10
+    # Baseline (windows 0..3): steady benign 2 flows/window per host (4 flows/window)
+    for w in range(4):
+        for i in range(2):
+            _emit(w, 5 + i, "10.72.0.1", "10.72.1.1", "Benign", "BENIGN", "BaseQuiet")
+            _emit(w, 15 + i, "10.72.0.2", "10.72.1.2", "Benign", "BENIGN", "BaseQuiet")
+
+    # Validation (windows 4..5): benign hosts stay at <= 2 flows/window; malicious host bursts 5 flows in w=4 -> score up to 5/20 = 0.25
+    # With b0_flow_rate_threshold=20, detector config threshold is 1.0, so validation selects 0.15 (< 1.0)!
+    for w in (4, 5):
+        for i in range(2):
+            _emit(w, 5 + i, "10.72.0.1", "10.72.1.1", "Benign", "BENIGN", "ValQuiet")
+            _emit(w, 15 + i, "10.72.0.2", "10.72.1.2", "Benign", "BENIGN", "ValQuiet")
+    for i in range(5):
+        _emit(4, 30 + i, "10.72.0.9", "10.72.9.1", "Malicious", "MALICIOUS", "ValBurst")
+
+    # Test (windows 6..9):
+    # - w=7: benign host bursts 5 flows (score up to 0.25 < 1.0) -> calibrated FP with inner is_anomalous=False
+    # - w=8: malicious host bursts 6 flows (score up to 0.30 < 1.0) -> calibrated TP with inner is_anomalous=False
+    for w in (6, 7, 8, 9):
+        for i in range(2):
+            _emit(w, 5 + i, "10.72.0.1", "10.72.1.1", "Benign", "BENIGN", "TestQuiet")
+    for i in range(5):
+        _emit(7, 20 + i, "10.72.0.2", "10.72.1.2", "Benign", "BENIGN", "TestBenignBurstFP")
+    for i in range(6):
+        _emit(8, 20 + i, "10.72.0.9", "10.72.9.2", "Malicious", "MALICIOUS", "TestMaliciousBurstTP")
+
+    # Benign tail (windows 10..11):
+    # - w=10: benign host bursts 5 flows (score up to 0.25 < 1.0) -> benign_tail calibrated FP
+    # - w=11: late malicious burst 6 flows (score up to 0.30 < 1.0) -> benign_tail calibrated TP
+    for i in range(5):
+        _emit(10, 10 + i, "10.72.0.2", "10.72.1.2", "Benign", "BENIGN", "TailBenignBurstFP")
+    for i in range(6):
+        _emit(11, 10 + i, "10.72.0.9", "10.72.9.3", "Malicious", "MALICIOUS", "TailMaliciousBurstTP")
+
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="f09-tail"))
+    gt = {
+        o.observation_id: GroundTruthRecord("f09-tail", o.observation_id, raw, norm, det, idx)
+        for idx, (o, (raw, norm, det)) in enumerate(zip(obs, label_specs), start=1)
+    }
+    cfg = AnalyticsConfig(window_seconds=window_seconds, b0_flow_rate_threshold=20)
+    active_end = Decimal(str(base_ts + 10 * window_seconds))
+
+    report = evaluate_capture(
+        obs,
+        gt,
+        capture_id="f09-tail",
+        protocol=CaptureEvalProtocol.ACTIVE_PHASE_PLUS_BENIGN_TAIL,
+        config=cfg,
+        baseline_frac=0.4,
+        validation_frac=0.2,
+        active_end_epoch=active_end,
+        max_validation_fpr=0.01,
+        measure_memory=False,
+    )
+
+    # Full CaptureEvaluationReport JSON serialization round-trip
+    report_dict = json.loads(json.dumps(report.to_dict(), allow_nan=False))
+    det_id = StaticPerFlowBurstBaseline.DETECTOR_ID
+    test_m = report_dict["metrics_by_detector"][det_id]
+    tail_m = report_dict["benign_tail_metrics_by_detector"][det_id]
+
+    assert test_m["threshold_used"] < 1.0
+    assert tail_m["threshold_used"] == test_m["threshold_used"]
+
+    for expected_split, metrics_block in (("test", test_m), ("benign_tail", tail_m)):
+        assert metrics_block["tp"] >= 1
+        assert metrics_block["fp"] >= 1
+        assert len(metrics_block["sample_true_positives"]) >= 1
+        assert len(metrics_block["top_false_positives"]) >= 1
+
+        for bucket, expected_outcome in (
+            ("sample_true_positives", "TP"),
+            ("top_false_positives", "FP"),
+        ):
+            for ex in metrics_block[bucket]:
+                assert ex["split_name"] == expected_split
+                assert ex["evaluation_prediction"] is True
+                assert ex["evaluation_threshold"] == metrics_block["threshold_used"]
+                assert ex["evaluation_outcome"] == expected_outcome
+                # Calibrated threshold < 1.0 -> inner finding stays non-anomalous per detector config
+                assert ex["finding"]["is_anomalous"] is False
+                assert ex["finding"]["reason_code"] == AnomalyReasonCode.STATIC_FLOW_RATE_WITHIN_THRESHOLD.value
+                assert ex["finding"]["anomaly_score"] >= ex["evaluation_threshold"]
+                assert _rederive_example_prediction(ex) is True
+
+
+def test_f09_existing_synthetic_fixture_calibrated_examples_and_unchanged_aggregates():
+    """F09: on pilot-synthetic-1, calibrated examples expose evaluation decision fields while aggregates stay identical."""
+    obs, gt = build_deterministic_pilot_fixtures()
+    cfg = AnalyticsConfig(window_seconds=300)
+    report = evaluate_capture(
+        obs,
+        gt,
+        capture_id="pilot-synthetic-1",
+        protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+        config=cfg,
+        measure_memory=False,
+    )
+    payload = json.loads(json.dumps(report.to_dict(), allow_nan=False))
+
+    # Detectors calibrated below their static threshold=1.0 on pilot-synthetic-1 MUST show
+    # inner is_anomalous=False paired with evaluation_prediction=True and evaluation_threshold=threshold_used.
+    for det_id, expected_thresh, expected_reason in (
+        (StaticPerFlowBurstBaseline.DETECTOR_ID, 0.2, AnomalyReasonCode.STATIC_FLOW_RATE_WITHIN_THRESHOLD.value),
+        (StaticNodeDegreeBaseline.DETECTOR_ID, 0.4, AnomalyReasonCode.STATIC_NODE_DEGREE_WITHIN_THRESHOLD.value),
+        (StaticFlowRateBaseline.DETECTOR_ID, 0.2, AnomalyReasonCode.STATIC_FLOW_RATE_WITHIN_THRESHOLD.value),
+    ):
+        m = payload["metrics_by_detector"][det_id]
+        assert m["threshold_used"] == pytest.approx(expected_thresh)
+        assert len(m["top_false_positives"]) >= 1
+        assert len(m["sample_true_positives"]) >= 1
+        fp_ex = m["top_false_positives"][0]
+        assert fp_ex["finding"]["is_anomalous"] is False
+        assert fp_ex["finding"]["reason_code"] == expected_reason
+        assert fp_ex["evaluation_prediction"] is True
+        assert fp_ex["evaluation_threshold"] == m["threshold_used"]
+        assert fp_ex["evaluation_outcome"] == "FP"
+        assert fp_ex["split_name"] == "test"
+        assert _rederive_example_prediction(fp_ex) is True
+
+    # Every example across every detector obeys re-derivation and exact threshold linkage
+    for det_id, m in payload["metrics_by_detector"].items():
+        for bucket, expected_outcome in (
+            ("top_false_positives", "FP"),
+            ("sample_true_positives", "TP"),
+        ):
+            assert len(m[bucket]) <= 5
+            for ex in m[bucket]:
+                assert ex["split_name"] == "test"
+                assert ex["evaluation_prediction"] is True
+                assert ex["evaluation_threshold"] == m["threshold_used"]
+                assert ex["evaluation_outcome"] == expected_outcome
+                assert _rederive_example_prediction(ex) is True

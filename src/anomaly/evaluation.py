@@ -1084,6 +1084,7 @@ def _score_finding_split(
     max_examples: int = 5,
 ) -> EvaluationMetrics:
     """Compute honest EvaluationMetrics for one detector on one split."""
+    threshold_used = _validate_finite_float(threshold, "threshold")
     tp = fp = tn = fn = 0
     unknown_count = 0
     cold_start_count = 0
@@ -1096,8 +1097,8 @@ def _score_finding_split(
     min_ts: Optional[Decimal] = None
     max_ts: Optional[Decimal] = None
 
-    fp_candidates: List[Tuple[AnomalyFinding, Optional[str], Optional[str]]] = []
-    tp_candidates: List[Tuple[AnomalyFinding, Optional[str], Optional[str]]] = []
+    fp_candidates: List[Tuple[AnomalyFinding, Optional[str], Optional[str], bool, str]] = []
+    tp_candidates: List[Tuple[AnomalyFinding, Optional[str], Optional[str], bool, str]] = []
 
     for finding, norm_lbl, raw_lbl, det_lbl in findings_with_labels:
         reason = finding.reason_code.value if isinstance(finding.reason_code, Enum) else str(finding.reason_code)
@@ -1125,7 +1126,7 @@ def _score_finding_split(
             max_ts = finding.window_end
 
         is_pos = norm_lbl == "MALICIOUS"
-        pred = _is_finding_predicted_anomalous(finding, threshold)
+        pred = _is_finding_predicted_anomalous(finding, threshold_used)
         # Effective ranking score: suppressed/cold-start/deferred/min-delta-gated items have score 0.0
         eff_score = 0.0 if _is_finding_gated_non_anomalous(finding) else float(finding.anomaly_score)
         scored_binary.append((eff_score, is_pos))
@@ -1135,10 +1136,10 @@ def _score_finding_split(
 
         if is_pos and pred:
             tp += 1
-            tp_candidates.append((finding, raw_lbl, det_lbl))
+            tp_candidates.append((finding, raw_lbl, det_lbl, pred, "TP"))
         elif (not is_pos) and pred:
             fp += 1
-            fp_candidates.append((finding, raw_lbl, det_lbl))
+            fp_candidates.append((finding, raw_lbl, det_lbl, pred, "FP"))
         elif is_pos and (not pred):
             fn += 1
         else:
@@ -1228,8 +1229,11 @@ def _score_finding_split(
             "ground_truth_raw_label": raw_l,
             "ground_truth_detailed_label": det_l,
             "split_name": split_name,
+            "evaluation_prediction": eval_pred,
+            "evaluation_threshold": threshold_used,
+            "evaluation_outcome": eval_outcome,
         }
-        for f, raw_l, det_l in fp_candidates[:max_examples]
+        for f, raw_l, det_l, eval_pred, eval_outcome in fp_candidates[:max_examples]
     )
     sample_tps = tuple(
         {
@@ -1237,8 +1241,11 @@ def _score_finding_split(
             "ground_truth_raw_label": raw_l,
             "ground_truth_detailed_label": det_l,
             "split_name": split_name,
+            "evaluation_prediction": eval_pred,
+            "evaluation_threshold": threshold_used,
+            "evaluation_outcome": eval_outcome,
         }
-        for f, raw_l, det_l in tp_candidates[:max_examples]
+        for f, raw_l, det_l, eval_pred, eval_outcome in tp_candidates[:max_examples]
     )
 
     return EvaluationMetrics(
@@ -1246,7 +1253,7 @@ def _score_finding_split(
         evaluation_unit=evaluation_unit.value,
         split_name=split_name,
         protocol=protocol.value,
-        threshold_used=float(threshold),
+        threshold_used=threshold_used,
         threshold_selection_status=threshold_selection_status,
         threshold_selection_detail=threshold_selection_detail,
         tp=tp,
