@@ -7,10 +7,17 @@ Test-only: `python -m tests.mcp_fake_server <server arguments>`. Requires the MC
 from __future__ import annotations
 
 from contextlib import contextmanager
+import faulthandler
 import logging
 import os
 import sys
 import warnings
+
+# A server that is silent for this long dumps its thread stacks (code locations only, no
+# values) to stderr, before the client's 90 s read timeout prints it. Armed ahead of the
+# server imports so that a stall inside them is covered too.
+if __name__ == "__main__":
+    faulthandler.dump_traceback_later(float(os.environ.get("FAKE_STACK_DUMP_SEC", "80")))
 
 from src.investigation import mcp_server
 from tests.mcp_fakes import DOMAIN, FakePort
