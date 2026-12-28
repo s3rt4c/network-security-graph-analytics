@@ -16,7 +16,7 @@ from src.ingestion.models import TrafficRecord, AlertRecord
 from src.ingestion.traffic_parser import parse_traffic_file
 from src.ingestion.alert_parser import parse_alert_file
 from src.graph.repository import Neo4jRepository
-from src.api.models import (
+from src.services.import_models import (
     FileValidationResult,
     ImportValidationResponse,
     ImportCapabilities,
