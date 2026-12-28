@@ -259,7 +259,7 @@ Lazily retrieves `GET /api/v1/flow-observations/{observation_id}` on tab switch,
 | **Backend & Correlation** | Python 3.10+, FastAPI, Uvicorn, Pydantic v2 (`strict=True` V2 schemas), `communityid`, `python-dotenv` |
 | **Graph Database** | Neo4j 5.x (Cypher batched `UNWIND`, uniqueness constraints, RANGE indexes, managed `execute_read` / `execute_write` transactions) |
 | **Frontend** | React 19, TypeScript 6.x, Cytoscape.js 3.34+, Vite 8, `lucide-react` |
-| **Legacy V1 Ingestion** | `pandas`, dual-mode tshark/basic TSV parser, Snort JSON alert parser |
+| **Legacy V1 Ingestion** | Python stdlib (`csv`, `json`), dual-mode tshark/basic TSV parser, Snort JSON alert parser |
 | **Testing & CI** | `pytest`, Vitest, Testing Library, `oxlint`, Docker Compose, Playwright Chromium, GitHub Actions |
 
 ---
