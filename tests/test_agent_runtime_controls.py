@@ -14,13 +14,14 @@ import pytest
 from src.agent.brief import build_brief, narrative_warnings
 from src.agent.budget import Budgets
 from src.agent.claims import CheckedClaim, check_claims
-from src.agent.context import build_context, compact_view, select_views
+from src.agent.context import ContextTooSmall, build_context, compact_view, select_views
 from src.agent.contracts import Hypothesis
 from src.agent.models_mock import ModelError, ModelResponse, ScriptedModel
 from src.agent.observations import ObservationStore
 from src.agent.policies import CallStep, PolicyState, evidence_claims, make_policy
 from src.agent.runtime import SYSTEM_PROMPT, RunConfig, RuntimeRefused, _Run, run_investigation
 from src.investigation.errors import InvestigationErrorCode
+from src.investigation.models import canonical_json_bytes
 from tests.agent_helpers import DETAIL, DIAGNOSE, GRAPH, WINDOW, Harness, fake_result
 from tests.agent_scripts import call, low_priority_replies, run, seed_handle, submit
 from tests.mcp_fakes import ALERT_ID, DOMAIN, FLOW_ID, LINKED_ALERT_ID, FakePort
@@ -482,7 +483,8 @@ def test_every_reduced_view_says_so_and_counts_what_left() -> None:
     reduced = build_context(entries, view_bytes=20_000, context_bytes=900, rendering="graph")
     first, second = headers(reduced.text)
     assert "TRUNCATED_FOR_CONTEXT" in first["caveats"] and "TRUNCATED_FOR_CONTEXT" in second["caveats"]
-    assert reduced.shown[seed["call_ref"]]["omitted_for_context"]["correlations"] == 8
+    assert set(reduced.shown[seed["call_ref"]]) == {"alert"}
+    assert first["omitted_for_context"]["correlations"] == 8
     assert "DATA omitted for context" in reduced.text
 
 
@@ -518,6 +520,230 @@ def test_truncation_stays_recorded_after_a_later_prompt_fits() -> None:
     state = new_run(model=ScriptedModel([submit()]))
     state.truncated_for_context = True
     assert "TRUNCATED_FOR_CONTEXT" in state.execute().brief["caveats"]
+
+
+def _canonical_total(views) -> int:
+    return sum(len(canonical_json_bytes(view)) for view in views if view is not None)
+
+
+def _data_lines(text: str) -> list:
+    return [line[5:] for line in text.splitlines() if line.startswith("DATA ")]
+
+
+def test_f11_alert_fallback_respects_canonical_byte_limit_boundaries() -> None:
+    harness = Harness(Matched(flow_count=8))
+    seed = harness.call(GRAPH, event_ref=ALERT_ID)
+    harness.call(DIAGNOSE, event_ref=ALERT_ID)
+    entries = harness.store.entries()
+    alert = seed["data"]["alert"]
+    exact = len(canonical_json_bytes({"alert": alert}))
+
+    with pytest.raises(ContextTooSmall):
+        select_views(entries, 20_000, exact - 1, seed["call_ref"])
+    with pytest.raises(ContextTooSmall):
+        build_context(entries, view_bytes=20_000, context_bytes=exact - 1, rendering="graph", seed_call_ref=seed["call_ref"])
+
+    for limit in (exact, exact + 1):
+        views, truncated = select_views(entries, 20_000, limit, seed["call_ref"])
+        assert truncated
+        assert views == [{"alert": alert}, None]
+        assert _canonical_total(views) <= limit
+
+        ctx = build_context(
+            entries, view_bytes=20_000, context_bytes=limit, rendering="graph", seed_call_ref=seed["call_ref"]
+        )
+        assert ctx.truncated
+        assert ctx.shown[seed["call_ref"]] == {"alert": alert}
+        assert ctx.shown[entries[1].call_ref] is None
+        first, second = headers(ctx.text)
+        assert "TRUNCATED_FOR_CONTEXT" in first["caveats"]
+        assert "TRUNCATED_FOR_CONTEXT" in second["caveats"]
+        assert first["omitted_for_context"] == {
+            "correlations": len(seed["data"]["correlations"]),
+            "flows": len(seed["data"]["flows"]),
+            "hosts": len(seed["data"]["hosts"]),
+        }
+        assert "omitted_for_context" not in second
+        assert json.loads(_data_lines(ctx.text)[0]) == {"alert": alert}
+        assert _data_lines(ctx.text)[1] == "omitted for context"
+
+
+def test_f11_non_ascii_alert_boundary_and_no_telemetry_in_header() -> None:
+    alert = {
+        "ref": "alert-0001",
+        "signature": "Şüpheli trafik — ğüşöçıİ — 🚨",
+        "category": "İzinsiz Erişim",
+    }
+    data = {
+        "alert": alert,
+        "correlations": [{"ref": f"edge-{i}", "flow_ref": f"flow-{i}"} for i in range(4)],
+        "flows": [{"ref": f"flow-{i}"} for i in range(4)],
+        "hosts": [{"ref": "host-1"}, {"ref": "host-2"}],
+    }
+    store = ObservationStore()
+    store.add(GRAPH, {"event_ref": "<seed>"}, fake_result(data, tool=GRAPH, call_ref="n:call-001"))
+    entries = store.entries()
+    exact = len(canonical_json_bytes({"alert": alert}))
+    assert exact > len(json.dumps({"alert": alert}, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+    with pytest.raises(ContextTooSmall):
+        select_views(entries, 20_000, exact - 1, "n:call-001")
+
+    for limit in (exact, exact + 1):
+        views, truncated = select_views(entries, 20_000, limit, "n:call-001")
+        assert truncated and views == [{"alert": alert}]
+        assert _canonical_total(views) <= limit
+        ctx = build_context(entries, view_bytes=20_000, context_bytes=limit, rendering="graph", seed_call_ref="n:call-001")
+        header = headers(ctx.text)[0]
+        assert header["omitted_for_context"] == {"correlations": 4, "flows": 4, "hosts": 2}
+        assert "Şüpheli" not in json.dumps(header)
+
+
+def test_f11_graph_and_flat_match_in_alert_fallback() -> None:
+    harness = Harness(Matched(flow_count=6))
+    seed = harness.call(GRAPH, event_ref=ALERT_ID)
+    harness.call(DIAGNOSE, event_ref=ALERT_ID)
+    entries = harness.store.entries()
+    alert = seed["data"]["alert"]
+    exact = len(canonical_json_bytes({"alert": alert}))
+
+    graph = build_context(entries, view_bytes=20_000, context_bytes=exact, rendering="graph", seed_call_ref=seed["call_ref"])
+    flat = build_context(entries, view_bytes=20_000, context_bytes=exact, rendering="flat", seed_call_ref=seed["call_ref"])
+    assert graph.shown == flat.shown == {seed["call_ref"]: {"alert": alert}, entries[1].call_ref: None}
+    assert graph.truncated is True and flat.truncated is True
+    assert headers(graph.text) == headers(flat.text)
+    assert headers(graph.text)[0]["omitted_for_context"] == {
+        "correlations": 6,
+        "flows": 6,
+        "hosts": len(seed["data"]["hosts"]),
+    }
+    assert "omitted_for_context" not in headers(graph.text)[1]
+    assert _data_lines(graph.text)[0] != _data_lines(flat.text)[0]
+    assert _data_lines(graph.text)[1] == _data_lines(flat.text)[1] == "omitted for context"
+
+
+def test_f11_reordered_seed_places_omitted_for_context_on_seed_header() -> None:
+    harness = Harness(Linked(flow_count=4, edge_count=4))
+    seed = harness.call(GRAPH, event_ref=ALERT_ID)
+    other = harness.call(GRAPH, event_ref=ALERT_ID, max_correlations=9)
+    entries = harness.store.entries()[::-1]  # seed is at index 1
+    alert = seed["data"]["alert"]
+    exact = len(canonical_json_bytes({"alert": alert}))
+
+    views, truncated = select_views(entries, 20_000, exact, seed["call_ref"])
+    assert truncated and views == [None, {"alert": alert}]
+    assert _canonical_total(views) <= exact
+
+    ctx = build_context(entries, view_bytes=20_000, context_bytes=exact, rendering="graph", seed_call_ref=seed["call_ref"])
+    first, second = headers(ctx.text)
+    assert first["call_ref"] == other["call_ref"]
+    assert "omitted_for_context" not in first
+    assert second["call_ref"] == seed["call_ref"]
+    assert second["omitted_for_context"] == {
+        "correlations": len(seed["data"]["correlations"]),
+        "flows": len(seed["data"]["flows"]),
+        "hosts": len(seed["data"]["hosts"]),
+    }
+    assert "TRUNCATED_FOR_CONTEXT" in second["caveats"]
+
+
+def test_f11_many_omitted_records_and_unknown_list_keys_excluded() -> None:
+    alert = {"ref": "alert-0001", "severity": 1}
+    data = {
+        "alert": alert,
+        "correlations": [{"ref": f"edge-{i}", "flow_ref": f"flow-{i}"} for i in range(150)],
+        "flows": [{"ref": f"flow-{i}"} for i in range(200)],
+        "hosts": [{"ref": f"host-{i}"} for i in range(50)],
+        "unexpected_telemetry_list": ["secret-telemetry-payload"] * 10,
+    }
+    store = ObservationStore()
+    store.add(GRAPH, {"event_ref": "<seed>"}, fake_result(data, tool=GRAPH, call_ref="n:call-001"))
+    entries = store.entries()
+    exact = len(canonical_json_bytes({"alert": alert}))
+
+    views, truncated = select_views(entries, 20_000, exact, "n:call-001")
+    assert truncated and views == [{"alert": alert}]
+    assert _canonical_total(views) <= exact
+
+    ctx = build_context(entries, view_bytes=20_000, context_bytes=exact, rendering="graph", seed_call_ref="n:call-001")
+    omitted = headers(ctx.text)[0]["omitted_for_context"]
+    assert omitted == {"correlations": 150, "flows": 200, "hosts": 50}
+    assert all(isinstance(v, int) and not isinstance(v, bool) for v in omitted.values())
+    assert "unexpected_telemetry_list" not in ctx.text
+    assert "secret-telemetry-payload" not in ctx.text
+
+
+def test_f11_partial_compaction_keeps_omitted_inside_view_within_limits() -> None:
+    harness = Harness(Matched(flow_count=8))
+    seed = harness.call(GRAPH, event_ref=ALERT_ID)
+    entries = harness.store.entries()
+    view_limit = 2500
+    views, truncated = select_views(entries, view_limit, 50_000, seed["call_ref"])
+    assert truncated and views[0] is not None
+    assert "omitted_for_context" in views[0]
+    assert len(canonical_json_bytes(views[0])) <= view_limit
+    assert _canonical_total(views) <= 50_000
+
+    ctx = build_context(entries, view_bytes=view_limit, context_bytes=50_000, rendering="graph", seed_call_ref=seed["call_ref"])
+    assert "omitted_for_context" in ctx.shown[seed["call_ref"]]
+    assert "omitted_for_context" not in headers(ctx.text)[0]
+
+
+def test_f11_runtime_prompt_token_accounting_and_claim_visibility_under_alert_fallback() -> None:
+    state = new_run(Matched(flow_count=8))
+    state._seed()
+    seed_data = state.store.entries()[0].result["data"]
+    alert = seed_data["alert"]
+    exact = len(canonical_json_bytes({"alert": alert}))
+    state.budgets = Budgets(context_bytes=exact)
+
+    prompt = state._prompt(True)
+    assert state.shown[state.seed_call_ref] == {"alert": alert}
+    assert state.truncated_for_context is True
+    call_headers = headers(prompt)
+    assert len(call_headers) == 1
+    assert call_headers[0]["omitted_for_context"] == {
+        "correlations": len(seed_data["correlations"]),
+        "flows": len(seed_data["flows"]),
+        "hosts": len(seed_data["hosts"]),
+    }
+    assert "TRUNCATED_FOR_CONTEXT" in call_headers[0]["caveats"]
+    assert json.loads(_data_lines(prompt)[0]) == {"alert": alert}
+
+    # Verify token counting receives the full prompt (including header omitted_for_context)
+    # and claims on omitted records are flagged not_shown_to_model and block LOW_PRIORITY_REVIEW.
+    counted_prompts = []
+
+    class CountingModel(ScriptedModel):
+        def count_tokens(self, request, timeout_sec):
+            counted_prompts.append(request.user)
+            return None
+
+    first = run(Matched(flow_count=8), policy="scripted")
+    omitted_edge = first.store.entries()[0].result["data"]["correlations"][0]["ref"]
+
+    def reply(request):
+        nonce = request.user.split("alert-")[1].split("-")[0]
+        edge_ref = omitted_edge.replace(first.gateway.handles.nonce, nonce)
+        call_ref = headers(request.user)[0]["call_ref"]
+        return submit("LOW_PRIORITY_REVIEW", claims=[{"type": "link", "call_ref": call_ref, "edge": edge_ref}])
+
+    model = CountingModel([reply])
+    result = run(
+        Matched(flow_count=8),
+        model=model,
+        policy="tool-using",
+        low_priority_permitted=True,
+        budgets=Budgets(context_bytes=exact),
+    )
+    assert result.abort_reason is None
+    assert len(counted_prompts) == 1
+    assert '"omitted_for_context":{"correlations":8,"flows":8,"hosts":' in counted_prompts[0]
+    assert result.claimcheck["claims"] == [
+        {"index": 0, "verdict": "CONFIRMED_IN_VIEW", "not_shown_to_model": True}
+    ]
+    assert "TRUNCATED_FOR_CONTEXT" in result.brief["caveats"]
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
 
 
 # -- brief (F-12, F-13) -------------------------------------------------------

@@ -19,6 +19,9 @@ from src.investigation.models import canonical_json_bytes
 
 RENDERINGS = ("graph", "flat")
 TRUNCATED_FOR_CONTEXT = "TRUNCATED_FOR_CONTEXT"
+# Known list fields of the seed tool (`get_alert_centered_graph`) reported in the CALL
+# header when the alert-only last resort drops everything except `alert`.
+_SEED_OMITTED_LISTS = ("correlations", "flows", "hosts")
 
 
 class ContextTooSmall(Exception):
@@ -69,13 +72,13 @@ def compact_view(data: Dict[str, Any], limit: int) -> Tuple[Dict[str, Any], bool
     return view, truncated
 
 
-def select_views(
+def _select_views(
     observations: Sequence[Observation],
     view_bytes: int,
     context_bytes: int,
     seed_call_ref: Optional[str] = None,
-) -> Tuple[List[Optional[Dict[str, Any]]], bool]:
-    """Return the data to show for each observation (None: index line only)."""
+) -> Tuple[List[Optional[Dict[str, Any]]], bool, Dict[int, Dict[str, int]]]:
+    """Select views within `context_bytes` and record header-only omission counts for alert fallback."""
     views: List[Optional[Dict[str, Any]]] = []
     truncated = False
     seed: Optional[int] = None
@@ -99,6 +102,7 @@ def select_views(
             break
         if index != seed and views[index] is not None:
             views[index], truncated = None, True
+    header_omitted: Dict[int, Dict[str, int]] = {}
     if sum(map(_size, views)) > context_bytes:
         if seed is None:
             raise ContextTooSmall()
@@ -106,9 +110,24 @@ def select_views(
         if sum(map(_size, views)) > context_bytes:
             raise ContextTooSmall()
         data = observations[seed].result["data"]
-        omitted = {name: len(item) for name, item in data.items() if isinstance(item, list) and item}
+        omitted = {
+            name: len(data[name])
+            for name in _SEED_OMITTED_LISTS
+            if isinstance(data.get(name), list) and data[name]
+        }
         if omitted:
-            views[seed]["omitted_for_context"] = omitted
+            header_omitted[seed] = omitted
+    return views, truncated, header_omitted
+
+
+def select_views(
+    observations: Sequence[Observation],
+    view_bytes: int,
+    context_bytes: int,
+    seed_call_ref: Optional[str] = None,
+) -> Tuple[List[Optional[Dict[str, Any]]], bool]:
+    """Return the data to show for each observation (None: index line only)."""
+    views, truncated, _ = _select_views(observations, view_bytes, context_bytes, seed_call_ref)
     return views, truncated
 
 
@@ -146,10 +165,12 @@ def build_context(
     rendering: str,
     seed_call_ref: Optional[str] = None,
 ) -> ShownContext:
-    views, truncated = select_views(observations, view_bytes, context_bytes, seed_call_ref)
+    views, truncated, header_omitted = _select_views(
+        observations, view_bytes, context_bytes, seed_call_ref
+    )
     lines: List[str] = []
     shown: Dict[str, Any] = {}
-    for observation, view in zip(observations, views):
+    for index, (observation, view) in enumerate(zip(observations, views)):
         result = observation.result
         call_ref = result["call_ref"]
         if call_ref is not None:
@@ -164,6 +185,8 @@ def build_context(
         }
         if view != result["data"]:
             header["caveats"] = [*result["caveats"], TRUNCATED_FOR_CONTEXT]
+        if index in header_omitted:
+            header["omitted_for_context"] = header_omitted[index]
         if result["error"] is not None:
             code = result["error"]["code"]
             header["error"] = {"code": code, "message": ERROR_MESSAGES[code]}
