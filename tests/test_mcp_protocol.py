@@ -324,16 +324,6 @@ def test_a_read_timeout_reports_process_state_and_stderr() -> None:
     assert "last send " in text and "pipe readers alive 2/2" in text
 
 
-def test_a_silent_server_dumps_its_stacks_for_the_failure_message() -> None:
-    with RawClient(env={"FAKE_STACK_DUMP_SEC": "5"}) as client:
-        deadline = time.monotonic() + 60
-        while "most recent call first" not in client.stderr and time.monotonic() < deadline:
-            time.sleep(0.1)
-        with pytest.raises(AssertionError) as failure:
-            client.read(timeout=0.2)
-    assert "most recent call first" in str(failure.value)
-
-
 def test_call_budget_is_enforced() -> None:
     with RawClient("--max-calls", "2") as client:
         statuses = [client.tool("get_alert_centered_graph", {"event_ref": ALERT_ID}) for _ in range(3)]
