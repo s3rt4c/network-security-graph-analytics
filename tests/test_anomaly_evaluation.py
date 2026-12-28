@@ -8,12 +8,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
+from enum import Enum
 import json
+import re
+import tracemalloc
+from types import SimpleNamespace
 from typing import Dict, List
 
 import pytest
 
-from src.anomaly.dataset import GroundTruthRecord
+from src.anomaly.dataset import (
+    GroundTruthRecord,
+    iter_zeek_labeled_conn_lines,
+    load_ground_truth_manifest,
+    stream_zeek_labeled_conn_file,
+    write_ground_truth_manifest,
+)
 from src.anomaly.detectors import (
     NewConnectionDetector,
     NodeDegreeAnomalyDetector,
@@ -1022,3 +1032,1285 @@ def test_pilot_cli_fixtures_and_streaming_benchmark_smoke(tmp_path):
     assert po["output_equivalence_stream_vs_run_all"] is True
     assert po["stream_anomalous_only"]["completed"] is True
     assert po["stream_anomalous_only"]["peak_memory_bytes"] < po["run_all"]["peak_memory_bytes"]
+
+
+# ---------------------------------------------------------------------------
+# 10. F08 — Fail-Closed Duplicate observation_id Rejection in Offline Evaluation
+# ---------------------------------------------------------------------------
+
+def _make_labeled_jsonl_row(
+    *,
+    ts: str,
+    uid: str,
+    src_ip: str = "10.20.0.1",
+    src_port: int = 41000,
+    dst_ip: str = "10.20.1.1",
+    dst_port: int = 443,
+    proto: str = "tcp",
+    duration: str | None = "0.5",
+    label: str = "Benign",
+    detailed_label: str | None = None,
+) -> str:
+    row: Dict[str, object] = {
+        "ts": ts,
+        "uid": uid,
+        "id.orig_h": src_ip,
+        "id.orig_p": src_port,
+        "id.resp_h": dst_ip,
+        "id.resp_p": dst_port,
+        "proto": proto,
+        "label": label,
+    }
+    if duration is not None:
+        row["duration"] = duration
+    if detailed_label is not None:
+        row["detailedlabel"] = detailed_label
+    return json.dumps(row)
+
+
+def test_load_single_capture_rejects_identical_and_conflicting_duplicate_observation_ids(tmp_path):
+    """F08: _load_single_capture rejects repeated observation_ids before building gt_map without leaking labels/raw data."""
+    import scripts.run_anomaly_pilot as pilot_cli
+
+    # 1. Identical duplicate records (same telemetry and identical label/detailed_label)
+    identical_lines = [
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupIdent01", label="Benign", detailed_label="SecretIdentDetail"),
+        _make_labeled_jsonl_row(ts="1725148805.1", uid="CUnique01", label="Benign", detailed_label="OtherDetail"),
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupIdent01", label="Benign", detailed_label="SecretIdentDetail"),
+    ]
+    ident_log = tmp_path / "dup_identical.conn-labeled.log"
+    ident_log.write_text("\n".join(identical_lines) + "\n", encoding="utf-8")
+    expected_oid = list(iter_zeek_labeled_conn_lines([identical_lines[0]], capture_id="cap-ident"))[0].observation_id
+
+    with pytest.raises(ValueError) as exc_ident:
+        pilot_cli._load_single_capture(ident_log, "cap-ident")
+    msg_ident = str(exc_ident.value)
+    assert "duplicate" in msg_ident.lower()
+    assert "1 duplicate record(s)" in msg_ident
+    assert "1 unique observation_id(s)" in msg_ident
+    assert expected_oid in msg_ident
+    for forbidden in ("Benign", "BENIGN", "SecretIdentDetail", "CDupIdent01", "10.20.0.1", "10.20.1.1"):
+        assert forbidden not in msg_ident
+
+    # 2. Conflicting label duplicate (Benign vs Malicious)
+    conflicting_label_lines = [
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupConflict01", label="Benign", detailed_label="CleanTag"),
+        _make_labeled_jsonl_row(ts="1725148800.1", uid="CDupConflict01", label="Malicious", detailed_label="SecretAttackTag"),
+    ]
+    conflict_log = tmp_path / "dup_conflict.conn-labeled.log"
+    conflict_log.write_text("\n".join(conflicting_label_lines) + "\n", encoding="utf-8")
+    conflict_oid = list(iter_zeek_labeled_conn_lines([conflicting_label_lines[0]], capture_id="cap-conflict"))[0].observation_id
+
+    with pytest.raises(ValueError) as exc_conflict:
+        pilot_cli._load_single_capture(conflict_log, "cap-conflict")
+    msg_conflict = str(exc_conflict.value)
+    assert "1 duplicate record(s)" in msg_conflict
+    assert "1 unique observation_id(s)" in msg_conflict
+    assert conflict_oid in msg_conflict
+    for forbidden in ("Benign", "Malicious", "BENIGN", "MALICIOUS", "CleanTag", "SecretAttackTag", "CDupConflict01", "10.20.0.1"):
+        assert forbidden not in msg_conflict
+
+    # 3. Conflicting detailed_label duplicate (same normalized label, different detailed_label)
+    detail_lines = [
+        _make_labeled_jsonl_row(ts="1725148810.1", uid="CDupDetail01", label="Malicious", detailed_label="DetailAlpha"),
+        _make_labeled_jsonl_row(ts="1725148810.1", uid="CDupDetail01", label="Malicious", detailed_label="DetailBeta"),
+    ]
+    detail_log = tmp_path / "dup_detail.conn-labeled.log"
+    detail_log.write_text("\n".join(detail_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_detail:
+        pilot_cli._load_single_capture(detail_log, "cap-detail")
+    msg_detail = str(exc_detail.value)
+    assert "1 duplicate record(s)" in msg_detail
+    assert "DetailAlpha" not in msg_detail
+    assert "DetailBeta" not in msg_detail
+
+    # 4. Same observation_id with different duration
+    duration_lines = [
+        _make_labeled_jsonl_row(ts="1725148820.0", uid="CDupDur01", duration="0.5", label="Benign"),
+        _make_labeled_jsonl_row(ts="1725148820.0", uid="CDupDur01", duration="900.0", label="Malicious"),
+    ]
+    dur_log = tmp_path / "dup_duration.conn-labeled.log"
+    dur_log.write_text("\n".join(duration_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_dur:
+        pilot_cli._load_single_capture(dur_log, "cap-dur")
+    msg_dur = str(exc_dur.value)
+    assert "1 duplicate record(s)" in msg_dur
+    assert "900.0" not in msg_dur
+    assert "Malicious" not in msg_dur
+
+    # 4b. Zeek ASCII TSV duplicate (CTU trailing space-delimited label columns)
+    tsv_lines = [
+        "#separator \\x09",
+        "#empty_field\t(empty)",
+        "#unset_field\t-",
+        "#fields\tts\tuid\tid.orig_h\tid.orig_p\tid.resp_h\tid.resp_p\tproto\tduration\ttunnel_parents   label   detailed-label",
+        "1725148830.0\tCDupTsv01\t10.20.0.1\t41000\t10.20.1.1\t443\ttcp\t0.5\t(empty)   Benign   TsvClean",
+        "1725148830.0\tCDupTsv01\t10.20.0.1\t41000\t10.20.1.1\t443\ttcp\t0.5\t(empty)   Malicious   TsvAttack",
+    ]
+    tsv_log = tmp_path / "dup_tsv.conn-labeled.log"
+    tsv_log.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_tsv:
+        pilot_cli._load_single_capture(tsv_log, "cap-tsv")
+    msg_tsv = str(exc_tsv.value)
+    assert "1 duplicate record(s)" in msg_tsv
+    assert "1 unique observation_id(s)" in msg_tsv
+    for forbidden in ("Benign", "Malicious", "TsvClean", "TsvAttack", "CDupTsv01"):
+        assert forbidden not in msg_tsv
+
+    # 5. Many duplicates (> sample bound): exact counts + bounded deterministic sample of 5 IDs
+    many_lines: List[str] = []
+    expected_dup_oids: List[str] = []
+    for i in range(8):
+        base_row = _make_labeled_jsonl_row(
+            ts=f"{1725148900 + i}.0",
+            uid=f"CDupMany{i:02d}",
+            src_port=42000 + i,
+            label="Malicious" if i % 2 else "Benign",
+            detailed_label=f"SecretManyDetail{i}",
+        )
+        oid = list(iter_zeek_labeled_conn_lines([base_row], capture_id="cap-many"))[0].observation_id
+        expected_dup_oids.append(oid)
+        # First 3 IDs appear 3 times (+2 duplicates each), next 5 IDs appear 2 times (+1 duplicate each)
+        # Total duplicate occurrences = 3*2 + 5*1 = 11 across 8 unique observation_ids
+        repeats = 3 if i < 3 else 2
+        for _ in range(repeats):
+            many_lines.append(base_row)
+    many_lines.append(_make_labeled_jsonl_row(ts="1725149999.0", uid="CUniqueTail", label="Benign"))
+    many_log = tmp_path / "dup_many.conn-labeled.log"
+    many_log.write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as exc_many:
+        pilot_cli._load_single_capture(many_log, "cap-many")
+    msg_many = str(exc_many.value)
+    assert "11 duplicate record(s)" in msg_many
+    assert "8 unique observation_id(s)" in msg_many
+    assert "+3 more" in msg_many
+    sorted_dup_oids = sorted(expected_dup_oids)
+    for included_oid in sorted_dup_oids[:5]:
+        assert included_oid in msg_many
+    for omitted_oid in sorted_dup_oids[5:]:
+        assert omitted_oid not in msg_many
+    for forbidden in ("SecretManyDetail", "Benign", "Malicious", "CDupMany", "10.20.0.1"):
+        assert forbidden not in msg_many
+
+
+def test_evaluate_capture_rejects_duplicate_accepted_event_ids_before_modelling(monkeypatch):
+    """F08: evaluate_capture rejects duplicate accepted event IDs (including cross-split duration pairs) before modelling/scoring."""
+    import src.anomaly.evaluation as eval_mod
+
+    # 1. Cross-split duplicate: same observation_id with different duration landing in baseline (W0) vs test (W2)
+    base_ts = 1725148800  # multiple of 60
+    raw_lines = [
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CDupCrossSplit",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45000,
+            "id.resp_h": "10.30.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # availability_time = base_ts + 6 -> window 0 (baseline)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 65}.0",
+            "uid": "CValFlow",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45001,
+            "id.resp_h": "10.30.1.2",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 1 (validation)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CDupCrossSplit",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45000,
+            "id.resp_h": "10.30.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "150.0",  # availability_time = base_ts + 155 -> window 2 (test)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 130}.0",
+            "uid": "CTestFlow",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 45002,
+            "id.resp_h": "10.30.1.3",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 2 (test)
+        }),
+    ]
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="dup-dom"))
+    # Sanity check: the two duration variants truly share one observation_id across different windows
+    assert obs[0].observation_id == obs[2].observation_id
+    assert obs[0].end_epoch == Decimal(f"{base_ts + 6}.0")
+    assert obs[2].end_epoch == Decimal(f"{base_ts + 155}.0")
+
+    gt_map = {
+        obs[0].observation_id: GroundTruthRecord("cap-split", obs[0].observation_id, "SecretRawLabel", "MALICIOUS", "SecretDetail", 1),
+        obs[1].observation_id: GroundTruthRecord("cap-split", obs[1].observation_id, "Benign", "BENIGN", None, 2),
+        obs[3].observation_id: GroundTruthRecord("cap-split", obs[3].observation_id, "Benign", "BENIGN", None, 4),
+    }
+
+    def _forbid_call(*args, **kwargs):
+        raise AssertionError("Modelling or split planning must not execute when duplicate observation_ids are present")
+
+    monkeypatch.setattr(eval_mod, "plan_chronological_split", _forbid_call)
+    monkeypatch.setattr(eval_mod, "NewConnectionDetector", _forbid_call)
+    monkeypatch.setattr(eval_mod, "RareConnectionDetector", _forbid_call)
+    monkeypatch.setattr(eval_mod, "NodeDegreeAnomalyDetector", _forbid_call)
+
+    was_tracing_before = tracemalloc.is_tracing()
+    with pytest.raises(ValueError) as exc_split:
+        evaluate_capture(
+            obs,
+            gt_map,
+            capture_id="cap-split",
+            protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=True,
+        )
+    assert tracemalloc.is_tracing() == was_tracing_before
+    msg_split = str(exc_split.value)
+    assert "1 duplicate event(s)" in msg_split
+    assert "1 unique observation_id(s)" in msg_split
+    assert obs[0].observation_id in msg_split
+    for forbidden in ("SecretRawLabel", "MALICIOUS", "SecretDetail", "CDupCrossSplit", "10.30.0.1", "150.0"):
+        assert forbidden not in msg_split
+
+    # 2. Identical duplicate observations passed directly to evaluate_capture
+    ident_obs = [obs[1], obs[1], obs[3]]
+    with pytest.raises(ValueError) as exc_ident:
+        evaluate_capture(
+            ident_obs,
+            gt_map,
+            capture_id="cap-direct-ident",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=False,
+        )
+    msg_ident = str(exc_ident.value)
+    assert "1 duplicate event(s)" in msg_ident
+    assert "1 unique observation_id(s)" in msg_ident
+    assert obs[1].observation_id in msg_ident
+
+    # 3. Many duplicated accepted events (> sample bound): exact counts + bounded sample of 5 IDs
+    many_raw = [
+        json.dumps({
+            "ts": f"{base_ts + i * 10}.0",
+            "uid": f"CDupEv{i:02d}",
+            "id.orig_h": "10.30.0.1",
+            "id.orig_p": 46000 + i,
+            "id.resp_h": "10.30.1.9",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",
+        })
+        for i in range(7)
+    ]
+    base_many_obs = list(iter_zeek_conn_lines(many_raw, sensor_id="s1", routing_domain_id="dup-dom"))
+    # First 2 repeated 3x (+2 each), remaining 5 repeated 2x (+1 each) => 9 duplicate events across 7 unique IDs
+    many_obs = []
+    for idx, o in enumerate(base_many_obs):
+        many_obs.extend([o] * (3 if idx < 2 else 2))
+    many_gt = {
+        o.observation_id: GroundTruthRecord("cap-many-ev", o.observation_id, "Benign", "BENIGN", "SecretEvDetail", idx)
+        for idx, o in enumerate(base_many_obs, start=1)
+    }
+    with pytest.raises(ValueError) as exc_many:
+        evaluate_capture(
+            many_obs,
+            many_gt,
+            capture_id="cap-many-ev",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            config=AnalyticsConfig(window_seconds=60),
+            measure_memory=False,
+        )
+    msg_many = str(exc_many.value)
+    assert "9 duplicate event(s)" in msg_many
+    assert "7 unique observation_id(s)" in msg_many
+    assert "+2 more" in msg_many
+    sorted_oids = sorted(o.observation_id for o in base_many_obs)
+    for oid in sorted_oids[:5]:
+        assert oid in msg_many
+    for oid in sorted_oids[5:]:
+        assert oid not in msg_many
+    assert "SecretEvDetail" not in msg_many
+    assert "CDupEv" not in msg_many
+
+
+def test_evaluate_capture_checks_accepted_events_only_when_duplicate_excluded_by_timestamp_policy():
+    """F08: when a duplicate observation is excluded by END_TIME_REQUIRED, unique accepted events still evaluate."""
+    base_ts = 1725148800
+    raw_lines = [
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CExclDup",
+            "id.orig_h": "10.31.0.1",
+            "id.orig_p": 47000,
+            "id.resp_h": "10.31.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            # Missing duration -> excluded under END_TIME_REQUIRED
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CExclDup",
+            "id.orig_h": "10.31.0.1",
+            "id.orig_p": 47000,
+            "id.resp_h": "10.31.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # Accepted under END_TIME_REQUIRED
+        }),
+    ]
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="excl-dom"))
+    assert obs[0].observation_id == obs[1].observation_id
+    gt = {
+        obs[1].observation_id: GroundTruthRecord("cap-excl", obs[1].observation_id, "Benign", "BENIGN", None, 2)
+    }
+
+    rep = evaluate_capture(
+        obs,
+        gt,
+        capture_id="cap-excl",
+        protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+        config=AnalyticsConfig(timestamp_policy=TimestampAvailabilityPolicy.END_TIME_REQUIRED),
+        measure_memory=False,
+    )
+    assert rep.ingestion_quality["total_input"] == 2
+    assert rep.ingestion_quality["accepted"] == 1
+    assert rep.ingestion_quality["excluded_missing_end_ts"] == 1
+    assert rep.total_events_evaluated == 1
+
+
+def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_unique_fixture_results(tmp_path):
+    """F08: separate captures, report variants, manifest check, streaming parser/adapter, and unique fixture results stay unchanged."""
+    import scripts.run_anomaly_pilot as pilot_cli
+
+    # 1. Same observation_id across separate captures and report variants keeps its current meaning
+    base_ts = 1725148800
+    rows = [
+        _make_labeled_jsonl_row(ts=f"{base_ts + 10}.0", uid="CShared01", duration="1.0", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 70}.0", uid="CShared02", duration="1.0", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 130}.0", uid="CShared03", duration="1.0", label="Benign"),
+    ]
+    cap_a_log = tmp_path / "cap_a.conn-labeled.log"
+    cap_b_log = tmp_path / "cap_b.conn-labeled.log"
+    cap_a_log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    cap_b_log.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    obs_a, gt_a, _ = pilot_cli._load_single_capture(cap_a_log, "cap-alpha")
+    obs_b, gt_b, _ = pilot_cli._load_single_capture(cap_b_log, "cap-alpha")
+    assert [o.observation_id for o in obs_a] == [o.observation_id for o in obs_b]
+
+    # Separate evaluate_capture calls with identical IDs and report-variant capture_ids (mismatching gt.capture_id)
+    rep_var_1 = evaluate_capture(
+        obs_a,
+        gt_a,
+        capture_id="cap-alpha__2way",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60),
+        measure_memory=False,
+    )
+    rep_var_2 = evaluate_capture(
+        obs_a,
+        gt_a,
+        capture_id="cap-alpha__suppress_ll_mcast",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(
+            window_seconds=60,
+            d2_address_scope_policy=AddressScopePolicy.SUPPRESS_LINK_LOCAL_MULTICAST,
+        ),
+        measure_memory=False,
+    )
+    rep_separate = evaluate_capture(
+        obs_b,
+        gt_b,
+        capture_id="cap-beta-separate",
+        protocol=CaptureEvalProtocol.BENIGN_ONLY_FPR,
+        config=AnalyticsConfig(window_seconds=60),
+        measure_memory=False,
+    )
+    assert rep_var_1.total_events_evaluated == 3
+    assert rep_var_2.total_events_evaluated == 3
+    assert rep_separate.total_events_evaluated == 3
+
+    # 2. load_ground_truth_manifest keeps existing semantics (identical duplicates accepted; conflicting rejected)
+    rec1 = GroundTruthRecord("cap-m", "oid-1", "Benign", "BENIGN", "Det1", 1)
+    rec1_same = GroundTruthRecord("cap-m", "oid-1", "Benign", "BENIGN", "Det1", 1)
+    rec1_conflict = GroundTruthRecord("cap-m", "oid-1", "Malicious", "MALICIOUS", "Det2", 2)
+    same_manifest = tmp_path / "same_dup_manifest.jsonl"
+    write_ground_truth_manifest([rec1, rec1_same], same_manifest)
+    loaded_same = load_ground_truth_manifest(same_manifest)
+    assert loaded_same == {"oid-1": rec1}
+
+    conflict_manifest = tmp_path / "conflict_dup_manifest.jsonl"
+    write_ground_truth_manifest([rec1, rec1_conflict], conflict_manifest)
+    with pytest.raises(ValueError, match="Conflicting duplicate observation_id 'oid-1'"):
+        load_ground_truth_manifest(conflict_manifest)
+
+    # 3. Streaming parser and OfflineReplayAdapter stay unchanged (no unbounded ID set / rejection)
+    dup_log = tmp_path / "stream_dup.conn-labeled.log"
+    dup_log.write_text("\n".join([rows[0], rows[0]]) + "\n", encoding="utf-8")
+    streamed_gt: List[GroundTruthRecord] = []
+    with stream_zeek_labeled_conn_file(dup_log, capture_id="cap-stream", ground_truth_sink=streamed_gt) as stream:
+        streamed_obs = list(stream)
+    assert len(streamed_obs) == 2
+    assert len(streamed_gt) == 2
+    assert streamed_obs[0].observation_id == streamed_obs[1].observation_id
+    adapted_events, quality = OfflineReplayAdapter().adapt(streamed_obs)
+    assert quality.accepted == 2
+    assert len(adapted_events) == 2
+    ordered_events = list(OfflineReplayAdapter().iter_ordered_events(streamed_obs))
+    assert len(ordered_events) == 2
+
+    # 4. Deterministic synthetic fixture results & report schema are unchanged (platform-independent assertions)
+    expected_keys = [
+        "capture_id",
+        "protocol",
+        "config_fingerprint",
+        "config",
+        "ingestion_quality",
+        "split_plan",
+        "metrics_by_detector",
+        "benign_tail_metrics_by_detector",
+        "throughput_events_per_sec",
+        "elapsed_seconds",
+        "peak_memory_bytes",
+        "total_events_evaluated",
+    ]
+    expected_metric_keys = [
+        "detector_id",
+        "evaluation_unit",
+        "split_name",
+        "protocol",
+        "threshold_used",
+        "threshold_selection_status",
+        "threshold_selection_detail",
+        "tp",
+        "fp",
+        "tn",
+        "fn",
+        "precision",
+        "recall",
+        "f1",
+        "average_precision",
+        "fpr",
+        "false_findings_per_ip_day",
+        "distinct_subject_ips",
+        "span_seconds",
+        "ip_days",
+        "class_balance",
+        "excluded_counts",
+        "eligible_subset_metrics",
+        "top_false_positives",
+        "sample_true_positives",
+        "limitations",
+    ]
+    expected_ingestion_quality = {
+        "total_input": 387,
+        "accepted": 387,
+        "excluded_missing_start_ts": 0,
+        "excluded_missing_end_ts": 0,
+        "excluded_invalid_timestamp": 0,
+        "fallback_to_start_ts_count": 0,
+        "routing_domains": ["pilot-synthetic"],
+        "sensor_ids": ["pilot-sensor-1"],
+        "truncated_by_max_events": False,
+    }
+    expected_split_plan = {
+        "capture_id": "pilot-synthetic-1",
+        "protocol": "CHRONOLOGICAL_SPLIT",
+        "window_seconds": 300,
+        "first_window_start": "1725148800",
+        "last_window_end": "1725153300",
+        "val_start": "1725150600",
+        "test_start": "1725151500",
+        "tail_start": None,
+        "split_event_counts": {
+            "baseline": {"BENIGN": 136, "MALICIOUS": 0, "UNKNOWN": 6, "total": 142},
+            "validation": {"BENIGN": 69, "MALICIOUS": 14, "UNKNOWN": 3, "total": 86},
+            "test": {"BENIGN": 136, "MALICIOUS": 17, "UNKNOWN": 6, "total": 159},
+        },
+        "limitations": [],
+    }
+    expected_tsd_keys = [
+        "validation_positives",
+        "validation_negatives",
+        "default_threshold",
+        "selected_threshold",
+        "max_validation_fpr",
+        "fpr_budget_applied",
+        "fpr_budget_satisfied",
+        "validation_fpr_is_in_sample_only",
+        "validation_f1",
+        "validation_precision",
+        "validation_recall",
+        "validation_fpr",
+    ]
+    expected_sample_item_keys = [
+        "finding",
+        "ground_truth_raw_label",
+        "ground_truth_detailed_label",
+        "split_name",
+    ]
+    canon_hex_re = re.compile(r"\A[0-9a-f]{64}\Z")
+    fx_obs, fx_gt = build_deterministic_pilot_fixtures()
+    fx_valid_oids = set(fx_gt.keys())
+    fx_test_start = Decimal("1725151500")
+    fx_w11_start = Decimal("1725148800") + 11 * 300
+    fx_w13_start = Decimal("1725148800") + 13 * 300
+    fx_d1_fp_oid = next(
+        o.observation_id
+        for o in fx_obs
+        if fx_gt[o.observation_id].detailed_label == "BenignNewMirrorDrift"
+    )
+    fx_d2_tp_oid = next(
+        o.observation_id
+        for o in fx_obs
+        if fx_gt[o.observation_id].detailed_label == "RareCallback_Test"
+    )
+    fx_w13_src3_oids = sorted(
+        o.observation_id
+        for o in fx_obs
+        if o.src_ip == "10.10.0.3"
+        and o.end_epoch is not None
+        and fx_w13_start <= o.end_epoch < fx_w13_start + 300
+    )
+    fx_w11_src2_oids = sorted(
+        o.observation_id
+        for o in fx_obs
+        if o.src_ip == "10.10.0.2"
+        and o.end_epoch is not None
+        and fx_w11_start <= o.end_epoch < fx_w11_start + 300
+    )
+    assert len(fx_w13_src3_oids) == 21
+    assert len(fx_w11_src2_oids) == 10
+
+    common_detector_expectations = {
+        "D1_NEW_CONNECTION": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 16, "fp": 1, "tn": 135, "fn": 1,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 17, "benign": 136, "unknown_background": 6, "malicious_fraction_of_labeled": 17 / 153},
+            "eligible_subset_metrics": None,
+            "ip_days": 0.0625, "false_findings_per_ip_day": 16.0,
+            "tsd": {
+                "validation_positives": 14, "validation_negatives": 69,
+                "default_threshold": 0.5, "selected_threshold": 0.5,
+                "validation_f1": 26 / 27, "validation_precision": 1.0,
+                "validation_recall": 13 / 14, "validation_fpr": 0.0,
+            },
+            "fp_subjects": ["pilot-synthetic#10.10.0.2->pilot-synthetic#10.10.2.99"],
+            "fp_sup_counts": [1],
+            "tp_subjects": [f"pilot-synthetic#10.10.0.3->pilot-synthetic#10.10.60.{i}" for i in (15, 14, 13, 12, 11)],
+            "tp_sup_counts": [1, 1, 1, 1, 1],
+            "threshold_used": 0.5, "precision": 16 / 17, "recall": 16 / 17,
+            "f1": 16 / 17, "average_precision": 0.9477124183006537, "fpr": 1 / 136,
+        },
+        "D2_RARE_CONNECTION": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 1, "fp": 0, "tn": 136, "fn": 16,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 6, "d2_unseen_deferred": 17, "scope_suppressed": 0},
+            "class_balance": {"malicious": 17, "benign": 136, "unknown_background": 6, "malicious_fraction_of_labeled": 17 / 153},
+            "eligible_subset_metrics": {
+                "eligible_total": 136, "tp": 1, "fp": 0, "tn": 135, "fn": 0,
+                "precision": 1.0, "recall": 1.0, "f1": 1.0, "average_precision": 1.0, "fpr": 0.0,
+            },
+            "ip_days": 0.0625, "false_findings_per_ip_day": 0.0,
+            "tsd": {
+                "validation_positives": 14, "validation_negatives": 69,
+                "default_threshold": 3.0, "selected_threshold": 3.0,
+                "validation_f1": 2 / 15, "validation_precision": 1.0,
+                "validation_recall": 1 / 14, "validation_fpr": 0.0,
+            },
+            "fp_subjects": [],
+            "fp_sup_counts": [],
+            "tp_subjects": ["pilot-synthetic#10.10.0.1->pilot-synthetic#10.10.9.10"],
+            "tp_sup_counts": [1],
+            "threshold_used": 3.0, "precision": 1.0, "recall": 1 / 17,
+            "f1": 2 / 18, "average_precision": 0.1633986928104575, "fpr": 0.0,
+        },
+        "B0_STATIC_FLOW_BURST": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 12, "fp": 1, "tn": 135, "fn": 5,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 17, "benign": 136, "unknown_background": 6, "malicious_fraction_of_labeled": 17 / 153},
+            "eligible_subset_metrics": None,
+            "ip_days": 0.0625, "false_findings_per_ip_day": 16.0,
+            "tsd": {
+                "validation_positives": 14, "validation_negatives": 69,
+                "default_threshold": 1.0, "selected_threshold": 0.2,
+                "validation_f1": 20 / 24, "validation_precision": 1.0,
+                "validation_recall": 10 / 14, "validation_fpr": 0.0,
+            },
+            "fp_subjects": ["pilot-synthetic#10.10.0.2->pilot-synthetic#10.10.2.99"],
+            "fp_sup_counts": [1],
+            "tp_subjects": [f"pilot-synthetic#10.10.0.3->pilot-synthetic#10.10.60.{i}" for i in (15, 14, 13, 12, 11)],
+            "tp_sup_counts": [1, 1, 1, 1, 1],
+            "threshold_used": 0.2, "precision": 12 / 13, "recall": 12 / 17,
+            "f1": 0.8, "average_precision": 0.8309531065360763, "fpr": 1 / 136,
+        },
+        "D3_NODE_DEGREE": {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 1, "fp": 0, "tn": 35, "fn": 18,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 17, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 19, "benign": 35, "unknown_background": 12, "malicious_fraction_of_labeled": 19 / 54},
+            "eligible_subset_metrics": {
+                "eligible_total": 37, "tp": 1, "fp": 0, "tn": 34, "fn": 2,
+                "precision": 1.0, "recall": 1 / 3, "f1": 0.5, "average_precision": 0.38738738738738737, "fpr": 0.0,
+            },
+            "ip_days": 0.5, "false_findings_per_ip_day": 0.0,
+            "tsd": {
+                "validation_positives": 17, "validation_negatives": 15,
+                "default_threshold": 3.5, "selected_threshold": 3.5,
+                "validation_f1": 2 / 18, "validation_precision": 1.0,
+                "validation_recall": 1 / 17, "validation_fpr": 0.0,
+            },
+            "fp_subjects": [],
+            "fp_sup_counts": [],
+            "tp_subjects": ["pilot-synthetic#10.10.0.3"],
+            "tp_sup_counts": [21],
+            "threshold_used": 3.5, "precision": 1.0, "recall": 1 / 19,
+            "f1": 0.1, "average_precision": 0.38596491228070173, "fpr": 0.0,
+        },
+        "B0_STATIC_FLOW_RATE": {
+            "evaluation_unit": "SOURCE_WINDOW",
+            "tp": 1, "fp": 1, "tn": 15, "fn": 1,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 2, "benign": 16, "unknown_background": 6, "malicious_fraction_of_labeled": 2 / 18},
+            "eligible_subset_metrics": None,
+            "ip_days": 0.0625, "false_findings_per_ip_day": 16.0,
+            "tsd": {
+                "validation_positives": 3, "validation_negatives": 6,
+                "default_threshold": 1.0, "selected_threshold": 0.2,
+                "validation_f1": 0.8, "validation_precision": 1.0,
+                "validation_recall": 2 / 3, "validation_fpr": 0.0,
+            },
+            "fp_subjects": ["pilot-synthetic#10.10.0.2"],
+            "fp_sup_counts": [10],
+            "tp_subjects": ["pilot-synthetic#10.10.0.3"],
+            "tp_sup_counts": [21],
+            "threshold_used": 0.2, "precision": 0.5, "recall": 0.5,
+            "f1": 0.5, "average_precision": 0.5909090909090909, "fpr": 1 / 16,
+        },
+    }
+    b0_deg_expectations_by_fpr = {
+        0.01: {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 2, "fp": 1, "tn": 34, "fn": 17,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 19, "benign": 35, "unknown_background": 12, "malicious_fraction_of_labeled": 19 / 54},
+            "eligible_subset_metrics": None,
+            "ip_days": 0.5, "false_findings_per_ip_day": 2.0,
+            "tsd": {
+                "validation_positives": 17, "validation_negatives": 15,
+                "default_threshold": 1.0, "selected_threshold": 0.4,
+                "validation_f1": 4 / 19, "validation_precision": 1.0,
+                "validation_recall": 2 / 17, "validation_fpr": 0.0,
+            },
+            "fp_subjects": ["pilot-synthetic#10.10.0.2"],
+            "fp_sup_counts": [10],
+            "tp_subjects": ["pilot-synthetic#10.10.0.3", "pilot-synthetic#10.10.0.1"],
+            "tp_sup_counts": [21, 8],
+            "threshold_used": 0.4, "precision": 2 / 3, "recall": 2 / 19,
+            "f1": 4 / 22, "average_precision": 0.40253411306042886, "fpr": 1 / 35,
+        },
+        None: {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 19, "fp": 35, "tn": 0, "fn": 0,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "class_balance": {"malicious": 19, "benign": 35, "unknown_background": 12, "malicious_fraction_of_labeled": 19 / 54},
+            "eligible_subset_metrics": None,
+            "ip_days": 0.5, "false_findings_per_ip_day": 70.0,
+            "tsd": {
+                "validation_positives": 17, "validation_negatives": 15,
+                "default_threshold": 1.0, "selected_threshold": 0.1,
+                "validation_f1": 34 / 49, "validation_precision": 17 / 32,
+                "validation_recall": 1.0, "validation_fpr": 1.0,
+            },
+            "fp_subjects": [
+                "pilot-synthetic#10.10.0.2",
+                "pilot-synthetic#10.10.0.1",
+                "pilot-synthetic#10.10.0.1",
+                "pilot-synthetic#10.10.0.1",
+                "pilot-synthetic#10.10.0.2",
+            ],
+            "fp_sup_counts": [10, 9, 9, 9, 9],
+            "tp_subjects": [
+                "pilot-synthetic#10.10.0.3",
+                "pilot-synthetic#10.10.0.1",
+                "pilot-synthetic#10.10.60.1",
+                "pilot-synthetic#10.10.60.10",
+                "pilot-synthetic#10.10.60.11",
+            ],
+            "tp_sup_counts": [21, 8, 1, 1, 1],
+            "threshold_used": 0.1, "precision": 19 / 54, "recall": 1.0,
+            "f1": 38 / 73, "average_precision": 0.40253411306042886, "fpr": 1.0,
+        },
+    }
+
+    for fpr_budget, b0_deg_exp in b0_deg_expectations_by_fpr.items():
+        report_1 = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
+        report_2 = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
+        assert list(report_1.keys()) == expected_keys
+        assert report_1["capture_id"] == "pilot-synthetic-1"
+        assert report_1["protocol"] == "CHRONOLOGICAL_SPLIT"
+        assert report_1["config_fingerprint"] == "e2031462aacda47dbfee20bc9cbbf6bbaeb991454844761c338695e1bf5e7386"
+        assert report_1["ingestion_quality"] == expected_ingestion_quality
+        assert report_1["split_plan"] == expected_split_plan
+        assert report_1["benign_tail_metrics_by_detector"] == {}
+        assert report_1["total_events_evaluated"] == 387
+
+        expected_by_det = dict(common_detector_expectations)
+        expected_by_det["B0_STATIC_NODE_DEGREE"] = b0_deg_exp
+        assert set(report_1["metrics_by_detector"].keys()) == set(expected_by_det.keys())
+        for det_id, exp in expected_by_det.items():
+            m = report_1["metrics_by_detector"][det_id]
+            assert list(m.keys()) == expected_metric_keys
+            assert m["detector_id"] == det_id
+            assert m["evaluation_unit"] == exp["evaluation_unit"]
+            assert m["split_name"] == "test"
+            assert m["protocol"] == "CHRONOLOGICAL_SPLIT"
+            assert m["threshold_selection_status"] == "SELECTED_ON_VALIDATION"
+            assert m["limitations"] == []
+            for int_field in ("tp", "fp", "tn", "fn", "distinct_subject_ips"):
+                assert m[int_field] == exp[int_field]
+            assert m["excluded_counts"] == exp["excluded_counts"]
+            assert m["span_seconds"] == pytest.approx(1800.0, rel=1e-12, abs=1e-12)
+            assert m["ip_days"] == pytest.approx(exp["ip_days"], rel=1e-12, abs=1e-12)
+            assert m["false_findings_per_ip_day"] == pytest.approx(exp["false_findings_per_ip_day"], rel=1e-12, abs=1e-12)
+            for float_field in ("threshold_used", "precision", "recall", "f1", "average_precision", "fpr"):
+                assert m[float_field] == pytest.approx(exp[float_field], rel=1e-12, abs=1e-12)
+
+            # Verify threshold_selection_detail structure, exact integers/bools, and float tolerances
+            tsd = m["threshold_selection_detail"]
+            assert list(tsd.keys()) == expected_tsd_keys
+            assert tsd["validation_positives"] == exp["tsd"]["validation_positives"]
+            assert tsd["validation_negatives"] == exp["tsd"]["validation_negatives"]
+            assert tsd["max_validation_fpr"] == fpr_budget
+            assert tsd["fpr_budget_applied"] is (fpr_budget is not None)
+            assert tsd["fpr_budget_satisfied"] is (True if fpr_budget is not None else None)
+            assert tsd["validation_fpr_is_in_sample_only"] is True
+            for tsd_float in ("default_threshold", "selected_threshold", "validation_f1", "validation_precision", "validation_recall", "validation_fpr"):
+                assert tsd[tsd_float] == pytest.approx(exp["tsd"][tsd_float], rel=1e-12, abs=1e-12)
+
+            # Verify class_balance and eligible_subset_metrics
+            cb = m["class_balance"]
+            assert set(cb.keys()) == {"malicious", "benign", "unknown_background", "malicious_fraction_of_labeled"}
+            for cb_int in ("malicious", "benign", "unknown_background"):
+                assert cb[cb_int] == exp["class_balance"][cb_int]
+            assert cb["malicious_fraction_of_labeled"] == pytest.approx(
+                exp["class_balance"]["malicious_fraction_of_labeled"], rel=1e-12, abs=1e-12
+            )
+            if exp["eligible_subset_metrics"] is None:
+                assert m["eligible_subset_metrics"] is None
+            else:
+                esm = m["eligible_subset_metrics"]
+                for esm_int in ("eligible_total", "tp", "fp", "tn", "fn"):
+                    assert esm[esm_int] == exp["eligible_subset_metrics"][esm_int]
+                for esm_float in ("precision", "recall", "f1", "average_precision", "fpr"):
+                    assert esm[esm_float] == pytest.approx(exp["eligible_subset_metrics"][esm_float], rel=1e-12, abs=1e-12)
+
+            # Verify sample findings & exact supporting_observation_ids integrity
+            for bucket_name, exp_subjects, exp_sup_counts in (
+                ("top_false_positives", exp["fp_subjects"], exp["fp_sup_counts"]),
+                ("sample_true_positives", exp["tp_subjects"], exp["tp_sup_counts"]),
+            ):
+                items = m[bucket_name]
+                assert [item["finding"]["subject_id"] for item in items] == exp_subjects
+                assert [item["finding"]["total_supporting_observations"] for item in items] == exp_sup_counts
+                for item, expected_sup_n in zip(items, exp_sup_counts):
+                    assert list(item.keys()) == expected_sample_item_keys
+                    assert item["split_name"] == "test"
+                    finding = item["finding"]
+                    assert canon_hex_re.fullmatch(finding["finding_id"])
+                    sup_ids = finding["supporting_observation_ids"]
+                    assert len(sup_ids) == expected_sup_n
+                    assert sup_ids == sorted(set(sup_ids))
+                    assert all(canon_hex_re.fullmatch(oid) and oid in fx_valid_oids for oid in sup_ids)
+                    assert Decimal(finding["window_start"]) >= fx_test_start
+
+        # Exact supporting_observation_ids spot checks tied to fixture telemetry
+        assert report_1["metrics_by_detector"]["D1_NEW_CONNECTION"]["top_false_positives"][0]["finding"]["supporting_observation_ids"] == [fx_d1_fp_oid]
+        assert report_1["metrics_by_detector"]["D2_RARE_CONNECTION"]["sample_true_positives"][0]["finding"]["supporting_observation_ids"] == [fx_d2_tp_oid]
+        assert report_1["metrics_by_detector"]["D3_NODE_DEGREE"]["sample_true_positives"][0]["finding"]["supporting_observation_ids"] == fx_w13_src3_oids
+        assert report_1["metrics_by_detector"]["B0_STATIC_FLOW_RATE"]["top_false_positives"][0]["finding"]["supporting_observation_ids"] == fx_w11_src2_oids
+        assert report_1["metrics_by_detector"]["B0_STATIC_FLOW_RATE"]["sample_true_positives"][0]["finding"]["supporting_observation_ids"] == fx_w13_src3_oids
+
+        # Repeated runs must be strictly deterministic for all non-timing fields
+        det_1 = {
+            k: v
+            for k, v in report_1.items()
+            if k not in ("throughput_events_per_sec", "elapsed_seconds", "peak_memory_bytes")
+        }
+        det_2 = {
+            k: v
+            for k, v in report_2.items()
+            if k not in ("throughput_events_per_sec", "elapsed_seconds", "peak_memory_bytes")
+        }
+        assert det_1 == det_2
+
+
+def test_evaluate_capture_duplicate_error_redacts_and_bounds_message():
+    """F08 remediation: evaluate_capture redacts non-canonical/non-string IDs and capture_ids with fixed max message length."""
+    import src.anomaly.evaluation as eval_mod
+
+    max_len = getattr(eval_mod, "_MAX_DUPLICATE_ERROR_MESSAGE_CHARS", 600)
+    assert max_len <= 600
+
+    base_ts = 1725148800
+    base_obs = list(
+        iter_zeek_conn_lines(
+            [
+                json.dumps({
+                    "ts": f"{base_ts + 5}.0",
+                    "uid": "CSafeErr01",
+                    "id.orig_h": "10.40.0.1",
+                    "id.orig_p": 48000,
+                    "id.resp_h": "10.40.1.1",
+                    "id.resp_p": 443,
+                    "proto": "tcp",
+                    "duration": "1.0",
+                })
+            ],
+            sensor_id="s1",
+            routing_domain_id="safe-dom",
+        )
+    )[0]
+
+    # 1. Sensitive, oversized (100k chars), control-char, and non-canonical observation_ids
+    adversarial_oids = [
+        '{"label":"Malicious","raw":"secret-payload"}\r\n\x00\x1b[31m' + ("A" * 100_000),
+        "Malicious\tSecretLabel\nInjectedLine",
+        "obs-non-canonical-short",
+        "A" * 64,  # uppercase hex is NOT canonical lowercase sha256
+        ("0" * 64) + "\n",  # trailing newline must NOT match canonical
+    ]
+    for bad_oid in adversarial_oids:
+        bad_obs = replace(base_obs, observation_id=bad_oid)
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [bad_obs, bad_obs],
+                {},
+                capture_id="cap-safe",
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        assert "<redacted>" in msg
+        assert "<redacted:" not in msg
+        assert "1 duplicate event(s)" in msg
+        assert "1 unique observation_id(s)" in msg
+        for forbidden in ("Malicious", "secret-payload", "SecretLabel", "InjectedLine", "obs-non-canonical-short", "AAAA", "0" * 64):
+            assert forbidden not in msg
+
+    # 2. Sensitive, oversized (100k chars), control-char, and non-string capture_id values
+    adversarial_capture_ids = [
+        '{"label":"Malicious","raw":"cap-secret"}\r\n\x00\x1b[31m' + ("B" * 100_000),
+        "Malicious",
+        "cap\nINJECTED\r\t\x00",
+        123456789,
+        None,
+        b"raw-secret-bytes",
+        {"label": "Malicious"},
+        ["raw-capture-list"],
+    ]
+    for bad_cap in adversarial_capture_ids:
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [base_obs, base_obs],
+                {},
+                capture_id=bad_cap,  # type: ignore[arg-type]
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        assert base_obs.observation_id in msg  # canonical 64-hex ID IS printed
+        for forbidden in ("Malicious", "cap-secret", "INJECTED", "BBBB", "123456789", "raw-secret-bytes", "raw-capture-list"):
+            assert forbidden not in msg
+
+    # 3. Non-string observation_id raises ValueError (never TypeError), bounded and redacted
+    for non_str_oid in (12345, None, b"secret-bytes", {"label": "Malicious"}):
+        nonstr_obs = replace(base_obs, observation_id=non_str_oid)  # type: ignore[arg-type]
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [nonstr_obs, nonstr_obs],
+                {},
+                capture_id="cap-nonstr",
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        for forbidden in ("12345", "secret-bytes", "Malicious"):
+            assert forbidden not in msg
+
+    # 4. Worst-case message length with 5 canonical 64-hex IDs and overflow remains within fixed maximum
+    canon_oids = [f"{i:064x}" for i in range(1, 20)]
+    canon_obs = [replace(base_obs, observation_id=oid) for oid in canon_oids]
+    with pytest.raises(ValueError) as exc_canon:
+        evaluate_capture(
+            canon_obs + canon_obs,
+            {},
+            capture_id="ctu-idseval-6-benign-user-traffic-1__suppress_ll_mcast_3way_1pct",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            measure_memory=False,
+        )
+    msg_canon = str(exc_canon.value)
+    assert len(msg_canon) <= max_len
+    assert all(32 <= ord(ch) < 127 for ch in msg_canon)
+    assert "19 duplicate event(s)" in msg_canon
+    assert "19 unique observation_id(s)" in msg_canon
+    assert "+14 more" in msg_canon
+    for oid in canon_oids[:5]:
+        assert oid in msg_canon
+    for oid in canon_oids[5:]:
+        assert oid not in msg_canon
+
+
+def test_load_single_capture_duplicate_error_redacts_and_bounds_message(tmp_path, monkeypatch):
+    """F08 remediation: _load_single_capture redacts sensitive/oversized/control-char/non-string IDs and capture_ids."""
+    import scripts.run_anomaly_pilot as pilot_cli
+    import src.anomaly.evaluation as eval_mod
+
+    max_len = getattr(eval_mod, "_MAX_DUPLICATE_ERROR_MESSAGE_CHARS", 600)
+    assert max_len <= 600
+
+    base_ts = 1725148800
+    dup_rows = [
+        _make_labeled_jsonl_row(ts=f"{base_ts + 5}.0", uid="CLoadSafe01", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 5}.0", uid="CLoadSafe01", label="Malicious"),
+    ]
+    dup_log = tmp_path / "safe_err.conn-labeled.log"
+    dup_log.write_text("\n".join(dup_rows) + "\n", encoding="utf-8")
+
+    # 1. Sensitive, oversized (100k chars), control-char, and non-string capture_ids on real log file
+    for bad_cap in (
+        '{"label":"Malicious","raw":"loader-secret"}\r\n\x00\x1b[31m' + ("C" * 100_000),
+        "Malicious",
+        "cap\nINJECTED\r\t\x00",
+        123456789,
+        None,
+        {"label": "Malicious"},
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            pilot_cli._load_single_capture(dup_log, bad_cap)  # type: ignore[arg-type]
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        for forbidden in ("Malicious", "loader-secret", "INJECTED", "CCCC", "123456789"):
+            assert forbidden not in msg
+
+    # 2. Sensitive, oversized, control-char, and mixed non-string observation_ids in gt_records
+    class _FakeStream:
+        def __init__(self, records: List[GroundTruthRecord]) -> None:
+            self._records = records
+            self.summary = None
+
+        def __enter__(self) -> "_FakeStream":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def __iter__(self):
+            return iter([])
+
+    mixed_bad_oids = [
+        '{"label":"Malicious","raw":"gt-secret"}\r\n\x00' + ("D" * 100_000),
+        12345,
+        None,
+        b"gt-raw-bytes",
+        ("gt-tuple-secret", "Malicious"),
+        "obs-non-canonical-short",
+    ]
+
+    def _fake_stream_factory(file_path, *, capture_id, ground_truth_sink=None, **kwargs):
+        records = [
+            GroundTruthRecord(capture_id, oid, "Malicious", "MALICIOUS", "TopSecret", idx)  # type: ignore[arg-type]
+            for idx, oid in enumerate(mixed_bad_oids + mixed_bad_oids, start=1)
+        ]
+        if isinstance(ground_truth_sink, list):
+            ground_truth_sink.extend(records)
+        return _FakeStream(records)
+
+    monkeypatch.setattr(pilot_cli, "stream_zeek_labeled_conn_file", _fake_stream_factory)
+    with pytest.raises(ValueError) as exc_mixed:
+        pilot_cli._load_single_capture(dup_log, "cap-mixed")
+    msg_mixed = str(exc_mixed.value)
+    assert len(msg_mixed) <= max_len
+    assert all(32 <= ord(ch) < 127 for ch in msg_mixed)
+    assert "6 duplicate record(s)" in msg_mixed
+    assert "6 unique observation_id(s)" in msg_mixed
+    assert "+1 more" in msg_mixed
+    assert "<redacted>" in msg_mixed
+    assert "<redacted:" not in msg_mixed
+    for forbidden in ("Malicious", "gt-secret", "DDDD", "12345", "gt-raw-bytes", "gt-tuple-secret", "obs-non-canonical-short", "TopSecret"):
+        assert forbidden not in msg_mixed
+
+
+def test_str_subclass_and_string_enum_duplicate_ids_rejected_on_both_paths(tmp_path, monkeypatch):
+    """F08 R2: str subclasses and (str, Enum) equal to plain str must be caught by dict-equivalent uniqueness."""
+    import scripts.run_anomaly_pilot as pilot_cli
+    import src.anomaly.evaluation as eval_mod
+
+    class _StrSubclass(str):
+        pass
+
+    base_ts = 1725148800
+    raw_lines = [
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CEqSub01",
+            "id.orig_h": "10.50.0.1",
+            "id.orig_p": 49000,
+            "id.resp_h": "10.50.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 0 (baseline)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 65}.0",
+            "uid": "CEqVal01",
+            "id.orig_h": "10.50.0.1",
+            "id.orig_p": 49001,
+            "id.resp_h": "10.50.1.2",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 1 (validation)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 5}.0",
+            "uid": "CEqSub01",
+            "id.orig_h": "10.50.0.1",
+            "id.orig_p": 49000,
+            "id.resp_h": "10.50.1.1",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "150.0",  # window 2 (test)
+        }),
+        json.dumps({
+            "ts": f"{base_ts + 130}.0",
+            "uid": "CEqTest01",
+            "id.orig_h": "10.50.0.1",
+            "id.orig_p": 49002,
+            "id.resp_h": "10.50.1.3",
+            "id.resp_p": 443,
+            "proto": "tcp",
+            "duration": "1.0",  # window 2 (test)
+        }),
+    ]
+    obs = list(iter_zeek_conn_lines(raw_lines, sensor_id="s1", routing_domain_id="eq-dom"))
+    plain_oid = obs[0].observation_id
+    assert plain_oid == obs[2].observation_id
+
+    class _StrEnumId(str, Enum):
+        DUP = plain_oid
+
+    gt_map = {
+        plain_oid: GroundTruthRecord("cap-eq", plain_oid, "Malicious", "MALICIOUS", "SecretEq", 1),
+        obs[1].observation_id: GroundTruthRecord("cap-eq", obs[1].observation_id, "Benign", "BENIGN", None, 2),
+        obs[3].observation_id: GroundTruthRecord("cap-eq", obs[3].observation_id, "Benign", "BENIGN", None, 4),
+    }
+
+    def _forbid_split(*args, **kwargs):
+        raise AssertionError("plan_chronological_split must not execute on str-subclass/Enum duplicates")
+
+    monkeypatch.setattr(eval_mod, "plan_chronological_split", _forbid_split)
+
+    # 1. evaluate_capture: plain str in baseline + str subclass or string Enum in test (both orders)
+    for variant_oid in (_StrSubclass(plain_oid), _StrEnumId.DUP):
+        for pair_first_is_variant in (False, True):
+            obs_case = list(obs)
+            if pair_first_is_variant:
+                obs_case[0] = replace(obs[0], observation_id=variant_oid)
+            else:
+                obs_case[2] = replace(obs[2], observation_id=variant_oid)
+            with pytest.raises(ValueError) as exc_ev:
+                evaluate_capture(
+                    obs_case,
+                    gt_map,
+                    capture_id="cap-eq",
+                    protocol=CaptureEvalProtocol.CHRONOLOGICAL_SPLIT,
+                    config=AnalyticsConfig(window_seconds=60),
+                    measure_memory=False,
+                )
+            msg = str(exc_ev.value)
+            assert len(msg) <= eval_mod._MAX_DUPLICATE_ERROR_MESSAGE_CHARS
+            assert all(32 <= ord(ch) < 127 for ch in msg)
+            assert "1 duplicate event(s)" in msg
+            assert "1 unique observation_id(s)" in msg
+            assert "<redacted:" not in msg
+            assert "SecretEq" not in msg
+
+    # 2. _load_single_capture: plain str + str subclass or string Enum in gt_records (both orders)
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.summary = None
+
+        def __enter__(self) -> "_FakeStream":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def __iter__(self):
+            return iter([])
+
+    dummy_log = tmp_path / "eq_dup.conn-labeled.log"
+    dummy_log.write_text("", encoding="utf-8")
+
+    for variant_oid in (_StrSubclass(plain_oid), _StrEnumId.DUP):
+        for pair_first_is_variant in (False, True):
+            oids = [variant_oid, plain_oid] if pair_first_is_variant else [plain_oid, variant_oid]
+
+            def _make_stream(_path, *, capture_id, ground_truth_sink=None, _oids=oids, **kwargs):
+                if isinstance(ground_truth_sink, list):
+                    ground_truth_sink.extend(
+                        [
+                            GroundTruthRecord(capture_id, _oids[0], "Benign", "BENIGN", "SecretA", 1),
+                            GroundTruthRecord(capture_id, _oids[1], "Malicious", "MALICIOUS", "SecretB", 2),
+                        ]
+                    )
+                return _FakeStream()
+
+            monkeypatch.setattr(pilot_cli, "stream_zeek_labeled_conn_file", _make_stream)
+            with pytest.raises(ValueError) as exc_ld:
+                pilot_cli._load_single_capture(dummy_log, "cap-eq")
+            msg = str(exc_ld.value)
+            assert len(msg) <= eval_mod._MAX_DUPLICATE_ERROR_MESSAGE_CHARS
+            assert all(32 <= ord(ch) < 127 for ch in msg)
+            assert "1 duplicate record(s)" in msg
+            assert "1 unique observation_id(s)" in msg
+            assert "<redacted:" not in msg
+            for forbidden in ("Benign", "Malicious", "SecretA", "SecretB"):
+                assert forbidden not in msg
+
+
+def test_unhashable_observation_id_rejected_immediately_with_value_error_on_both_paths(tmp_path, monkeypatch):
+    """F08 R2: unique or repeated unhashable observation_ids fail at once with ValueError (never TypeError)."""
+    import scripts.run_anomaly_pilot as pilot_cli
+    import src.anomaly.evaluation as eval_mod
+
+    max_len = eval_mod._MAX_DUPLICATE_ERROR_MESSAGE_CHARS
+
+    # 1. _load_single_capture path: unique AND repeated unhashable observation_ids in gt_records
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.summary = None
+
+        def __enter__(self) -> "_FakeStream":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def __iter__(self):
+            return iter([])
+
+    dummy_log = tmp_path / "unhashable.conn-labeled.log"
+    dummy_log.write_text("", encoding="utf-8")
+
+    for bad_oids in (
+        [{"label": "Malicious", "raw": "secret-dict"}],  # unique unhashable dict
+        [["secret-list"]],  # unique unhashable list
+        [{"label": "Malicious"}, {"label": "Malicious"}],  # repeated unhashable dict
+    ):
+        def _make_stream(_path, *, capture_id, ground_truth_sink=None, _oids=bad_oids, **kwargs):
+            if isinstance(ground_truth_sink, list):
+                ground_truth_sink.extend(
+                    GroundTruthRecord(capture_id, oid, "Malicious", "MALICIOUS", "SecretDetail", idx)  # type: ignore[arg-type]
+                    for idx, oid in enumerate(_oids, start=1)
+                )
+            return _FakeStream()
+
+        monkeypatch.setattr(pilot_cli, "stream_zeek_labeled_conn_file", _make_stream)
+        with pytest.raises(ValueError) as exc_ld:
+            pilot_cli._load_single_capture(dummy_log, "cap-unhashable")
+        msg = str(exc_ld.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        assert "unhashable" in msg.lower()
+        assert "<redacted>" in msg
+        assert "<redacted:" not in msg
+        for forbidden in ("Malicious", "secret-dict", "secret-list", "SecretDetail"):
+            assert forbidden not in msg
+
+    # 2. evaluate_capture path: direct unhashable observation_id (unique) rejected with ValueError
+    #    both via adapter validation AND directly at _validate_unique_observation_ids
+    base_obs = list(
+        iter_zeek_conn_lines(
+            [
+                json.dumps({
+                    "ts": "1725148805.0",
+                    "uid": "CUnhash01",
+                    "id.orig_h": "10.60.0.1",
+                    "id.orig_p": 49100,
+                    "id.resp_h": "10.60.1.1",
+                    "id.resp_p": 443,
+                    "proto": "tcp",
+                    "duration": "1.0",
+                })
+            ],
+            sensor_id="s1",
+            routing_domain_id="uh-dom",
+        )
+    )[0]
+    for bad_oid in ({"label": "Malicious"}, ["secret-list"]):
+        unhash_obs = replace(base_obs, observation_id=bad_oid)  # type: ignore[arg-type]
+        with pytest.raises(ValueError) as exc_direct:
+            evaluate_capture(
+                [unhash_obs],
+                {},
+                capture_id="cap-uh-direct",
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg_direct = str(exc_direct.value)
+        assert len(msg_direct) <= max_len
+        for forbidden in ("Malicious", "secret-list"):
+            assert forbidden not in msg_direct
+
+    # Also verify evaluate_capture's own uniqueness gate rejects a unique unhashable event directly
+    fake_quality = SimpleNamespace(
+        excluded_missing_start_ts=0,
+        excluded_missing_end_ts=0,
+        excluded_invalid_timestamp=0,
+    )
+
+    def _fake_adapt(self, observations):
+        return [SimpleNamespace(observation_id={"label": "Malicious", "raw": "secret-event"})], fake_quality
+
+    monkeypatch.setattr(eval_mod.OfflineReplayAdapter, "adapt", _fake_adapt)
+    with pytest.raises(ValueError) as exc_gate:
+        evaluate_capture(
+            [],
+            {},
+            capture_id="cap-uh-gate",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            measure_memory=False,
+        )
+    msg_gate = str(exc_gate.value)
+    assert len(msg_gate) <= max_len
+    assert all(32 <= ord(ch) < 127 for ch in msg_gate)
+    assert "unhashable" in msg_gate.lower()
+    assert "<redacted>" in msg_gate
+    assert "<redacted:" not in msg_gate
+    for forbidden in ("Malicious", "secret-event"):
+        assert forbidden not in msg_gate
