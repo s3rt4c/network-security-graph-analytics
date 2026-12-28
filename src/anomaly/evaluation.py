@@ -23,8 +23,11 @@ from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
+import hashlib
 import json
 import math
+import re
+import struct
 import time
 import tracemalloc
 from types import MappingProxyType
@@ -1315,45 +1318,120 @@ class CaptureEvaluationReport:
         }
 
 
+_CANONICAL_OBSERVATION_ID_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE = 5
+_MAX_DUPLICATE_ERROR_MESSAGE_CHARS = 560
+
+
+def _fingerprint_redacted_value(value: Any) -> str:
+    """Return a short fixed-length ASCII fingerprint containing none of ``value``'s text."""
+    h = hashlib.sha256()
+    if value is None:
+        h.update(b"none:")
+    elif isinstance(value, bool):
+        h.update(b"bool:1" if value else b"bool:0")
+    elif isinstance(value, int):
+        h.update(b"int:")
+        byte_len = max(1, (int.bit_length(value) + 8) // 8)
+        h.update(int.to_bytes(value, byte_len, "big", signed=True))
+    elif isinstance(value, float):
+        h.update(b"float:")
+        h.update(struct.pack("!d", value))
+    elif isinstance(value, bytes):
+        h.update(b"bytes:")
+        h.update(bytes(value))
+    elif isinstance(value, bytearray):
+        h.update(b"bytearray:")
+        h.update(bytes(value))
+    elif isinstance(value, str):
+        h.update(b"str:")
+        h.update(str.__str__(value).encode("utf-8", errors="surrogatepass"))
+    else:
+        h.update(b"other:")
+        h.update(type(value).__qualname__.encode("utf-8", errors="replace"))
+        h.update(b":")
+        try:
+            serialized = json.dumps(value, sort_keys=True, ensure_ascii=True)
+        except Exception:
+            h.update(b"unserializable")
+        else:
+            h.update(serialized.encode("ascii"))
+    return f"<redacted:{h.hexdigest()[:12]}>"
+
+
+def _format_safe_observation_id(value: Any) -> str:
+    """Format canonical 64-hex SHA-256 observation IDs verbatim; redact all other values."""
+    if type(value) is str and _CANONICAL_OBSERVATION_ID_RE.fullmatch(value):
+        return f"'{value}'"
+    return _fingerprint_redacted_value(value)
 
 
 def _validate_unique_observation_ids(
-    observation_ids: Iterable[str],
+    observation_ids: Iterable[Any],
     *,
-    context: str,
+    scope: str,
     item_noun: str,
     max_sample: int = _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE,
 ) -> None:
     """Fail closed when any ``observation_id`` repeats within a single offline capture.
 
-    Raises ``ValueError`` with exact duplicate counts and a deterministic bounded sample of
-    repeated ``observation_id`` strings, without printing labels or raw records.
+    Raises ``ValueError`` with exact duplicate counts, a deterministic bounded sample
+    (printing only canonical 64-character lowercase hex SHA-256 IDs and replacing all
+    other values with fixed-length fingerprints), and a fixed maximum message length,
+    without printing capture names, labels, or raw records.
     """
-    seen: Set[str] = set()
-    duplicate_ids: Set[str] = set()
+    seen_hashable: Set[Tuple[type, Any]] = set()
+    seen_unhashable: List[Tuple[type, Any]] = []
+    dup_hashable: Set[Tuple[type, Any]] = set()
+    dup_unhashable: List[Tuple[type, Any]] = []
+    duplicate_tokens: List[str] = []
     duplicate_occurrences = 0
+    distinct_duplicates = 0
 
     for oid in observation_ids:
-        if oid in seen:
-            duplicate_occurrences += 1
-            duplicate_ids.add(oid)
+        key = (type(oid), oid)
+        try:
+            is_seen = key in seen_hashable
+        except TypeError:
+            is_seen = any(t is key[0] and v == key[1] for t, v in seen_unhashable)
+            if is_seen:
+                duplicate_occurrences += 1
+                if not any(t is key[0] and v == key[1] for t, v in dup_unhashable):
+                    dup_unhashable.append(key)
+                    distinct_duplicates += 1
+                    duplicate_tokens.append(_format_safe_observation_id(oid))
+            else:
+                seen_unhashable.append(key)
         else:
-            seen.add(oid)
+            if is_seen:
+                duplicate_occurrences += 1
+                if key not in dup_hashable:
+                    dup_hashable.add(key)
+                    distinct_duplicates += 1
+                    duplicate_tokens.append(_format_safe_observation_id(oid))
+            else:
+                seen_hashable.add(key)
 
     if duplicate_occurrences > 0:
-        distinct_duplicates = len(duplicate_ids)
-        sample = sorted(duplicate_ids)[:max_sample]
-        sample_items = ", ".join(repr(oid) for oid in sample)
+        effective_max_sample = (
+            max(1, min(max_sample, _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE))
+            if isinstance(max_sample, int) and not isinstance(max_sample, bool)
+            else _MAX_DUPLICATE_OBSERVATION_ID_SAMPLE
+        )
+        sample = sorted(duplicate_tokens)[:effective_max_sample]
+        sample_items = ", ".join(sample)
         if distinct_duplicates > len(sample):
             sample_str = f"[{sample_items}, ... (+{distinct_duplicates - len(sample)} more)]"
         else:
             sample_str = f"[{sample_items}]"
-        raise ValueError(
-            f"Duplicate observation_id detected in {context}: "
+        message = (
+            f"Duplicate observation_id detected in {scope}: "
             f"{duplicate_occurrences} duplicate {item_noun}(s) across "
             f"{distinct_duplicates} unique observation_id(s) (sample: {sample_str})"
         )
+        if len(message) > _MAX_DUPLICATE_ERROR_MESSAGE_CHARS:
+            message = message[: _MAX_DUPLICATE_ERROR_MESSAGE_CHARS - 3] + "..."
+        raise ValueError(message)
 
 
 def evaluate_capture(
@@ -1396,7 +1474,7 @@ def evaluate_capture(
     events, quality = adapter.adapt(observations)
     _validate_unique_observation_ids(
         (ev.observation_id for ev in events),
-        context=f"accepted events for capture {capture_id!r}",
+        scope="accepted capture events",
         item_noun="event",
     )
     missing_ts_or_end = (

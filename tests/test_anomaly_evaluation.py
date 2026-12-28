@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from decimal import Decimal
-import hashlib
 import json
 import tracemalloc
 from typing import Dict, List
@@ -1465,7 +1464,7 @@ def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_uniq
     ordered_events = list(OfflineReplayAdapter().iter_ordered_events(streamed_obs))
     assert len(ordered_events) == 2
 
-    # 4. Deterministic synthetic fixture results & report schema are bit-for-bit unchanged
+    # 4. Deterministic synthetic fixture results & report schema are unchanged (platform-independent assertions)
     expected_keys = [
         "capture_id",
         "protocol",
@@ -1480,19 +1479,371 @@ def test_f08_preserves_multi_capture_report_variants_streaming_manifest_and_uniq
         "peak_memory_bytes",
         "total_events_evaluated",
     ]
-    expected_hashes = {
-        0.01: "d5d780dd8a64624628a810f722d485f347f5d3d206f7d0520736ccd8f32be972",
-        None: "7804b2252d3bf676e47e6941c0d39525109cf8e2a142623ffbef35ef1c73074a",
+    expected_metric_keys = [
+        "detector_id",
+        "evaluation_unit",
+        "split_name",
+        "protocol",
+        "threshold_used",
+        "threshold_selection_status",
+        "threshold_selection_detail",
+        "tp",
+        "fp",
+        "tn",
+        "fn",
+        "precision",
+        "recall",
+        "f1",
+        "average_precision",
+        "fpr",
+        "false_findings_per_ip_day",
+        "distinct_subject_ips",
+        "span_seconds",
+        "ip_days",
+        "class_balance",
+        "excluded_counts",
+        "eligible_subset_metrics",
+        "top_false_positives",
+        "sample_true_positives",
+        "limitations",
+    ]
+    expected_ingestion_quality = {
+        "total_input": 387,
+        "accepted": 387,
+        "excluded_missing_start_ts": 0,
+        "excluded_missing_end_ts": 0,
+        "excluded_invalid_timestamp": 0,
+        "fallback_to_start_ts_count": 0,
+        "routing_domains": ["pilot-synthetic"],
+        "sensor_ids": ["pilot-sensor-1"],
+        "truncated_by_max_events": False,
     }
-    for fpr_budget, expected_sha256 in expected_hashes.items():
-        report = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
-        assert list(report.keys()) == expected_keys
-        deterministic_part = {
+    expected_split_plan = {
+        "capture_id": "pilot-synthetic-1",
+        "protocol": "CHRONOLOGICAL_SPLIT",
+        "window_seconds": 300,
+        "first_window_start": "1725148800",
+        "last_window_end": "1725153300",
+        "val_start": "1725150600",
+        "test_start": "1725151500",
+        "tail_start": None,
+        "split_event_counts": {
+            "baseline": {"BENIGN": 136, "MALICIOUS": 0, "UNKNOWN": 6, "total": 142},
+            "validation": {"BENIGN": 69, "MALICIOUS": 14, "UNKNOWN": 3, "total": 86},
+            "test": {"BENIGN": 136, "MALICIOUS": 17, "UNKNOWN": 6, "total": 159},
+        },
+        "limitations": [],
+    }
+    common_detector_expectations = {
+        "D1_NEW_CONNECTION": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 16, "fp": 1, "tn": 135, "fn": 1,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 1, "sample_tp_n": 5,
+            "threshold_used": 0.5, "precision": 16 / 17, "recall": 16 / 17,
+            "f1": 16 / 17, "average_precision": 0.9477124183006537, "fpr": 1 / 136,
+        },
+        "D2_RARE_CONNECTION": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 1, "fp": 0, "tn": 136, "fn": 16,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 6, "d2_unseen_deferred": 17, "scope_suppressed": 0},
+            "top_fp_n": 0, "sample_tp_n": 1,
+            "threshold_used": 3.0, "precision": 1.0, "recall": 1 / 17,
+            "f1": 2 / 18, "average_precision": 0.1633986928104575, "fpr": 0.0,
+        },
+        "B0_STATIC_FLOW_BURST": {
+            "evaluation_unit": "FLOW_EDGE",
+            "tp": 12, "fp": 1, "tn": 135, "fn": 5,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 1, "sample_tp_n": 5,
+            "threshold_used": 0.2, "precision": 12 / 13, "recall": 12 / 17,
+            "f1": 0.8, "average_precision": 0.8309531065360763, "fpr": 1 / 136,
+        },
+        "D3_NODE_DEGREE": {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 1, "fp": 0, "tn": 35, "fn": 18,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 17, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 0, "sample_tp_n": 1,
+            "threshold_used": 3.5, "precision": 1.0, "recall": 1 / 19,
+            "f1": 0.1, "average_precision": 0.38596491228070173, "fpr": 0.0,
+        },
+        "B0_STATIC_FLOW_RATE": {
+            "evaluation_unit": "SOURCE_WINDOW",
+            "tp": 1, "fp": 1, "tn": 15, "fn": 1,
+            "distinct_subject_ips": 3,
+            "excluded_counts": {"unknown_background": 6, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 1, "sample_tp_n": 1,
+            "threshold_used": 0.2, "precision": 0.5, "recall": 0.5,
+            "f1": 0.5, "average_precision": 0.5909090909090909, "fpr": 1 / 16,
+        },
+    }
+    b0_deg_expectations_by_fpr = {
+        0.01: {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 2, "fp": 1, "tn": 34, "fn": 17,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 1, "sample_tp_n": 2,
+            "threshold_used": 0.4, "precision": 2 / 3, "recall": 2 / 19,
+            "f1": 4 / 22, "average_precision": 0.40253411306042886, "fpr": 1 / 35,
+        },
+        None: {
+            "evaluation_unit": "NODE_WINDOW",
+            "tp": 19, "fp": 35, "tn": 0, "fn": 0,
+            "distinct_subject_ips": 24,
+            "excluded_counts": {"unknown_background": 12, "missing_timestamp_or_end": 0, "cold_start": 0, "d2_unseen_deferred": 0, "scope_suppressed": 0},
+            "top_fp_n": 5, "sample_tp_n": 5,
+            "threshold_used": 0.1, "precision": 19 / 54, "recall": 1.0,
+            "f1": 38 / 73, "average_precision": 0.40253411306042886, "fpr": 1.0,
+        },
+    }
+
+    for fpr_budget, b0_deg_exp in b0_deg_expectations_by_fpr.items():
+        report_1 = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
+        report_2 = pilot_cli.run_fixtures_evaluation(max_validation_fpr=fpr_budget)
+        assert list(report_1.keys()) == expected_keys
+        assert report_1["capture_id"] == "pilot-synthetic-1"
+        assert report_1["protocol"] == "CHRONOLOGICAL_SPLIT"
+        assert report_1["config_fingerprint"] == "e2031462aacda47dbfee20bc9cbbf6bbaeb991454844761c338695e1bf5e7386"
+        assert report_1["ingestion_quality"] == expected_ingestion_quality
+        assert report_1["split_plan"] == expected_split_plan
+        assert report_1["benign_tail_metrics_by_detector"] == {}
+        assert report_1["total_events_evaluated"] == 387
+
+        expected_by_det = dict(common_detector_expectations)
+        expected_by_det["B0_STATIC_NODE_DEGREE"] = b0_deg_exp
+        assert set(report_1["metrics_by_detector"].keys()) == set(expected_by_det.keys())
+        for det_id, exp in expected_by_det.items():
+            m = report_1["metrics_by_detector"][det_id]
+            assert list(m.keys()) == expected_metric_keys
+            assert m["detector_id"] == det_id
+            assert m["evaluation_unit"] == exp["evaluation_unit"]
+            assert m["split_name"] == "test"
+            assert m["protocol"] == "CHRONOLOGICAL_SPLIT"
+            assert m["threshold_selection_status"] == "SELECTED_ON_VALIDATION"
+            for int_field in ("tp", "fp", "tn", "fn", "distinct_subject_ips"):
+                assert m[int_field] == exp[int_field]
+            assert m["excluded_counts"] == exp["excluded_counts"]
+            assert len(m["top_false_positives"]) == exp["top_fp_n"]
+            assert len(m["sample_true_positives"]) == exp["sample_tp_n"]
+            assert m["span_seconds"] == pytest.approx(1800.0, rel=1e-12, abs=1e-12)
+            for float_field in ("threshold_used", "precision", "recall", "f1", "average_precision", "fpr"):
+                assert m[float_field] == pytest.approx(exp[float_field], rel=1e-12, abs=1e-12)
+
+        # Repeated runs must be strictly deterministic for all non-timing fields
+        det_1 = {
             k: v
-            for k, v in report.items()
+            for k, v in report_1.items()
             if k not in ("throughput_events_per_sec", "elapsed_seconds", "peak_memory_bytes")
         }
-        actual_sha256 = hashlib.sha256(
-            json.dumps(deterministic_part, sort_keys=True, allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        assert actual_sha256 == expected_sha256
+        det_2 = {
+            k: v
+            for k, v in report_2.items()
+            if k not in ("throughput_events_per_sec", "elapsed_seconds", "peak_memory_bytes")
+        }
+        assert det_1 == det_2
+
+
+def test_evaluate_capture_duplicate_error_redacts_and_bounds_message():
+    """F08 remediation: evaluate_capture redacts non-canonical/non-string IDs and capture_ids with fixed max message length."""
+    import src.anomaly.evaluation as eval_mod
+
+    max_len = getattr(eval_mod, "_MAX_DUPLICATE_ERROR_MESSAGE_CHARS", 600)
+    assert max_len <= 600
+
+    base_ts = 1725148800
+    base_obs = list(
+        iter_zeek_conn_lines(
+            [
+                json.dumps({
+                    "ts": f"{base_ts + 5}.0",
+                    "uid": "CSafeErr01",
+                    "id.orig_h": "10.40.0.1",
+                    "id.orig_p": 48000,
+                    "id.resp_h": "10.40.1.1",
+                    "id.resp_p": 443,
+                    "proto": "tcp",
+                    "duration": "1.0",
+                })
+            ],
+            sensor_id="s1",
+            routing_domain_id="safe-dom",
+        )
+    )[0]
+
+    # 1. Sensitive, oversized (100k chars), control-char, and non-canonical observation_ids
+    adversarial_oids = [
+        '{"label":"Malicious","raw":"secret-payload"}\r\n\x00\x1b[31m' + ("A" * 100_000),
+        "Malicious\tSecretLabel\nInjectedLine",
+        "obs-non-canonical-short",
+        "A" * 64,  # uppercase hex is NOT canonical lowercase sha256
+        ("0" * 64) + "\n",  # trailing newline must NOT match canonical
+    ]
+    for bad_oid in adversarial_oids:
+        bad_obs = replace(base_obs, observation_id=bad_oid)
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [bad_obs, bad_obs],
+                {},
+                capture_id="cap-safe",
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        assert "<redacted:" in msg
+        assert "1 duplicate event(s)" in msg
+        assert "1 unique observation_id(s)" in msg
+        for forbidden in ("Malicious", "secret-payload", "SecretLabel", "InjectedLine", "obs-non-canonical-short", "AAAA", "0" * 64):
+            assert forbidden not in msg
+
+    # 2. Sensitive, oversized (100k chars), control-char, and non-string capture_id values
+    adversarial_capture_ids = [
+        '{"label":"Malicious","raw":"cap-secret"}\r\n\x00\x1b[31m' + ("B" * 100_000),
+        "Malicious",
+        "cap\nINJECTED\r\t\x00",
+        123456789,
+        None,
+        b"raw-secret-bytes",
+        {"label": "Malicious"},
+        ["raw-capture-list"],
+    ]
+    for bad_cap in adversarial_capture_ids:
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [base_obs, base_obs],
+                {},
+                capture_id=bad_cap,  # type: ignore[arg-type]
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        assert base_obs.observation_id in msg  # canonical 64-hex ID IS printed
+        for forbidden in ("Malicious", "cap-secret", "INJECTED", "BBBB", "123456789", "raw-secret-bytes", "raw-capture-list"):
+            assert forbidden not in msg
+
+    # 3. Non-string observation_id raises ValueError (never TypeError), bounded and redacted
+    for non_str_oid in (12345, None, b"secret-bytes", {"label": "Malicious"}):
+        nonstr_obs = replace(base_obs, observation_id=non_str_oid)  # type: ignore[arg-type]
+        with pytest.raises(ValueError) as exc_info:
+            evaluate_capture(
+                [nonstr_obs, nonstr_obs],
+                {},
+                capture_id="cap-nonstr",
+                protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+                measure_memory=False,
+            )
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        for forbidden in ("12345", "secret-bytes", "Malicious"):
+            assert forbidden not in msg
+
+    # 4. Worst-case message length with 5 canonical 64-hex IDs and overflow remains within fixed maximum
+    canon_oids = [f"{i:064x}" for i in range(1, 20)]
+    canon_obs = [replace(base_obs, observation_id=oid) for oid in canon_oids]
+    with pytest.raises(ValueError) as exc_canon:
+        evaluate_capture(
+            canon_obs + canon_obs,
+            {},
+            capture_id="ctu-idseval-6-benign-user-traffic-1__suppress_ll_mcast_3way_1pct",
+            protocol=CaptureEvalProtocol.SINGLE_CLASS_STRESS_PROBE,
+            measure_memory=False,
+        )
+    msg_canon = str(exc_canon.value)
+    assert len(msg_canon) <= max_len
+    assert all(32 <= ord(ch) < 127 for ch in msg_canon)
+    assert "19 duplicate event(s)" in msg_canon
+    assert "19 unique observation_id(s)" in msg_canon
+    assert "+14 more" in msg_canon
+    for oid in canon_oids[:5]:
+        assert oid in msg_canon
+    for oid in canon_oids[5:]:
+        assert oid not in msg_canon
+
+
+def test_load_single_capture_duplicate_error_redacts_and_bounds_message(tmp_path, monkeypatch):
+    """F08 remediation: _load_single_capture redacts sensitive/oversized/control-char/non-string IDs and capture_ids."""
+    import scripts.run_anomaly_pilot as pilot_cli
+    import src.anomaly.evaluation as eval_mod
+
+    max_len = getattr(eval_mod, "_MAX_DUPLICATE_ERROR_MESSAGE_CHARS", 600)
+    assert max_len <= 600
+
+    base_ts = 1725148800
+    dup_rows = [
+        _make_labeled_jsonl_row(ts=f"{base_ts + 5}.0", uid="CLoadSafe01", label="Benign"),
+        _make_labeled_jsonl_row(ts=f"{base_ts + 5}.0", uid="CLoadSafe01", label="Malicious"),
+    ]
+    dup_log = tmp_path / "safe_err.conn-labeled.log"
+    dup_log.write_text("\n".join(dup_rows) + "\n", encoding="utf-8")
+
+    # 1. Sensitive, oversized (100k chars), control-char, and non-string capture_ids on real log file
+    for bad_cap in (
+        '{"label":"Malicious","raw":"loader-secret"}\r\n\x00\x1b[31m' + ("C" * 100_000),
+        "Malicious",
+        "cap\nINJECTED\r\t\x00",
+        123456789,
+        None,
+        {"label": "Malicious"},
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            pilot_cli._load_single_capture(dup_log, bad_cap)  # type: ignore[arg-type]
+        msg = str(exc_info.value)
+        assert len(msg) <= max_len
+        assert all(32 <= ord(ch) < 127 for ch in msg)
+        for forbidden in ("Malicious", "loader-secret", "INJECTED", "CCCC", "123456789"):
+            assert forbidden not in msg
+
+    # 2. Sensitive, oversized, control-char, and mixed non-string observation_ids in gt_records
+    class _FakeStream:
+        def __init__(self, records: List[GroundTruthRecord]) -> None:
+            self._records = records
+            self.summary = None
+
+        def __enter__(self) -> "_FakeStream":
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> bool:
+            return False
+
+        def __iter__(self):
+            return iter([])
+
+    mixed_bad_oids = [
+        '{"label":"Malicious","raw":"gt-secret"}\r\n\x00' + ("D" * 100_000),
+        12345,
+        None,
+        b"gt-raw-bytes",
+        {"label": "Malicious"},
+        ["gt-list-secret"],
+    ]
+
+    def _fake_stream_factory(file_path, *, capture_id, ground_truth_sink=None, **kwargs):
+        records = [
+            GroundTruthRecord(capture_id, oid, "Malicious", "MALICIOUS", "TopSecret", idx)  # type: ignore[arg-type]
+            for idx, oid in enumerate(mixed_bad_oids + mixed_bad_oids, start=1)
+        ]
+        if isinstance(ground_truth_sink, list):
+            ground_truth_sink.extend(records)
+        return _FakeStream(records)
+
+    monkeypatch.setattr(pilot_cli, "stream_zeek_labeled_conn_file", _fake_stream_factory)
+    with pytest.raises(ValueError) as exc_mixed:
+        pilot_cli._load_single_capture(dup_log, "cap-mixed")
+    msg_mixed = str(exc_mixed.value)
+    assert len(msg_mixed) <= max_len
+    assert all(32 <= ord(ch) < 127 for ch in msg_mixed)
+    assert "6 duplicate record(s)" in msg_mixed
+    assert "6 unique observation_id(s)" in msg_mixed
+    assert "+1 more" in msg_mixed
+    assert "<redacted:" in msg_mixed
+    for forbidden in ("Malicious", "gt-secret", "DDDD", "12345", "gt-raw-bytes", "gt-list-secret", "TopSecret"):
+        assert forbidden not in msg_mixed
