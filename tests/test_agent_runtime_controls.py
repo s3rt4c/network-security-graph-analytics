@@ -1426,3 +1426,58 @@ def test_f10_04_huge_reported_reasoning_tokens_aborts_cleanly() -> None:
     assert result.abort_reason == "MODEL_BAD_RESPONSE"
     assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
     assert json.dumps([result.brief, result.trace, result.claimcheck])
+
+
+def test_f10_05_direct_adapter_reasoning_tokens_enforces_total_budget_before_tool() -> None:
+    port = FakePort()
+    model = ScriptedModel(
+        [
+            lambda r: ModelResponse(
+                diagnose(r), input_tokens=15_900, output_tokens=100, reasoning_tokens=101
+            ),
+            submit(),
+        ]
+    )
+    result = run(
+        port,
+        model=model,
+        policy="tool-using",
+        budgets=Budgets(total_tokens=16_000, input_context_tokens=20_000),
+    )
+    assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert [c[0] for c in port.calls] == ["alert_graph"]
+    assert result.brief["run"]["tool_calls"] == 1
+    assert result.brief["run"]["tokens"] == 16_001
+    assert result.brief["run"]["tokens_estimated"] is False
+    model_event = [e for e in result.trace if e["event"] == "model"][0]
+    assert model_event["input_tokens"] == 15_900
+    assert model_event["output_tokens"] == 101
+    assert model_event["input_tokens_estimated"] is False
+    assert model_event["output_tokens_estimated"] is False
+
+
+def test_f10_05_direct_adapter_reasoning_tokens_enforces_output_limit_repair() -> None:
+    model = ScriptedModel(
+        [
+            ModelResponse(submit(), input_tokens=100, output_tokens=20, reasoning_tokens=4_097),
+            ModelResponse(submit(), input_tokens=100, output_tokens=50),
+        ]
+    )
+    result = run(FakePort(), model=model, policy="one-shot")
+    assert result.abort_reason is None
+    assert result.final_disposition == "INVESTIGATE_FURTHER"
+    assert result.brief["run"]["repairs"] == 1
+    assert "PREVIOUS OUTPUT_TOO_LARGE" in model.requests[1].user
+    assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TOO_LARGE" for e in result.trace)
+
+    # Three consecutive breaches abort via INVALID_MODEL_OUTPUT -> INSUFFICIENT_EVIDENCE.
+    exhausted = run(
+        FakePort(),
+        model=ScriptedModel(
+            [ModelResponse(submit(), input_tokens=100, output_tokens=20, reasoning_tokens=4_097)] * 3
+        ),
+        policy="one-shot",
+    )
+    assert exhausted.abort_reason == "INVALID_MODEL_OUTPUT"
+    assert exhausted.final_disposition == "INSUFFICIENT_EVIDENCE"

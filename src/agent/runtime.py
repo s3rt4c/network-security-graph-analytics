@@ -562,6 +562,74 @@ class _Run:
             return counted
         raise _Abort(f"MODEL_{BAD_RESPONSE}")
 
+    def _reconcile_usage(
+        self,
+        *,
+        raw_text: str,
+        estimate: int,
+        chars_per_token: int,
+        used_in: Any,
+        used_out: Any,
+        used_reasoning: Any,
+        used_text: Any,
+        used_total: Any,
+    ) -> Tuple[int, int, bool, bool, Optional[int]]:
+        """
+        Single-point usage accounting for every model adapter.
+
+        Returns `(input_tokens, output_tokens, input_estimated, output_estimated, reported_output_bound)`.
+        Raises `ModelError(BAD_RESPONSE)` on contradictory or unattributable `total_tokens`.
+        """
+        in_reported = type(used_in) is int and used_in >= 0
+        out_reported = type(used_out) is int and used_out >= 0
+        reasoning_reported = type(used_reasoning) is int and used_reasoning >= 0
+        text_reported = type(used_text) is int and used_text >= 0
+        total_reported = type(used_total) is int and used_total >= 0
+
+        known_out_parts = (used_reasoning if reasoning_reported else 0) + (
+            used_text if text_reported else 0
+        )
+
+        if total_reported:
+            if in_reported and out_reported:
+                effective_out = max(used_out, known_out_parts)
+                if used_in + effective_out != used_total:
+                    raise ModelError(BAD_RESPONSE)
+                return used_in, effective_out, False, False, effective_out
+            if in_reported:
+                derived_out = used_total - used_in
+                if derived_out < 0 or derived_out < known_out_parts:
+                    raise ModelError(BAD_RESPONSE)
+                return used_in, derived_out, False, False, derived_out
+            if out_reported:
+                if known_out_parts > used_out:
+                    raise ModelError(BAD_RESPONSE)
+                derived_in = used_total - used_out
+                if derived_in < 0:
+                    raise ModelError(BAD_RESPONSE)
+                return derived_in, used_out, False, False, used_out
+            raise ModelError(BAD_RESPONSE)
+
+        in_final = used_in if in_reported else estimate
+        in_estimated = not in_reported
+
+        if out_reported:
+            out_final = max(used_out, known_out_parts)
+            return in_final, out_final, in_estimated, False, out_final
+
+        visible_out_est = len(raw_text) // chars_per_token + 1
+        if text_reported:
+            out_final = max(known_out_parts, visible_out_est)
+        elif reasoning_reported:
+            out_final = used_reasoning + visible_out_est
+        else:
+            out_final = visible_out_est
+
+        reported_out_bound: Optional[int] = (
+            known_out_parts if (reasoning_reported or text_reported) else None
+        )
+        return in_final, out_final, in_estimated, True, reported_out_bound
+
     def _model_turn(self, forced_submit: bool) -> Optional[Submit]:
         budgets = self.budgets
         if self.model_turns >= budgets.model_turns:
@@ -613,13 +681,19 @@ class _Run:
             used_in = response.input_tokens
             used_out = response.output_tokens
             used_reasoning = response.reasoning_tokens
+            used_text = response.text_tokens
+            used_total = response.total_tokens
             finish_reason = response.finish_reason
             if (
                 type(raw_text) is not str
                 or type(finish_reason) is not str
                 or (type(used_in) is int and used_in > MAX_REPORTED_TOKENS)
                 or (type(used_out) is int and used_out > MAX_REPORTED_TOKENS)
-                or (type(used_reasoning) is int and used_reasoning > MAX_REPORTED_TOKENS)
+                or any(
+                    count is not None
+                    and not (type(count) is int and 0 <= count <= MAX_REPORTED_TOKENS)
+                    for count in (used_reasoning, used_text, used_total)
+                )
             ):
                 raise ModelError(BAD_RESPONSE)
         except ModelError as error:
@@ -628,18 +702,26 @@ class _Run:
             raise _Abort(f"MODEL_{BAD_RESPONSE}") from None
         if self.clock() - asked > timeout:
             raise _Abort(f"MODEL_{TIMEOUT}")
-        in_reported = type(used_in) is int and used_in >= 0
-        out_reported = type(used_out) is int and used_out >= 0
-        reasoning_reported = type(used_reasoning) is int and used_reasoning >= 0
-        used_in_final = used_in if in_reported else estimate
-        if out_reported:
-            used_out_final = used_out
-        else:
-            visible_out_est = len(raw_text) // chars_per_token + 1
-            used_out_final = (
-                used_reasoning + visible_out_est if reasoning_reported else visible_out_est
+        try:
+            (
+                used_in_final,
+                used_out_final,
+                in_estimated,
+                out_estimated,
+                reported_out_bound,
+            ) = self._reconcile_usage(
+                raw_text=raw_text,
+                estimate=estimate,
+                chars_per_token=chars_per_token,
+                used_in=used_in,
+                used_out=used_out,
+                used_reasoning=used_reasoning,
+                used_text=used_text,
+                used_total=used_total,
             )
-        if not (in_reported and out_reported):
+        except ModelError as error:
+            raise _Abort(f"MODEL_{self._normalize_model_error(error)}") from None
+        if in_estimated or out_estimated:
             self.tokens_estimated = True
         self.tokens += used_in_final + used_out_final
         # A lone surrogate cannot be hashed or parsed.
@@ -656,8 +738,8 @@ class _Run:
             reply_sha256=None if text is None else self._digest(text),
             input_tokens=used_in_final,
             output_tokens=used_out_final,
-            input_tokens_estimated=not in_reported,
-            output_tokens_estimated=not out_reported,
+            input_tokens_estimated=in_estimated,
+            output_tokens_estimated=out_estimated,
         )
         if self.tokens > budgets.total_tokens:
             raise _Abort("TOKEN_BUDGET_EXHAUSTED")
@@ -670,9 +752,7 @@ class _Run:
             if finish_reason != "stop":
                 self.long_output = True
                 raise InvalidOutput("OUTPUT_TRUNCATED")
-            if (out_reported and used_out > output_limit) or (
-                not out_reported and reasoning_reported and used_reasoning > output_limit
-            ):
+            if reported_out_bound is not None and reported_out_bound > output_limit:
                 raise InvalidOutput("OUTPUT_TOO_LARGE")
             action = parse_action(raw_text)
         except InvalidOutput as invalid:

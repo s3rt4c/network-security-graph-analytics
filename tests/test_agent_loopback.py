@@ -1497,3 +1497,193 @@ def test_f10_04_reasoning_only_output_limit_and_truncation_recovery() -> None:
         assert result.final_disposition == "INVESTIGATE_FURTHER"
         assert [r["json"]["max_tokens"] for r in srv.requests] == [1024, 4096]
         assert any(e.get("event") == "invalid" and e.get("code") == "OUTPUT_TRUNCATED" for e in result.trace)
+
+
+def test_f10_06_loopback_details_text_and_reasoning_exceeding_budget_aborts_before_tool() -> None:
+    def tool_reply(payload: Dict[str, Any]) -> Dict[str, Any]:
+        text = call(DIAGNOSE, event_ref=_seed_handle_from_payload(payload))
+        return _raw_usage_response(
+            text,
+            {
+                "prompt_tokens": 15_944,
+                "completion_tokens_details": {"reasoning_tokens": 1, "text_tokens": 60},
+            },
+        )
+
+    port = FakePort()
+    with LocalMockModelServer([tool_reply, submit()]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port, context_tokens=32_000))
+        result = run(
+            port,
+            policy="tool-using",
+            model=adapter,
+            allow_loopback_model=True,
+            budgets=Budgets(total_tokens=16_000, input_context_tokens=20_000),
+        )
+        assert result.abort_reason == "TOKEN_BUDGET_EXHAUSTED"
+        assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+        assert [c[0] for c in port.calls] == ["alert_graph"]
+        assert result.brief["run"]["tool_calls"] == 1
+        assert result.brief["run"]["tokens"] == 16_005
+        assert result.brief["run"]["tokens_estimated"] is True
+        model_event = [e for e in result.trace if e["event"] == "model"][0]
+        assert model_event["input_tokens"] == 15_944
+        assert model_event["output_tokens"] == 61
+        assert model_event["input_tokens_estimated"] is False
+        assert model_event["output_tokens_estimated"] is True
+
+
+@pytest.mark.parametrize(
+    "bad_text_tokens",
+    [-1, True, "60", 1.5, MAX_REPORTED_TOKENS + 1],
+    ids=["negative", "bool", "str", "float", "oversized"],
+)
+def test_f10_06_invalid_text_tokens_rejected_equally_on_direct_and_loopback(
+    bad_text_tokens: Any,
+) -> None:
+    from src.agent.models_mock import ModelResponse
+
+    usage = {
+        "prompt_tokens": 100,
+        "completion_tokens_details": {"text_tokens": bad_text_tokens},
+    }
+    with LocalMockModelServer([_raw_usage_response(submit(), usage)]) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port))
+        lb_res = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
+
+    direct_model = ScriptedModel(
+        [ModelResponse(submit(), input_tokens=100, text_tokens=bad_text_tokens)]
+    )
+    direct_res = run(FakePort(), policy="one-shot", model=direct_model)
+
+    assert lb_res.abort_reason == "MODEL_BAD_RESPONSE"
+    assert lb_res.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert direct_res.abort_reason == "MODEL_BAD_RESPONSE"
+    assert direct_res.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+
+_PARITY_SUBMIT = submit()
+_PARITY_EST_OUT = len(_PARITY_SUBMIT) // 2 + 1
+
+
+@pytest.mark.parametrize(
+    (
+        "prompt",
+        "completion",
+        "reasoning",
+        "text_tok",
+        "total",
+        "expected_abort",
+        "expected_in",
+        "expected_out",
+        "expected_in_est",
+        "expected_out_est",
+    ),
+    [
+        # Absent / zero combinations (no total)
+        pytest.param(None, None, None, None, None, None, 1000, _PARITY_EST_OUT, True, True, id="all-missing"),
+        pytest.param(0, 0, 0, 0, None, None, 0, 0, False, False, id="all-zero-with-completion"),
+        pytest.param(500, None, 0, 0, None, None, 500, _PARITY_EST_OUT, False, True, id="zero-details-no-completion"),
+        pytest.param(500, None, None, None, None, None, 500, _PARITY_EST_OUT, False, True, id="prompt-only"),
+        pytest.param(None, 80, None, None, None, None, 1000, 80, True, False, id="completion-only"),
+        pytest.param(500, 80, None, None, None, None, 500, 80, False, False, id="prompt-and-completion"),
+        # Details with completion (no total)
+        pytest.param(500, 100, 40, 60, None, None, 500, 100, False, False, id="comp-matches-parts"),
+        pytest.param(500, 20, 101, None, None, None, 500, 101, False, False, id="comp-below-reasoning"),
+        pytest.param(500, 80, 40, 60, None, None, 500, 100, False, False, id="comp-below-reasoning-plus-text"),
+        pytest.param(500, 150, 40, 60, None, None, 500, 150, False, False, id="comp-above-reasoning-plus-text"),
+        # Details without completion (no total)
+        pytest.param(500, None, 10, None, None, None, 500, 10 + _PARITY_EST_OUT, False, True, id="reasoning-only"),
+        pytest.param(500, None, None, _PARITY_EST_OUT + 20, None, None, 500, _PARITY_EST_OUT + 20, False, True, id="text-only-above-est"),
+        pytest.param(500, None, None, 10, None, None, 500, _PARITY_EST_OUT, False, True, id="text-only-below-est"),
+        pytest.param(500, None, 1, _PARITY_EST_OUT + 20, None, None, 500, 1 + _PARITY_EST_OUT + 20, False, True, id="reasoning-and-text-above-est"),
+        pytest.param(500, None, 1, 5, None, None, 500, _PARITY_EST_OUT, False, True, id="reasoning-and-text-below-est"),
+        pytest.param(None, None, 10, _PARITY_EST_OUT + 5, None, None, 1000, 10 + _PARITY_EST_OUT + 5, True, True, id="missing-prompt-with-details"),
+        # Authoritative total_tokens: consistent and derivable
+        pytest.param(500, 80, None, None, 580, None, 500, 80, False, False, id="total-matches-prompt-comp"),
+        pytest.param(500, 100, 40, 60, 600, None, 500, 100, False, False, id="total-matches-all-parts"),
+        pytest.param(500, 80, 40, 60, 600, None, 500, 100, False, False, id="total-matches-prompt-and-safe-parts"),
+        pytest.param(500, None, 40, 60, 620, None, 500, 120, False, False, id="total-derives-output-consistent-with-parts"),
+        pytest.param(None, 100, 40, 60, 600, None, 500, 100, False, False, id="total-derives-input-consistent-with-parts"),
+        # Authoritative total_tokens: contradictory or unattributable -> MODEL_BAD_RESPONSE
+        pytest.param(500, 80, 40, 60, 580, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-contradicts-details-with-comp"),
+        pytest.param(500, None, 40, 60, 599, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-below-prompt-plus-details"),
+        pytest.param(None, 80, 40, 60, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="comp-below-details-with-total-no-prompt"),
+        pytest.param(None, None, 1, 60, 600, "MODEL_BAD_RESPONSE", None, None, None, None, id="total-and-details-only-unattributable"),
+    ],
+)
+def test_f10_single_point_usage_accounting_parity_scripted_vs_loopback(
+    prompt: Optional[int],
+    completion: Optional[int],
+    reasoning: Optional[int],
+    text_tok: Optional[int],
+    total: Optional[int],
+    expected_abort: Optional[str],
+    expected_in: Optional[int],
+    expected_out: Optional[int],
+    expected_in_est: Optional[bool],
+    expected_out_est: Optional[bool],
+) -> None:
+    from src.agent.models_mock import ModelResponse
+
+    class LoopbackParityScripted(ScriptedModel):
+        def describe(self) -> ModelInfo:
+            return ModelInfo("scripted-parity", "LOOPBACK", 16_384)
+
+        def count_tokens(self, request: ModelRequest, timeout_sec: float) -> Optional[int]:
+            return 1_000
+
+    usage: Dict[str, Any] = {}
+    if prompt is not None:
+        usage["prompt_tokens"] = prompt
+    if completion is not None:
+        usage["completion_tokens"] = completion
+    if total is not None:
+        usage["total_tokens"] = total
+    details: Dict[str, Any] = {}
+    if reasoning is not None:
+        details["reasoning_tokens"] = reasoning
+    if text_tok is not None:
+        details["text_tokens"] = text_tok
+    if details:
+        usage["completion_tokens_details"] = details
+
+    with LocalMockModelServer(
+        [_raw_usage_response(_PARITY_SUBMIT, usage)],
+        tokenize_handler=lambda _: (200, {"count": 1_000}),
+    ) as srv:
+        adapter = LoopbackChatAdapter(_base_config(srv.port, tokenize_path="/tokenize"))
+        lb_res = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
+
+    direct_model = LoopbackParityScripted(
+        [
+            ModelResponse(
+                _PARITY_SUBMIT,
+                input_tokens=prompt,
+                output_tokens=completion,
+                reasoning_tokens=reasoning,
+                text_tokens=text_tok,
+                total_tokens=total,
+            )
+        ]
+    )
+    direct_res = run(FakePort(), policy="one-shot", model=direct_model, allow_loopback_model=True)
+
+    for res in (lb_res, direct_res):
+        assert res.abort_reason == expected_abort
+        if expected_abort is None:
+            assert res.final_disposition == "INVESTIGATE_FURTHER"
+            assert res.brief["run"]["tokens"] == expected_in + expected_out
+            assert res.brief["run"]["tokens_estimated"] is (expected_in_est or expected_out_est)
+            ev = [e for e in res.trace if e["event"] == "model"][0]
+            assert ev["input_tokens"] == expected_in
+            assert ev["output_tokens"] == expected_out
+            assert ev["input_tokens_estimated"] is expected_in_est
+            assert ev["output_tokens_estimated"] is expected_out_est
+        else:
+            assert res.final_disposition == "INSUFFICIENT_EVIDENCE"
+
+    assert lb_res.abort_reason == direct_res.abort_reason
+    assert lb_res.final_disposition == direct_res.final_disposition
+    assert lb_res.brief["run"]["tokens"] == direct_res.brief["run"]["tokens"]
+    assert lb_res.brief["run"]["tokens_estimated"] == direct_res.brief["run"]["tokens_estimated"]

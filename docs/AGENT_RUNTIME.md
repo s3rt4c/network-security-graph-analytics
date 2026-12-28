@@ -57,16 +57,26 @@ without being charged; only the page size may differ.
 
 Token and context limits are checked before each model call (from counted or estimated input tokens
 plus the turn's output reserve) and again after each model response is recorded, before the reply
-is parsed, accepted as a submission, executed as a tool call, or repaired. Post-response checks
-enforce `total_tokens`, `input_context_tokens`, and the adapter's declared `context_tokens` using
-reported usage when present or the existing fallback estimate otherwise; a breach of those limits
-aborts immediately via the safe `INSUFFICIENT_EVIDENCE` path (`TOKEN_BUDGET_EXHAUSTED` or
-`CONTEXT_TOO_SMALL`). After those checks, truncation (`finish_reason != "stop"`, `OUTPUT_TRUNCATED`)
-is checked first, and a reported output count above the turn's output limit keeps its existing
-repair path (`OUTPUT_TOO_LARGE`, aborting to `INSUFFICIENT_EVIDENCE` once repairs are exhausted).
-A post-response check cannot undo tokens already consumed by the model server, and runs with
-missing usage rely on estimates; the trace keeps per-turn counts and per-field reported/estimated
-flags while the brief keeps the recorded total and run-level `tokens_estimated` flag.
+is parsed, accepted as a submission, executed as a tool call, or repaired. Usage accounting is
+performed in one place at the runtime boundary (`src/agent/runtime.py`); adapters only forward
+validated raw counts (`input_tokens`, `output_tokens`, `reasoning_tokens`, `text_tokens`,
+`total_tokens`). When `total_tokens` is reported it is authoritative: consistent parts are used,
+a single missing prompt or completion count is derived only when exact and consistent with known
+detail parts, and contradictory or unattributable totals abort as `MODEL_BAD_RESPONSE`. When
+`total_tokens` is absent, each known component uses its reported value and unknown components fall
+back to estimates; output is at least the sum of known parts (`text_tokens` + `reasoning_tokens`,
+without double-counting reasoning) and takes the larger of known parts and the fallback estimate
+when completion is missing (or the larger of `output_tokens` and known parts when completion is
+reported). Post-response checks enforce `total_tokens`, `input_context_tokens`, and the adapter's
+declared `context_tokens`, aborting immediately via the safe `INSUFFICIENT_EVIDENCE` path
+(`TOKEN_BUDGET_EXHAUSTED` or `CONTEXT_TOO_SMALL`). After those checks, truncation
+(`finish_reason != "stop"`, `OUTPUT_TRUNCATED`) is checked first, and a reported output bound
+above the turn's output limit keeps its existing repair path (`OUTPUT_TOO_LARGE`, aborting to
+`INSUFFICIENT_EVIDENCE` once repairs are exhausted; estimates alone do not trigger
+`OUTPUT_TOO_LARGE`). A post-response check cannot undo tokens already consumed by the model
+server, and runs with missing usage rely on estimates; the trace keeps per-turn counts and
+per-field reported/estimated flags while the brief keeps the recorded total and run-level
+`tokens_estimated` flag.
 
 Every policy reads under the same limits: 10 correlations, 10 alert links, 20 host flows and a
 300-second half-width around a returned record. A model that asks for more, or for an absolute time
@@ -109,15 +119,10 @@ HTTP server (`tests/loopback_mock_server.py`).
   for `LOOPBACK` locality when `/tokenize` is absent or returns `404`/`405`/`501`. When
   `structured_output=True`, the runtime supplies a fixed action JSON schema while still validating
   every reply through `parse_action`. `disable_reasoning=True` sends
-  `chat_template_kwargs: {"enable_thinking": false}` and accounts for
-  `completion_tokens_details.reasoning_tokens` when reported. When `completion_tokens` and
-  `total_tokens` are both absent, reported `reasoning_tokens` is treated only as a lower bound:
-  the runtime adds the visible-reply estimate, marks the output as estimated, and still triggers
-  `OUTPUT_TOO_LARGE` when reported reasoning alone exceeds the turn's output limit. When
-  `usage.total_tokens` is reported, the adapter validates it against `prompt_tokens`,
-  `completion_tokens`, and `reasoning_tokens`, deriving a single missing prompt or completion
-  count only when exact and consistent and rejecting contradictory or unattributable totals as
-  `BAD_RESPONSE`.
+  `chat_template_kwargs: {"enable_thinking": false}` and validates and forwards raw `usage`
+  fields (`prompt_tokens`, `completion_tokens`, `total_tokens`, and
+  `completion_tokens_details.reasoning_tokens` / `text_tokens`) to the runtime's single-point
+  usage accounting (rejecting malformed or out-of-range fields as `BAD_RESPONSE`).
 - **Not proof of local inference:** A loopback TCP address does **not** prove local inference. A
   local server could proxy or forward requests remotely; the operator attests to the server.
 
