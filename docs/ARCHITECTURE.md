@@ -372,6 +372,7 @@ network-security-graph-analytics/
 │   │   ├── suricata_ingestion.py  # Streaming Suricata EVE -> Neo4j CLI & service
 │   │   ├── correlation_service.py # Bounded Phase 4B correlation orchestration service & CLI
 │   │   ├── import_service.py      # Stateless V1 upload validation & staging
+│   │   ├── import_models.py       # Import result schemas, re-exported by src.api.models
 │   │   └── v2_demo_helpers.py     # Fail-closed V2 demo guards, manifest & owned-cleanup helpers
 │   ├── graph/                     # Graph persistence, schema & read repositories
 │   │   ├── schema.py              # V2 schema constraints, indexes & safe migration
