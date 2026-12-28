@@ -1406,3 +1406,250 @@ def test_x_cli_built_policy_explicit_pairs_tolerances_and_dry_run(live_driver, t
             }),
             domain_ids=[dom],
         )
+
+
+def test_y_explicit_event_ids_selection_filters_dry_run_and_write(live_driver):
+    """TEST Y (F01): Explicit event_ids intersect with routing_domain_id, sensor_id, and
+    only_uncorrelated (including verified and unverified_incomplete edges) in dry-run and write mode.
+    """
+    dom_corp = "it-f01-y-corp"
+    dom_branch = "it-f01-y-branch"
+
+    a_match = _make_alert(
+        tag="y-match",
+        domain=dom_corp,
+        sensor_id="suricata-y1",
+        src_ip="192.0.2.141",
+        dst_ip="198.51.100.141",
+    )
+    a_wrong_dom = _make_alert(
+        tag="y-branch",
+        domain=dom_branch,
+        sensor_id="suricata-y1",
+        src_ip="192.0.2.142",
+        dst_ip="198.51.100.142",
+    )
+    a_wrong_sensor = _make_alert(
+        tag="y-sensor2",
+        domain=dom_corp,
+        sensor_id="suricata-y2",
+        src_ip="192.0.2.143",
+        dst_ip="198.51.100.143",
+    )
+    a_verified = _make_alert(
+        tag="y-verified",
+        domain=dom_corp,
+        sensor_id="suricata-y1",
+        src_ip="192.0.2.144",
+        dst_ip="198.51.100.144",
+    )
+    a_unverified = _make_alert(
+        tag="y-unverified",
+        domain=dom_corp,
+        sensor_id="suricata-y1",
+        src_ip="192.0.2.145",
+        dst_ip="198.51.100.145",
+    )
+
+    f_match = _make_flow(tag="y-match", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_match.src_ip, dst_ip=a_match.dst_ip)
+    f_branch = _make_flow(tag="y-branch", domain=dom_branch, sensor_id="zeek-y1", src_ip=a_wrong_dom.src_ip, dst_ip=a_wrong_dom.dst_ip)
+    f_sensor2 = _make_flow(tag="y-sensor2", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_wrong_sensor.src_ip, dst_ip=a_wrong_sensor.dst_ip)
+    f_ver_1 = _make_flow(tag="y-ver-1", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_verified.src_ip, dst_ip=a_verified.dst_ip)
+    f_ver_rival = _make_flow(tag="y-ver-2", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_verified.src_ip, dst_ip=a_verified.dst_ip)
+    f_unv_1 = _make_flow(tag="y-unv-1", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_unverified.src_ip, dst_ip=a_unverified.dst_ip)
+    f_unv_extra = _make_flow(tag="y-unv-2", domain=dom_corp, sensor_id="zeek-y1", src_ip=a_unverified.src_ip, dst_ip=a_unverified.dst_ip, src_port=22222)
+
+    all_alerts = [a_match, a_wrong_dom, a_wrong_sensor, a_verified, a_unverified]
+    all_flows = [f_match, f_branch, f_sensor2, f_ver_1, f_ver_rival, f_unv_1, f_unv_extra]
+    _seed(live_driver, all_alerts, [f_match, f_branch, f_sensor2, f_ver_1, f_unv_1])
+
+    try:
+        # Establish initial verified correlations on a_verified and a_unverified.
+        init_sum = run_alert_flow_correlation(
+            event_ids=[a_verified.event_id, a_unverified.event_id],
+            driver=live_driver,
+        )
+        assert init_sum.correlations_created == 2
+
+        # Add a rival flow on a_verified (re-evaluation would DELETE its edge as AMBIGUOUS)
+        # and an extra flow on a_unverified then mark it unverified_incomplete via cap=1.
+        _seed(live_driver, [], [f_ver_rival, f_unv_extra])
+        cap_sum = run_alert_flow_correlation(
+            event_ids=[a_unverified.event_id],
+            policy=CorrelationPolicy(candidate_cap=1),
+            driver=live_driver,
+        )
+        assert cap_sum.incomplete_evaluations == 1
+        ver_before = _edge_rows(live_driver, a_verified.event_id)
+        unv_before = _edge_rows(live_driver, a_unverified.event_id)
+        assert len(ver_before) == 1
+        assert ver_before[0]["props"]["verification_status"] == VERIFICATION_STATUS_VERIFIED
+        assert len(unv_before) == 1
+        assert unv_before[0]["props"]["verification_status"] == VERIFICATION_STATUS_UNVERIFIED_INCOMPLETE
+
+        mixed_ids = [
+            a_match.event_id,
+            a_wrong_dom.event_id,
+            a_wrong_sensor.event_id,
+            a_verified.event_id,
+            a_unverified.event_id,
+        ]
+        expected_excluded = tuple(
+            sorted(
+                [
+                    a_wrong_dom.event_id,
+                    a_wrong_sensor.event_id,
+                    a_verified.event_id,
+                    a_unverified.event_id,
+                ]
+            )
+        )
+
+        # 1. Dry-run with all three filters matches only a_match and excludes the other four.
+        dry_sum = run_alert_flow_correlation(
+            event_ids=mixed_ids,
+            routing_domain_id=dom_corp,
+            sensor_id="SURICATA-Y1",
+            only_uncorrelated=True,
+            dry_run=True,
+            driver=live_driver,
+        )
+        assert dry_sum.dry_run is True
+        assert dry_sum.alerts_evaluated == 1
+        assert dry_sum.alerts_excluded == 4
+        assert dry_sum.excluded_event_ids == expected_excluded
+        assert dry_sum.strong == 1
+        assert dry_sum.correlations_created == 0
+        assert dry_sum.batches_committed == 0
+        assert _edge_rows(live_driver, a_match.event_id) == []
+
+        # 2. Write mode with all three filters correlates ONLY a_match and leaves all excluded
+        # alerts (and their existing verified/unverified edges) completely untouched.
+        write_sum = run_alert_flow_correlation(
+            event_ids=mixed_ids,
+            routing_domain_id=dom_corp,
+            sensor_id="suricata-y1",
+            only_uncorrelated=True,
+            dry_run=False,
+            driver=live_driver,
+        )
+        assert write_sum.alerts_evaluated == 1
+        assert write_sum.alerts_excluded == 4
+        assert write_sum.excluded_event_ids == expected_excluded
+        assert write_sum.strong == 1
+        assert write_sum.correlations_created == 1
+        assert write_sum.stale_correlations_removed == 0
+        assert write_sum.correlations_updated == 0
+        assert write_sum.batches_committed == 1
+
+        assert len(_edge_rows(live_driver, a_match.event_id)) == 1
+        assert _edge_rows(live_driver, a_wrong_dom.event_id) == []
+        assert _edge_rows(live_driver, a_wrong_sensor.event_id) == []
+        assert _edge_rows(live_driver, a_verified.event_id) == ver_before
+        assert _edge_rows(live_driver, a_unverified.event_id) == unv_before
+
+        # 3. Missing event_id still raises LookupError rather than being disguised as excluded.
+        with pytest.raises(LookupError, match="it-f01-y-missing"):
+            run_alert_flow_correlation(
+                event_ids=[a_wrong_dom.event_id, "it-f01-y-missing"],
+                routing_domain_id=dom_corp,
+                driver=live_driver,
+            )
+    finally:
+        _cleanup_test_entities(
+            live_driver,
+            event_ids=[a.event_id for a in all_alerts],
+            obs_ids=[f.observation_id for f in all_flows],
+            def_ids=sorted({a.alert_definition_id for a in all_alerts}),
+            scoped_ids=sorted({a.src_scoped_id for a in all_alerts} | {a.dst_scoped_id for a in all_alerts}),
+            domain_ids=[dom_corp, dom_branch],
+        )
+
+
+def test_z_concurrent_only_uncorrelated_workers_recheck_under_lock(live_driver):
+    """TEST Z (F01): Concurrent only_uncorrelated workers recheck under the per-AlertEvent
+    write lock on both explicit-ID and paged paths so an alert linked meanwhile is never rewritten.
+    """
+    dom = "it-f01-z"
+    a1 = _make_alert(tag="z1", domain=dom, src_ip="192.0.2.151", dst_ip="198.51.100.151")
+    a2 = _make_alert(tag="z2", domain=dom, src_ip="192.0.2.152", dst_ip="198.51.100.152")
+    a3 = _make_alert(tag="z3", domain=dom, src_ip="192.0.2.153", dst_ip="198.51.100.153")
+    f1 = _make_flow(tag="z1", domain=dom, src_ip=a1.src_ip, dst_ip=a1.dst_ip)
+    f2 = _make_flow(tag="z2", domain=dom, src_ip=a2.src_ip, dst_ip=a2.dst_ip)
+    f3 = _make_flow(tag="z3", domain=dom, src_ip=a3.src_ip, dst_ip=a3.dst_ip)
+    alerts = [a1, a2, a3]
+    flows = [f1, f2, f3]
+    _seed(live_driver, alerts, flows)
+
+    policy_a = CorrelationPolicy()
+    policy_b = CorrelationPolicy(post_end_tolerance_sec=Decimal("1"), allow_tolerance_match=True)
+    assert policy_a.policy_fingerprint != policy_b.policy_fingerprint
+
+    try:
+        # 1. Explicit-ID concurrent workers with opposite input order and distinct policies:
+        # each alert is evaluated and created exactly once, never updated by the second worker.
+        def _explicit_worker(order_ids: List[str], pol: CorrelationPolicy):
+            return run_alert_flow_correlation(
+                event_ids=order_ids,
+                routing_domain_id=dom,
+                only_uncorrelated=True,
+                policy=pol,
+                driver=live_driver,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut1 = pool.submit(_explicit_worker, [a1.event_id, a2.event_id], policy_a)
+            fut2 = pool.submit(_explicit_worker, [a2.event_id, a1.event_id], policy_b)
+            s1 = fut1.result(timeout=30)
+            s2 = fut2.result(timeout=30)
+
+        assert (s1.alerts_evaluated + s2.alerts_evaluated) == 2
+        assert (s1.alerts_excluded + s2.alerts_excluded) == 2
+        assert (s1.correlations_created + s2.correlations_created) == 2
+        assert (s1.correlations_updated + s2.correlations_updated) == 0
+        assert (s1.correlations_unchanged + s2.correlations_unchanged) == 0
+        assert len(_edge_rows(live_driver, a1.event_id)) == 1
+        assert len(_edge_rows(live_driver, a2.event_id)) == 1
+
+        # 2. Paged-path race window: page selects a3 while uncorrelated, then another worker
+        # correlates a3 with policy_a before the paged batch runs with policy_b + only_uncorrelated.
+        repo = Neo4jCorrelationRepository(live_driver)
+        page = repo.list_correlatable_alert_page(
+            routing_domain_id=dom,
+            only_uncorrelated=True,
+        )
+        assert page.event_ids == (a3.event_id,)
+
+        winner = run_alert_flow_correlation(
+            routing_domain_id=dom,
+            only_uncorrelated=True,
+            policy=policy_a,
+            driver=live_driver,
+        )
+        assert winner.alerts_evaluated == 1
+        assert winner.correlations_created == 1
+        a3_before = _edge_rows(live_driver, a3.event_id)
+        assert len(a3_before) == 1
+        assert a3_before[0]["props"]["policy_fingerprint"] == policy_a.policy_fingerprint
+
+        late_batch = repo.correlate_alert_batch(
+            page.event_ids,
+            policy=policy_b,
+            routing_domain_id=dom,
+            only_uncorrelated=True,
+        )
+        assert late_batch.alerts_evaluated == 0
+        assert late_batch.alerts_excluded == 1
+        assert late_batch.excluded_event_ids == (a3.event_id,)
+        assert late_batch.correlations_updated == 0
+        assert late_batch.correlations_created == 0
+        assert _edge_rows(live_driver, a3.event_id) == a3_before
+    finally:
+        _cleanup_test_entities(
+            live_driver,
+            event_ids=[a.event_id for a in alerts],
+            obs_ids=[f.observation_id for f in flows],
+            def_ids=sorted({a.alert_definition_id for a in alerts}),
+            scoped_ids=sorted({a.src_scoped_id for a in alerts} | {a.dst_scoped_id for a in alerts}),
+            domain_ids=[dom],
+        )

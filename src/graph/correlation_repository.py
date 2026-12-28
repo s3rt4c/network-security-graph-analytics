@@ -449,6 +449,8 @@ class CorrelationBatchResult:
     candidate_cap_exceeded: int
     retrieval_errors: int
     incomplete_evaluations: int
+    alerts_excluded: int = 0
+    excluded_event_ids: Tuple[str, ...] = ()
 
 
 def resolve_allowed_zeek_sensors(
@@ -719,6 +721,53 @@ def _record_to_dict(record: Any) -> Dict[str, Any]:
     if isinstance(record, dict):
         return record
     return {k: record[k] for k in record.keys()}
+
+
+def _normalize_alert_selection_filters(
+    *,
+    routing_domain_id: Optional[str],
+    sensor_id: Optional[str],
+    only_uncorrelated: bool,
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Validate and canonically normalize batch/page AlertEvent selection filters."""
+    if not isinstance(only_uncorrelated, bool):
+        raise ValueError(f"only_uncorrelated must be a bool, got {only_uncorrelated!r}")
+
+    norm_domain: Optional[str] = None
+    if routing_domain_id is not None:
+        if not isinstance(routing_domain_id, str) or not routing_domain_id.strip():
+            raise ValueError(
+                f"routing_domain_id must be a non-empty string or None, got {routing_domain_id!r}"
+            )
+        norm_domain = routing_domain_id.strip().lower()
+        if "#" in norm_domain:
+            raise ValueError(f"routing_domain_id cannot contain '#': {norm_domain!r}")
+
+    norm_sensor: Optional[str] = None
+    if sensor_id is not None:
+        if not isinstance(sensor_id, str) or not sensor_id.strip():
+            raise ValueError(f"sensor_id must be a non-empty string or None, got {sensor_id!r}")
+        norm_sensor = sensor_id.strip().lower()
+
+    return norm_domain, norm_sensor, only_uncorrelated
+
+
+def _matches_alert_selection_filters(
+    alert_data: Dict[str, Any],
+    *,
+    routing_domain_id: Optional[str],
+    sensor_id: Optional[str],
+) -> bool:
+    """Return True if loaded AlertEvent properties match the supplied domain/sensor filters."""
+    if routing_domain_id is not None:
+        raw_domain = alert_data.get("routing_domain_id")
+        if not isinstance(raw_domain, str) or raw_domain != routing_domain_id:
+            return False
+    if sensor_id is not None:
+        raw_sensor = alert_data.get("sensor_id")
+        if not isinstance(raw_sensor, str) or raw_sensor.strip().lower() != sensor_id:
+            return False
+    return True
 
 
 class Neo4jCorrelationRepository:
@@ -1102,17 +1151,37 @@ class Neo4jCorrelationRepository:
         *,
         policy: Optional[CorrelationPolicy] = None,
         dry_run: bool = False,
+        routing_domain_id: Optional[str] = None,
+        sensor_id: Optional[str] = None,
+        only_uncorrelated: bool = False,
     ) -> CorrelationBatchResult:
         """Evaluate and reconcile a bounded batch of AlertEvents in one managed transaction.
 
         Uses a deterministic sorted `event_id` order for lock acquisition to prevent
         worker deadlocks. In `dry_run=True` mode, executes inside `session.execute_read`
         and performs zero mutations.
+
+        Selection Filter Semantics:
+        - When `routing_domain_id`, `sensor_id`, or `only_uncorrelated=True` is supplied,
+          each requested `event_id` must match all active filters to be evaluated or written.
+        - Missing `event_id`s still raise `LookupError` (never disguised as excluded).
+        - Existing `event_id`s excluded by an active filter are neither evaluated nor
+          mutated and are reported in `alerts_excluded` / `excluded_event_ids`.
+        - In write mode (`dry_run=False`), `only_uncorrelated=True` is checked under the
+          per-AlertEvent node write lock against any existing outgoing `:CORRELATED_WITH`
+          edge (regardless of `verification_status`) so alerts linked concurrently are not
+          rewritten.
         """
         if self.driver is None:
             raise ConnectionError("Database driver unavailable")
         if not isinstance(dry_run, bool):
             raise ValueError(f"dry_run must be a bool, got {dry_run!r}")
+
+        norm_domain, norm_sensor, norm_only_uncorrelated = _normalize_alert_selection_filters(
+            routing_domain_id=routing_domain_id,
+            sensor_id=sensor_id,
+            only_uncorrelated=only_uncorrelated,
+        )
 
         active_policy = policy if policy is not None else CorrelationPolicy()
 
@@ -1143,13 +1212,15 @@ class Neo4jCorrelationRepository:
                 candidate_cap_exceeded=0,
                 retrieval_errors=0,
                 incomplete_evaluations=0,
+                alerts_excluded=0,
+                excluded_event_ids=(),
             )
 
+        has_property_filters = norm_domain is not None or norm_sensor is not None
+
         def _work(tx) -> CorrelationBatchResult:
-            load_cypher = (
-                CYPHER_LOAD_ALERT_EVENT_READ if dry_run else CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE
-            )
             outcomes: List[AlertCorrelationOutcome] = []
+            excluded_ids: List[str] = []
             strong_cnt = 0
             ambiguous_cnt = 0
             insufficient_cnt = 0
@@ -1163,10 +1234,59 @@ class Neo4jCorrelationRepository:
             incomplete_cnt = 0
 
             for event_id in ordered_ids:
-                alert_rec = tx.run(load_cypher, event_id=event_id).single()
-                if alert_rec is None:
-                    raise LookupError(f"AlertEvent not found: {event_id!r}")
-                alert_snap = alert_to_snapshot(_record_to_dict(alert_rec))
+                if dry_run:
+                    alert_rec = tx.run(CYPHER_LOAD_ALERT_EVENT_READ, event_id=event_id).single()
+                    if alert_rec is None:
+                        raise LookupError(f"AlertEvent not found: {event_id!r}")
+                    alert_data = _record_to_dict(alert_rec)
+                    if not _matches_alert_selection_filters(
+                        alert_data,
+                        routing_domain_id=norm_domain,
+                        sensor_id=norm_sensor,
+                    ):
+                        excluded_ids.append(event_id)
+                        continue
+                else:
+                    if has_property_filters:
+                        # Prefilter read-only before acquiring any node write lock so
+                        # out-of-scope domain/sensor AlertEvents are never locked.
+                        pre_rec = tx.run(CYPHER_LOAD_ALERT_EVENT_READ, event_id=event_id).single()
+                        if pre_rec is None:
+                            raise LookupError(f"AlertEvent not found: {event_id!r}")
+                        pre_data = _record_to_dict(pre_rec)
+                        if not _matches_alert_selection_filters(
+                            pre_data,
+                            routing_domain_id=norm_domain,
+                            sensor_id=norm_sensor,
+                        ):
+                            excluded_ids.append(event_id)
+                            continue
+
+                    alert_rec = tx.run(
+                        CYPHER_LOAD_AND_LOCK_ALERT_EVENT_WRITE,
+                        event_id=event_id,
+                    ).single()
+                    if alert_rec is None:
+                        raise LookupError(f"AlertEvent not found: {event_id!r}")
+                    alert_data = _record_to_dict(alert_rec)
+                    if has_property_filters and not _matches_alert_selection_filters(
+                        alert_data,
+                        routing_domain_id=norm_domain,
+                        sensor_id=norm_sensor,
+                    ):
+                        excluded_ids.append(event_id)
+                        continue
+
+                if norm_only_uncorrelated:
+                    existing_rels = [
+                        _record_to_dict(r)
+                        for r in tx.run(CYPHER_LIST_EXISTING_CORRELATIONS, event_id=event_id)
+                    ]
+                    if existing_rels:
+                        excluded_ids.append(event_id)
+                        continue
+
+                alert_snap = alert_to_snapshot(alert_data)
 
                 retrieval = self.retrieve_candidates_in_tx(tx, alert_snap, active_policy)
                 decision = correlate_alert_to_flows(
@@ -1222,6 +1342,8 @@ class Neo4jCorrelationRepository:
                 candidate_cap_exceeded=cap_exceeded_cnt,
                 retrieval_errors=retrieval_err_cnt,
                 incomplete_evaluations=incomplete_cnt,
+                alerts_excluded=len(excluded_ids),
+                excluded_event_ids=tuple(excluded_ids),
             )
 
         with self.driver.session() as session:
