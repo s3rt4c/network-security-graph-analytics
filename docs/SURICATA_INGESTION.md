@@ -73,6 +73,8 @@ alerts, summary = parse_suricata_eve_alert_file(
 
 IPv6 zone identifiers (`%eth0`, `%1`) in `src_ip` or `dest_ip` are not supported: the record is skipped with an `invalid_src_ip` or `invalid_dst_ip` warning, and the zone is never stripped, because that would merge distinct addresses. `suricata_alert_to_payload()` applies the same rule before any write. Existing data is not migrated or cleaned up; whether databases written before this rule contain such values is unknown.
 
+The `source_provenance` value `null` (exactly, after trimming) is reserved and rejected with a `ValueError`, because identity hashes use it for a missing value; other values such as `NULL` or `nullable` are accepted. `suricata_alert_to_payload()` applies the same rule before any write. Existing data is not migrated, and stored values are still readable.
+
 ### Optional EVE Alert Fields (Absent Fields Remain `None`)
 
 | EVE Field | Normalized Field | Semantics & Invalid Handling |
