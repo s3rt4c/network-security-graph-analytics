@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -31,6 +32,8 @@ class RawClient:
         self._sent_at = None
         self._ready_after = None
         self._requests = 0
+        self._stderr_lock = threading.Lock()
+        self._readers: list = []
         self.process = subprocess.Popen(
             [sys.executable, "-m", module, *(BASE_ARGS if args is None else args), *extra],
             cwd=REPO_ROOT,
@@ -39,39 +42,54 @@ class RawClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        self.stdout: "queue.Queue[bytes]" = queue.Queue()
-        self.stderr_lines: list = []
-        self._readers = [
-            threading.Thread(target=self._pump, args=(self.process.stdout, self.stdout.put), daemon=True),
-            threading.Thread(target=self._pump, args=(self.process.stderr, self._on_stderr), daemon=True),
-        ]
-        for reader in self._readers:
-            reader.start()
-        self.received: list = []
-        self._next_id = 0
-        if era == "legacy":
-            self.initialize_result = self.request(
-                "initialize",
-                {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw-test", "version": "1"}},
-            )
-            self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        else:
-            self.initialize_result = self.request("server/discover", {})
+        # A failed constructor never reaches __exit__, so it cleans up for itself.
+        try:
+            self.stdout: "queue.Queue[bytes]" = queue.Queue()
+            self.stderr_lines: list = []
+            self._readers = [
+                threading.Thread(target=self._pump, args=(self.process.stdout, self.stdout.put), daemon=True),
+                threading.Thread(target=self._pump, args=(self.process.stderr, self._on_stderr), daemon=True),
+            ]
+            for reader in self._readers:
+                reader.start()
+            self.received: list = []
+            self._next_id = 0
+            if era == "legacy":
+                self.initialize_result = self.request(
+                    "initialize",
+                    {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "raw-test", "version": "1"}},
+                )
+                self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            else:
+                self.initialize_result = self.request("server/discover", {})
+        except BaseException:
+            self._abort()
+            raise
 
     @staticmethod
     def _pump(stream, sink) -> None:
         for line in stream:
             sink(line)
 
-    def _on_stderr(self, line: bytes) -> None:
-        if self._ready_after is None and line.startswith(b"eggia-mcp: ready "):
-            self._ready_after = time.monotonic() - self._spawned
-        self.stderr_lines.append(line)
+    def _abort(self) -> None:
+        """Kill the server and end the readers, without replacing the error being raised."""
+        for step in (self.process.kill, lambda: self.process.wait(timeout=10), self.process.stdin.close):
+            with suppress(Exception):
+                step()
+        for reader in self._readers:
+            with suppress(Exception):
+                reader.join(timeout=5)
 
-    def _phases(self) -> str:
+    def _on_stderr(self, line: bytes) -> None:
+        with self._stderr_lock:
+            if self._ready_after is None and line.startswith(b"eggia-mcp: ready "):
+                self._ready_after = time.monotonic() - self._spawned
+            self.stderr_lines.append(line)
+
+    def _phases(self, ready_after) -> str:
         """Where a silent exchange stopped. Counts and times only, never payloads."""
         now = time.monotonic()
-        ready = "never" if self._ready_after is None else f"after {self._ready_after:.1f}s"
+        ready = "never" if ready_after is None else f"after {ready_after:.1f}s"
         sent = "never" if self._sent_at is None else f"{now - self._sent_at:.1f}s ago"
         return (
             f"server started {now - self._spawned:.1f}s ago; ready line {ready}; "
@@ -97,10 +115,12 @@ class RawClient:
         try:
             line = self.stdout.get(timeout=timeout)
         except queue.Empty:
+            with self._stderr_lock:  # one view, so the two cannot contradict each other
+                ready_after, stderr = self._ready_after, self.stderr
             raise AssertionError(
                 f"no reply from the MCP server within {timeout}s; "
                 f"exit code {self.process.poll()} (None: still running); "
-                f"replies received {len(self.received)}; {self._phases()}; stderr:\n{self.stderr[-4000:]}"
+                f"replies received {len(self.received)}; {self._phases(ready_after)}; stderr:\n{stderr[-4000:]}"
             ) from None
         message = json.loads(line)
         assert message["jsonrpc"] == "2.0"
