@@ -12,11 +12,11 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
 
 ## Current
 
-- **As of:** `2026-12-29`, inspected revision `9fd50be6c30f3171e0a89c94859973ec5daf8709` (`main`)
+- **As of:** `2026-12-30`, inspected revision `d39bc5d7c76c7f2ae05e2afd8910017dabfcb170` (`main`)
 - **Active objective:** `v2-7C` (remaining scope beyond `v2-7C-M0-M3`, `v2-7C-H1`, and `v2-7C-M5a`; see `Record` below and [AGENT_RUNTIME.md](AGENT_RUNTIME.md))
 - **Completed external evaluation activities (reconciled 2026-12-26 in PR #52; outside tracked repo, no product-code changes):** Prior to the `2026-12-26` status reconciliation (exact execution dates and measured results are not recorded in the tracked repository), a bounded, owner-authorized Stage B hardware assessment and synthetic real-model smoke tests (`S1`–`S4`) were completed outside the repository over synthetic telemetry only, with no new PR or owner acceptance recorded in `Record`. Those past, single-scope activities do not record `M5b` as complete or accepted and do not grant standing authorization for further Stage B / M5b execution, additional model downloads, or runtime installations.
 - **Blockers and open holds:** The intermittent MCP protocol test failure has no resolved root cause (a longer timeout is not a fix); `LOW_PRIORITY_REVIEW` remains disabled in the CLI; only synthetic datasets are served; one-shot context eviction must be settled before Phase 7D; Stage A hardware figures remain unvalidated paper hypotheses in tracked repository records. Further Stage B / M5b execution, additional model downloads or runtime installations, review variants (`M4`), public dataset study (`DS`), and Phase 7D remain unauthorized without separate explicit owner approval (`M4`, `DS`, and Phase 7D remain unstarted).
-- **Pending owner decisions:** Owner acceptance decisions for `v2-7A` and `v2-7B` (see `Record`); explicit owner authorization is required before any further Stage B / M5b execution, model download, runtime installation, `M4`, `DS`, or Phase 7D work.
+- **Pending owner decisions:** Explicit owner authorization is required before any further Stage B / M5b execution, model download, runtime installation, `M4`, `DS`, or Phase 7D work.
 
 ## Record
 
@@ -33,7 +33,12 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         {"pr": 44, "verdict": "CONDITIONAL_PASS", "scope": "UNSPECIFIED", "revision_state": "NOT_RECORDED", "revision": null},
         {"pr": 44, "verdict": "PASS", "scope": "UNSPECIFIED", "revision_state": "COMMITTED", "revision": "438965a6e781bb2c79922ab49bcf387e7296fd06"}
       ],
-      "owner_acceptance": {"state": "PENDING"}
+      "owner_acceptance": {
+        "state": "ACCEPTED",
+        "date": "2026-12-30",
+        "scope": "Phase 7A (PR #44, merge commit 55ff461ce0422823c27b6dd90aa200b6cdb838b9) as present on main at d39bc5d7c76c7f2ae05e2afd8910017dabfcb170: read-only deterministic investigation core, verified in CI over synthetic data only and not tried on real telemetry.",
+        "evidence": "Explicit project owner acceptance given on 2026-12-30 for Phase 7A."
+      }
     },
     {
       "id": "v2-7B",
@@ -43,7 +48,12 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         {"pr": 45, "verdict": "CONDITIONAL_PASS", "scope": "UNSPECIFIED", "revision_state": "NOT_RECORDED", "revision": null},
         {"pr": 45, "verdict": "PASS", "scope": "DELTA", "revision_state": "NOT_RECORDED", "revision": null}
       ],
-      "owner_acceptance": {"state": "PENDING"}
+      "owner_acceptance": {
+        "state": "ACCEPTED",
+        "date": "2026-12-30",
+        "scope": "Phase 7B (PR #45, merge commit 1c30eaeb893e1640a02ca8807217e344025fe62a) as present on main at d39bc5d7c76c7f2ae05e2afd8910017dabfcb170: local stdio MCP server, accepted with recorded limits: synthetic data and local use only; the manual real-client trial rests on a documented statement without an independent record; four minor fixes made after the re-review were not reviewed; the intermittent MCP protocol test failure stays open.",
+        "evidence": "Explicit conditional project owner acceptance given on 2026-12-30 for Phase 7B, the condition being that these limits are written into this record."
+      }
     },
     {
       "id": "v2-7C-M0-M3",
@@ -121,11 +131,19 @@ For review or validation evidence not tied to a pull request. Pull-request-backe
 
 The deterministic investigation core. See [PR #44](https://github.com/s3rt4c/network-security-graph-analytics/pull/44) and [ARCHITECTURE.md](ARCHITECTURE.md).
 
+Explicit owner acceptance on `2026-12-30` covers 7A as present on `main` at that date, including the
+later hardening of its code. It does not cover use with real telemetry.
+
 ### v2-7B
 
 The local stdio MCP server. See [PR #45](https://github.com/s3rt4c/network-security-graph-analytics/pull/45) and [MCP_SERVER.md](MCP_SERVER.md).
 
 According to PR #45, the first source review returned CONDITIONAL PASS and a targeted re-review returned PASS. The PR also states that four minor findings from the re-review were then fixed and mutation-checked, without a third review. The recorded PASS therefore does not cover those later fixes.
+
+Explicit owner acceptance on `2026-12-30` is conditional on the limits recorded in this file: synthetic
+data and local use only; the manual client trial in [MCP_SERVER.md](MCP_SERVER.md#tested-clients) has no
+independent record; the four later fixes remain unreviewed; the intermittent MCP protocol test failure
+has no resolved root cause.
 
 ### v2-7C-M0-M3
 
