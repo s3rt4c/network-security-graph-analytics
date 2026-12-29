@@ -55,6 +55,14 @@ Budgets cover tool calls, model turns, tokens, context size and wall-clock time,
 reserved for submitting. A page that is too large may be retried smaller, at most twice per run,
 without being charged; only the page size may differ.
 
+`context_bytes` bounds the total canonical UTF-8 JSON size of the selected `DATA` views shown to
+the model (including `omitted_for_context` inside partially compacted views). It does not include
+prompt framing or `CALL` headers. When the alert-only last resort reduces the seed view to
+`{"alert": ...}`, the view stays within `context_bytes` and omitted counts for known seed list
+fields (`correlations`, `flows`, `hosts`) are placed in the seed `CALL` header's
+`omitted_for_context` field (integer counts only, no telemetry text), which is counted in the
+prompt's token budget.
+
 Token and context limits are checked before each model call (from counted or estimated input tokens
 plus the turn's output reserve) and again after each model response is recorded, before the reply
 is parsed, accepted as a submission, executed as a tool call, or repaired. Usage accounting is

@@ -444,8 +444,9 @@ def test_s06_eviction_keeps_the_seed_alert_and_an_irreducible_view_is_not_shown(
     size = len(json.dumps(alert, separators=(",", ":"))) + 12
     views, _ = select_views(observations, 8192, size)
     assert views[0]["alert"] == alert and set(views[1:]) == {None}
-    assert set(views[0]) == {"alert", "omitted_for_context"}
-    assert views[0]["omitted_for_context"]["correlations"] == 1
+    assert set(views[0]) == {"alert"}
+    reduced = build_context(observations, view_bytes=8192, context_bytes=size, rendering="graph")
+    assert json.loads(reduced.text.splitlines()[0][5:])["omitted_for_context"]["correlations"] == 1
     with pytest.raises(ContextTooSmall):
         select_views(observations, 8192, 50)
 
