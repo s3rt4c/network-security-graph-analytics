@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -320,6 +321,63 @@ def test_a_read_timeout_reports_process_state_and_stderr() -> None:
     text = str(failure.value)
     assert "still running" in text and "replies received 1" in text
     assert "eggia-mcp: ready" in text
+    assert "ready line after " in text and "requests posted 1;" in text
+    assert "last send " in text and "pipe readers alive 2/2" in text
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["read-timeout", "keyboard-interrupt"])
+def test_a_failed_constructor_leaves_no_server_or_reader_behind(interrupt: bool) -> None:
+    clients: list = []
+    raised: list = []
+
+    class Unanswered(RawClient):
+        def send(self, message) -> None:
+            clients.append(self)  # nothing is sent, so no reply can ever arrive
+
+        def read(self, timeout: float = 90.0) -> dict:
+            try:
+                if interrupt:
+                    raise KeyboardInterrupt
+                return super().read(timeout=0.2)
+            except BaseException as error:
+                raised.append(error)
+                raise
+
+    try:
+        with pytest.raises(KeyboardInterrupt if interrupt else AssertionError) as failure:
+            Unanswered()
+        assert failure.value is raised[0]
+        assert clients[0].process.poll() is not None
+        assert [reader.is_alive() for reader in clients[0]._readers] == [False, False]
+    finally:
+        for client in clients:
+            client.process.kill()
+
+
+def test_a_ready_line_arriving_during_a_timeout_report_cannot_contradict_it() -> None:
+    class LateReady(RawClient):
+        late = None
+
+        @property
+        def stderr(self) -> str:
+            if self.late is not None and self.late.ident is None:
+                self.late.start()
+                self.late.join(timeout=0.5)
+            return super().stderr
+
+    with LateReady() as client:
+        deadline = time.monotonic() + 60
+        while client._ready_after is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Forget the real ready line, then let one arrive while the report is being built.
+        client.stderr_lines.clear()
+        client._ready_after = None
+        client.late = threading.Thread(target=client._on_stderr, args=(b"eggia-mcp: ready late\n",))
+        with pytest.raises(AssertionError) as failure:
+            client.read(timeout=0.2)
+        client.late.join(timeout=5)
+    assert "ready line never" in str(failure.value)
+    assert "eggia-mcp: ready" not in str(failure.value)
 
 
 def test_call_budget_is_enforced() -> None:
