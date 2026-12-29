@@ -12,10 +12,10 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
 
 ## Current
 
-- **As of:** `2026-12-25`, inspected revision `017f6e90e8d1ac2f53e6e1c46a9762760849a666` (`main`)
+- **As of:** `2026-12-29`, inspected revision `9fd50be6c30f3171e0a89c94859973ec5daf8709` (`main`)
 - **Active objective:** `v2-7C` (remaining scope beyond `v2-7C-M0-M3`, `v2-7C-H1`, and `v2-7C-M5a`; see `Record` below and [AGENT_RUNTIME.md](AGENT_RUNTIME.md))
-- **Completed external evaluation activities (outside tracked repo, no product-code changes):** A bounded, owner-authorized Stage B hardware assessment and synthetic real-model smoke tests (`S1`–`S4`) were completed outside the repository over synthetic telemetry only, with no new PR or owner acceptance recorded in `Record`. Those historical activities do not grant standing authorization for further Stage B / M5b execution, additional model downloads, or runtime installations.
-- **Blockers and open holds:** The intermittent MCP protocol test failure has no resolved root cause (a longer timeout is not a fix); `LOW_PRIORITY_REVIEW` remains disabled in the CLI; only synthetic datasets are served; one-shot context eviction must be settled before Phase 7D; Stage A hardware figures remain unvalidated paper hypotheses. Further Stage B / M5b execution, additional model downloads or runtime installations, review variants (`M4`), public dataset study (`DS`), and Phase 7D remain unauthorized without separate explicit owner approval (`M4`, `DS`, and Phase 7D remain unstarted).
+- **Completed external evaluation activities (reconciled 2026-12-26 in PR #52; outside tracked repo, no product-code changes):** Prior to the `2026-12-26` status reconciliation (exact execution dates and measured results are not recorded in the tracked repository), a bounded, owner-authorized Stage B hardware assessment and synthetic real-model smoke tests (`S1`–`S4`) were completed outside the repository over synthetic telemetry only, with no new PR or owner acceptance recorded in `Record`. Those past, single-scope activities do not record `M5b` as complete or accepted and do not grant standing authorization for further Stage B / M5b execution, additional model downloads, or runtime installations.
+- **Blockers and open holds:** The intermittent MCP protocol test failure has no resolved root cause (a longer timeout is not a fix); `LOW_PRIORITY_REVIEW` remains disabled in the CLI; only synthetic datasets are served; one-shot context eviction must be settled before Phase 7D; Stage A hardware figures remain unvalidated paper hypotheses in tracked repository records. Further Stage B / M5b execution, additional model downloads or runtime installations, review variants (`M4`), public dataset study (`DS`), and Phase 7D remain unauthorized without separate explicit owner approval (`M4`, `DS`, and Phase 7D remain unstarted).
 - **Pending owner decisions:** Owner acceptance decisions for `v2-7A` and `v2-7B` (see `Record`); explicit owner authorization is required before any further Stage B / M5b execution, model download, runtime installation, `M4`, `DS`, or Phase 7D work.
 
 ## Record
@@ -63,7 +63,7 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         "state": "ACCEPTED",
         "date": "2026-12-25",
         "scope": "Phase 7C M0-M3 only (PR #48, merge commit 646da4c6093521bcda0a5c8b2ea2ae37261b99c4): bounded read-only runtime, scripted/rule/trivial/stand-in policies, claim checker, gates, and CLI over synthetic data with no real model.",
-        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M0-M3 only; real-model integration (M5a/M5b), review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M0-M3 only; as of that 2026-12-25 decision, real-model integration (M5a/M5b), review variants (M4), public dataset study (DS), and Phase 7D remained unaccepted and unauthorized (see subsequent entries and Current)."
       }
     },
     {
@@ -77,7 +77,7 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         "state": "ACCEPTED",
         "date": "2026-12-25",
         "scope": "Phase 7C H1 only (PR #49, merge commit 9240b165013e86529892d8f67ecd1f94e826f668): entry gates 1-3 hardening and gate 4a paper-based hardware assessment.",
-        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C H1 only; M5b/Stage B, review variants (M4), public dataset study (DS), and Phase 7D remain unaccepted and unauthorized."
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C H1 only; as of that 2026-12-25 decision, M5b/Stage B, review variants (M4), public dataset study (DS), and Phase 7D remained unaccepted and unauthorized (see Current for current status)."
       }
     },
     {
@@ -93,13 +93,13 @@ Earlier milestones are summarised historically in the [README](../README.md#proj
         "state": "ACCEPTED",
         "date": "2026-12-25",
         "scope": "Phase 7C M5a only (PR #50, accepted HEAD 62af35906d8881c07b1ef642aae8faa6518d54d2, merge commit 11eb36ef81f25181ab18c12d9641c5b1ae54d1a4): minimal opt-in local loopback OpenAI-compatible HTTP model adapter verified exclusively against an isolated stdlib mock server, with no real model downloads or CLI exposure.",
-        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M5a only; Stage B measured hardware assessment planning and artifact pinning are authorized without downloads or installations; model downloads, runtime installations, M5b execution, review variants (M4), public dataset study (DS), and Phase 7D remain unauthorized."
+        "evidence": "Explicit project owner acceptance recorded on 2026-12-25 for Phase 7C M5a only; as of that 2026-12-25 decision (PR #51), Stage B measured hardware assessment planning and artifact pinning were authorized without downloads or installations, while model downloads, runtime installations, M5b execution, review variants (M4), public dataset study (DS), and Phase 7D remained unauthorized (see Current for current status)."
       }
     },
     {
       "id": "v2-7C",
       "implementation": "IN_PROGRESS",
-      "open_scope": "Stage B / M5b planning and artifact pinning in progress with zero downloads or installations. Model downloads, runtime installations, Stage B execution, M5b, review variants (M4), public dataset study (DS) and Phase 7D are not authorized or started.",
+      "open_scope": "Historical 2026-12-25 baseline (PR #51): Stage B / M5b planning and artifact pinning were in progress with zero downloads or installations, and model downloads, runtime installations, Stage B execution, M5b, review variants (M4), public dataset study (DS) and Phase 7D were not authorized or started. Subsequently reconciled on 2026-12-26 (PR #52) for completed bounded external Stage B and S1-S4 smoke tests; see Current for current status, blockers, and remaining unauthorized scope.",
       "prs": [],
       "reviews": [],
       "owner_acceptance": {"state": "PENDING"}
@@ -165,15 +165,15 @@ only.
 
 ### v2-7C
 
-Remaining Phase 7C work beyond M0–M3, H1, and M5a. Stage B measured hardware assessment planning
-and artifact pinning are underway with zero downloads or runtime installations; see
-[AGENT_RUNTIME.md](AGENT_RUNTIME.md). All unresolved limitations and deferred gates remain in
-effect: the intermittent MCP protocol test failure has no resolved root cause (a longer timeout is
-not a fix), `LOW_PRIORITY_REVIEW` remains disabled in the CLI, only synthetic datasets are served,
-one-shot context eviction must be settled before Phase 7D, Stage A hardware figures remain
-unvalidated paper hypotheses, and model downloads, runtime installations, Stage B execution (Gate
-4b / M5b), review variants (M4), the public dataset study (DS), and Phase 7D are not authorized or
-started.
+Remaining Phase 7C work beyond M0–M3, H1, and M5a; see [AGENT_RUNTIME.md](AGENT_RUNTIME.md). As of
+`2026-12-25` (`PR #51`), Stage B measured hardware assessment planning and artifact pinning were
+recorded as underway with zero downloads or runtime installations, and model downloads, runtime
+installations, Stage B execution (Gate 4b / M5b), review variants (M4), the public dataset study
+(DS), and Phase 7D were recorded as not authorized or started. On `2026-12-26` (`PR #52`), [Current](#current)
+was updated to record that a bounded, owner-authorized Stage B hardware assessment and synthetic
+real-model smoke tests (`S1`–`S4`) had completed outside the tracked repository over synthetic
+telemetry only, with no new PR or owner acceptance in `Record`. See [Current](#current) for the
+current status, unresolved limitations, deferred gates, and remaining unauthorized scope.
 
 ## Field Vocabulary
 
