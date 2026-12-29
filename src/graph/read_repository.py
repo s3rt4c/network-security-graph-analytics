@@ -1311,12 +1311,15 @@ class Neo4jReadRepository:
             def node_key(x):
                 return (x["type"], x["value"], x["id"])
 
-            # Trim nearest first so every retained node keeps a retained route to the center
-            nearest = sorted(
-                (nodes_map[nid] for nid in hops if nid != center_id),
-                key=lambda x: (hops[x["id"]], node_key(x)),
-            )
-            retained_nodes = [nodes_map[center_id]] + sorted(nearest[: max_nodes - 1], key=node_key)
+            others = [n for nid, n in nodes_map.items() if nid != center_id]
+            if len(nodes_map) > max_nodes:
+                # Trim nearest first so every retained node keeps a retained route to the center
+                reachable = sorted(
+                    (n for n in others if n["id"] in hops),
+                    key=lambda x: (hops[x["id"]], node_key(x)),
+                )
+                others = reachable[: max_nodes - 1]
+            retained_nodes = [nodes_map[center_id]] + sorted(others, key=node_key)
             omitted_node_count = len(nodes_map) - len(retained_nodes)
             retained_node_ids = {n["id"] for n in retained_nodes}
 

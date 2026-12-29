@@ -477,7 +477,11 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
           >
             <span>
               <strong>Graph truncated:</strong> showing {graphData.nodes.length} node(s) closest to
-              the center; {graphData.omitted_node_count} more hidden by the Max Nodes limit.
+              the center;{' '}
+              {graphData.omitted_node_count
+                ? `${graphData.omitted_node_count} more`
+                : 'additional nodes'}{' '}
+              hidden by the Max Nodes limit.
             </span>
           </div>
         )}

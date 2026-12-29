@@ -43,6 +43,20 @@ describe('neighborhood truncation notice', () => {
   });
 
   it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['zero', 0],
+  ])('words the notice without a number when the count is %s', async (_name, count) => {
+    serve({ has_more_nodes: true, omitted_node_count: count });
+    render(<NetworkExplorerPage initialCenterIp="10.0.0.50" />);
+
+    const notice = await screen.findByText('Graph truncated:');
+    expect(notice.closest('[role="status"]')).toHaveTextContent(
+      'center; additional nodes hidden by the Max Nodes limit.'
+    );
+  });
+
+  it.each([
     ['complete', { has_more_nodes: false, omitted_node_count: 0 }],
     ['without the truncation fields', {}],
   ])('stays silent for a response that is %s', async (_name, extra) => {

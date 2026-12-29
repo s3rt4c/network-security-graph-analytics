@@ -180,3 +180,49 @@ def test_response_without_truncation_fields_still_validates():
     assert (response.center_id, response.has_more_nodes, response.omitted_node_count) == (
         None, False, 0
     )
+
+
+def _depth_one(max_nodes):
+    """Depth-1 record holding a neighbor with no edge, so it cannot reach the center."""
+    endpoint, result = MagicMock(), MagicMock()
+    endpoint.single.return_value = {
+        "scoped_id": f"default#{CENTER}",
+        "address": CENTER,
+        "domain_id": "default",
+    }
+    peers = [
+        {"id": f"ip:{a}", "type": "IPAddress", "value": a} for a in (MIDDLE, FAR)
+    ]
+    result.single.return_value = {
+        "out_ips": peers,
+        "in_ips": [],
+        "l2_nodes": [],
+        "out_edges": [
+            {"source": f"ip:{CENTER}", "target": f"ip:{MIDDLE}", "type": "COMMUNICATED_TO"}
+        ],
+        "in_edges": [],
+        "l2_edges": [],
+    }
+    tx = MagicMock()
+    tx.run.side_effect = [endpoint, result]
+    session = MagicMock()
+    session.execute_read.side_effect = lambda work, *a, **k: work(tx, *a, **k)
+    driver = MagicMock()
+    driver.session.return_value.__enter__.return_value = session
+    return Neo4jReadRepository(driver).get_neighborhood(CENTER, max_nodes=max_nodes)
+
+
+def test_unreached_node_is_kept_when_the_limit_is_not_exceeded():
+    result = _depth_one(max_nodes=3)
+
+    assert _ids(result) == [f"ip:{CENTER}", f"ip:{FAR}", f"ip:{MIDDLE}"]
+    assert len(result["edges"]) == 1
+    assert (result["has_more_nodes"], result["omitted_node_count"]) == (False, 0)
+
+
+def test_unreached_node_is_dropped_when_the_limit_is_exceeded():
+    result = _depth_one(max_nodes=2)
+
+    assert _ids(result) == [f"ip:{CENTER}", f"ip:{MIDDLE}"]
+    _assert_connected(result)
+    assert (result["has_more_nodes"], result["omitted_node_count"]) == (True, 1)
