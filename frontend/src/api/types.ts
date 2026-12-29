@@ -385,6 +385,8 @@ export interface GraphNeighborhoodResponse {
   depth: number;
   nodes: GraphNodeResponse[];
   edges: GraphEdgeResponse[];
+  has_more_nodes?: boolean;
+  omitted_node_count?: number;
 }
 
 export interface PathResponse {

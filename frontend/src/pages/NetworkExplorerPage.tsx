@@ -462,6 +462,30 @@ export const NetworkExplorerPage: React.FC<NetworkExplorerPageProps> = ({
           </div>
         )}
 
+        {!loading && !error && graphData?.has_more_nodes && (
+          <div
+            className="warning-banner"
+            role="status"
+            style={{
+              position: 'absolute',
+              top: '0.75rem',
+              left: '1rem',
+              right: '1rem',
+              zIndex: 10,
+              fontSize: '0.8rem',
+            }}
+          >
+            <span>
+              <strong>Graph truncated:</strong> showing {graphData.nodes.length} node(s) closest to
+              the center;{' '}
+              {graphData.omitted_node_count
+                ? `${graphData.omitted_node_count} more`
+                : 'additional nodes'}{' '}
+              hidden by the Max Nodes limit.
+            </span>
+          </div>
+        )}
+
         {/* Floating Legend */}
         <div style={{ position: 'absolute', bottom: '1rem', left: '1rem', zIndex: 10 }}>
           <GraphLegend />

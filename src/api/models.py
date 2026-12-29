@@ -966,6 +966,10 @@ class GraphNeighborhoodResponse(BaseModel):
     depth: int = Field(description="Traversal depth (1 or 2)")
     nodes: List[GraphNodeResponse] = Field(description="Unique graph nodes in neighborhood")
     edges: List[GraphEdgeResponse] = Field(description="Relationships spanning the returned nodes")
+    has_more_nodes: bool = Field(default=False, description="True when 'max_nodes' left nodes out")
+    omitted_node_count: int = Field(
+        default=0, description="Nodes within 'depth' hops that 'max_nodes' left out"
+    )
 
 
 class PathHopIdentity(BaseModel):
