@@ -865,7 +865,17 @@ def correlate_alert_to_flows(
     - Never filters out missing-CID flows when another candidate has a matching CID.
     - Never breaks ties arbitrarily among >=2 STRONG candidates or between 1 STRONG
       candidate and >=1 unresolved plausible rival (returns AMBIGUOUS).
-    - Deterministic output regardless of candidate iteration order.
+    - Order-independence boundary: within `candidate_cap` (unique candidates `<= candidate_cap`,
+      or `candidate_cap is None`), all unique candidates are sorted by `observation_id` and
+      `candidate_evidences` is sorted by `(strength, observation_id)` and capped at
+      `max_evidences_returned` (default 50), so the `CorrelationDecision` is independent of
+      input order (including non-`COMPLETE` sets, which fail closed as `INSUFFICIENT`). When
+      `candidate_cap` is exceeded, iteration stops at the first `candidate_cap` unique
+      candidates: absent conflicting duplicates for a shared `observation_id`, the decision
+      fails closed as `INSUFFICIENT` (`selected_observation_id=None`, `auto_correlate_allowed=False`,
+      `candidate_cap_exceeded=True`), while retained evidence (`candidate_count_evaluated`,
+      `strong_candidate_ids`, `plausible_rival_ids`, `candidate_evidences[:max_evidences_returned]`)
+      depends on input order unless candidates arrive in a deterministic order.
     """
     active_policy = policy if policy is not None else CorrelationPolicy()
     if not isinstance(candidate_completeness, CandidateCompleteness):
@@ -892,7 +902,7 @@ def correlate_alert_to_flows(
             break
         unique_flows[f_snap.observation_id] = f_snap
 
-    # Order deterministically by observation_id so output never depends on input iteration order
+    # Order deterministically by observation_id so output never depends on input iteration order within candidate_cap
     ordered_flows = [unique_flows[obs_id] for obs_id in sorted(unique_flows.keys())]
     evaluated: List[CorrelationCandidateEvidence] = [
         _evaluate_candidate_snapshots(a_snap, f_snap, active_policy) for f_snap in ordered_flows
