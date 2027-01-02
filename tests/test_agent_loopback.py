@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import re
+import socket
 import time
 from typing import Any, Dict, List, Optional
 
@@ -294,8 +297,9 @@ def test_one_shot_end_to_end_over_loopback() -> None:
         assert "response_format" not in req_json
 
 
-@pytest.mark.skipif(not ipv6_loopback_available(), reason="IPv6 loopback ::1 unavailable")
 def test_ipv6_loopback_smoke() -> None:
+    if not ipv6_loopback_available():
+        pytest.skip("IPv6 loopback ::1 unavailable")
     with LocalMockModelServer([submit()], host="::1") as srv:
         adapter = LoopbackChatAdapter(_base_config(srv.port, host="::1"))
         result = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
@@ -1760,3 +1764,312 @@ def test_f10_07_total_with_prompt_and_completion_strict_check_on_tool_turn_both_
             assert [c[0] for c in port.calls] == ["alert_graph"]
             assert res.brief["run"]["tool_calls"] == 1
             assert res.brief["run"]["tokens"] == 0
+
+
+# -- 8. Synthetic error-path evidence containment & negative leak detection --
+
+_SYNTHETIC_CANARIES = (
+    "http://canary-leak.invalid/v1/chat?token=synthetic",
+    "https://127.0.0.1:9999/canary-endpoint",
+    r"C:\synthetic-canary\models\model.gguf",
+    "/var/tmp/synthetic-canary/prompt_dump.txt",
+)
+
+
+def _find_evidence_leaks(
+    brief: Dict[str, Any],
+    claimcheck: Dict[str, Any],
+    trace: Any,
+    canaries: tuple[str, ...],
+) -> List[str]:
+    """Return any synthetic canary strings present in brief, claimcheck, or trace."""
+    dumped = json.dumps(
+        {"brief": brief, "claimcheck": claimcheck, "trace": trace},
+        ensure_ascii=False,
+    )
+    hits: List[str] = []
+    for canary in canaries:
+        escaped = json.dumps(canary, ensure_ascii=False)[1:-1]
+        if canary in dumped or escaped in dumped:
+            hits.append(canary)
+    return hits
+
+
+class _ScriptedHTTPResponse:
+    """Minimal in-memory HTTPResponse stand-in at the adapter boundary."""
+
+    def __init__(self, status: int, headers: Dict[str, str], body: bytes) -> None:
+        self.status = status
+        self._headers = {k.lower(): v for k, v in headers.items()}
+        self._stream = io.BytesIO(body)
+        self._closed = False
+
+    def getheader(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        return self._headers.get(name.lower(), default)
+
+    def isclosed(self) -> bool:
+        return self._closed
+
+    def read1(self, n: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        return self._stream.read(n)
+
+    def close(self) -> None:
+        self._closed = True
+
+
+class _ScriptedHTTPConnection:
+    """In-memory HTTPConnection stand-in that records requests without sockets."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        timeout: float,
+        routes: Dict[str, tuple[int, Dict[str, str], bytes]],
+        recorded: List[Dict[str, Any]],
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.sock = None
+        self._routes = routes
+        self._recorded = recorded
+        self._pending_path: Optional[str] = None
+
+    def connect(self) -> None:
+        return None
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self._recorded.append(
+            {
+                "host": self.host,
+                "port": self.port,
+                "method": method,
+                "path": path,
+                "body": body,
+                "headers": dict(headers or {}),
+            }
+        )
+        self._pending_path = path
+
+    def getresponse(self) -> _ScriptedHTTPResponse:
+        assert self._pending_path is not None
+        status, headers, raw_body = self._routes[self._pending_path]
+        return _ScriptedHTTPResponse(status, headers, raw_body)
+
+    def close(self) -> None:
+        return None
+
+
+def _install_no_socket_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deny real socket creation/connection and real http.client.HTTPConnection."""
+
+    def _deny_transport(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("real socket/HTTP transport is forbidden in no-socket tests")
+
+    monkeypatch.setattr(socket, "socket", _deny_transport)
+    monkeypatch.setattr(socket, "create_connection", _deny_transport)
+    monkeypatch.setattr(http.client, "HTTPConnection", _deny_transport)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "status", "body", "expected_abort"),
+    [
+        (
+            "chat",
+            400,
+            {
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": (
+                        "overflow at C:\\synthetic-canary\\models\\model.gguf "
+                        "from http://canary-leak.invalid/v1/chat?token=synthetic"
+                    ),
+                }
+            },
+            "MODEL_CONTEXT_EXCEEDED",
+        ),
+        (
+            "tokenize",
+            413,
+            {
+                "error": {
+                    "message": (
+                        "This model's maximum context length is 16384; trace at "
+                        "/var/tmp/synthetic-canary/prompt_dump.txt "
+                        "and https://127.0.0.1:9999/canary-endpoint"
+                    )
+                }
+            },
+            "MODEL_CONTEXT_EXCEEDED",
+        ),
+        (
+            "tokenize",
+            503,
+            {
+                "error": {
+                    "message": (
+                        "backend down: https://127.0.0.1:9999/canary-endpoint "
+                        "C:\\synthetic-canary\\models\\model.gguf"
+                    )
+                }
+            },
+            "MODEL_UNAVAILABLE",
+        ),
+        (
+            "chat",
+            500,
+            {
+                "error": (
+                    "internal error reading /var/tmp/synthetic-canary/prompt_dump.txt "
+                    "at http://canary-leak.invalid/v1/chat?token=synthetic"
+                )
+            },
+            "MODEL_BAD_RESPONSE",
+        ),
+        (
+            "chat",
+            400,
+            b"not JSON: " + _SYNTHETIC_CANARIES[0].encode("utf-8"),
+            "MODEL_BAD_RESPONSE",
+        ),
+        (
+            "tokenize",
+            413,
+            b"\xff" + _SYNTHETIC_CANARIES[2].encode("utf-8"),
+            "MODEL_BAD_RESPONSE",
+        ),
+    ],
+    ids=[
+        "chat-context-exceeded",
+        "tokenize-context-exceeded",
+        "tokenize-unavailable",
+        "chat-server-error",
+        "chat-malformed-error-body",
+        "tokenize-invalid-utf8-error-body",
+    ],
+)
+def test_error_path_evidence_redacts_canary_urls_and_local_paths_http(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    status: int,
+    body: Any,
+    expected_abort: str,
+) -> None:
+    _install_no_socket_guard(monkeypatch)
+    with pytest.raises(AssertionError, match="forbidden"):
+        socket.socket()
+    with pytest.raises(AssertionError, match="forbidden"):
+        socket.create_connection(("127.0.0.1", 8080))
+    with pytest.raises(AssertionError, match="forbidden"):
+        http.client.HTTPConnection("127.0.0.1", 8080)
+
+    data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "X-Error-Detail": _SYNTHETIC_CANARIES[0],
+        "Content-Length": str(len(data)),
+    }
+    target_path = "/tokenize" if endpoint == "tokenize" else "/v1/chat/completions"
+    routes = {target_path: (status, headers, data)}
+    recorded: List[Dict[str, Any]] = []
+
+    def _fake_http_connection(host: str, port: int, timeout: float = 0.0) -> _ScriptedHTTPConnection:
+        return _ScriptedHTTPConnection(host, port, timeout, routes, recorded)
+
+    monkeypatch.setattr("src.agent.loopback.HTTPConnection", _fake_http_connection)
+
+    cfg = _base_config(
+        8080,
+        tokenize_path="/tokenize" if endpoint == "tokenize" else None,
+    )
+    adapter = LoopbackChatAdapter(cfg)
+    result = run(FakePort(), policy="one-shot", model=adapter, allow_loopback_model=True)
+
+    assert [req["path"] for req in recorded] == [target_path]
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert result.brief["run"]["abort_reason"] == expected_abort
+    assert _find_evidence_leaks(result.brief, result.claimcheck, result.trace, _SYNTHETIC_CANARIES) == []
+
+
+def _timeout_error_with_canaries() -> ModelError:
+    err = ModelError(TIMEOUT)
+    err.args = (
+        TIMEOUT,
+        "http://canary-leak.invalid/v1/chat?token=synthetic",
+        r"C:\synthetic-canary\models\model.gguf",
+    )
+    return err
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_abort"),
+    [
+        (
+            _timeout_error_with_canaries,
+            "MODEL_TIMEOUT",
+        ),
+        (
+            lambda: ModelError(
+                f"{TIMEOUT}: http://canary-leak.invalid/v1/chat?token=synthetic "
+                r"C:\synthetic-canary\models\model.gguf"
+            ),
+            "MODEL_BAD_RESPONSE",
+        ),
+        (
+            lambda: RuntimeError(
+                "https://127.0.0.1:9999/canary-endpoint /var/tmp/synthetic-canary/prompt_dump.txt"
+            ),
+            "MODEL_BAD_RESPONSE",
+        ),
+    ],
+    ids=[
+        "model-error-timeout-with-canaries",
+        "model-error-dirty-code-with-canaries",
+        "runtime-error-with-canaries",
+    ],
+)
+def test_error_path_evidence_redacts_canary_urls_and_local_paths_adapter_exc(
+    monkeypatch: pytest.MonkeyPatch, exc_factory: Any, expected_abort: str
+) -> None:
+    _install_no_socket_guard(monkeypatch)
+    def raise_err(_request: ModelRequest) -> str:
+        raise exc_factory()
+
+    result = run(FakePort(), policy="one-shot", model=ScriptedModel([raise_err]))
+    assert result.abort_reason == expected_abort
+    assert result.final_disposition == "INSUFFICIENT_EVIDENCE"
+    assert result.brief["run"]["abort_reason"] == expected_abort
+    assert _find_evidence_leaks(result.brief, result.claimcheck, result.trace, _SYNTHETIC_CANARIES) == []
+
+
+@pytest.mark.parametrize("surface", ["brief", "claimcheck", "trace"])
+@pytest.mark.parametrize("canary", _SYNTHETIC_CANARIES)
+def test_error_path_leak_detector_catches_injected_canary_in_evidence(
+    monkeypatch: pytest.MonkeyPatch, surface: str, canary: str
+) -> None:
+    _install_no_socket_guard(monkeypatch)
+    result = run(FakePort(), policy="one-shot", model=ScriptedModel([ModelError(TIMEOUT)]))
+    assert result.abort_reason == "MODEL_TIMEOUT"
+
+    brief = dict(result.brief)
+    claimcheck = dict(result.claimcheck)
+    trace = list(result.trace)
+    if surface == "brief":
+        brief["model_text"] = {**brief["model_text"], "narrative": f"leaked {canary}"}
+    elif surface == "claimcheck":
+        claimcheck["issues"] = [*claimcheck["issues"], f"leaked {canary}"]
+    else:
+        trace.append({"event": "synthetic_leak", "detail": canary})
+
+    hits = _find_evidence_leaks(brief, claimcheck, tuple(trace), _SYNTHETIC_CANARIES)
+    assert canary in hits
