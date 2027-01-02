@@ -1935,19 +1935,33 @@ def _install_no_socket_guard(monkeypatch: pytest.MonkeyPatch) -> None:
             },
             "MODEL_BAD_RESPONSE",
         ),
+        (
+            "chat",
+            400,
+            b"not JSON: " + _SYNTHETIC_CANARIES[0].encode("utf-8"),
+            "MODEL_BAD_RESPONSE",
+        ),
+        (
+            "tokenize",
+            413,
+            b"\xff" + _SYNTHETIC_CANARIES[2].encode("utf-8"),
+            "MODEL_BAD_RESPONSE",
+        ),
     ],
     ids=[
         "chat-context-exceeded",
         "tokenize-context-exceeded",
         "tokenize-unavailable",
         "chat-server-error",
+        "chat-malformed-error-body",
+        "tokenize-invalid-utf8-error-body",
     ],
 )
 def test_error_path_evidence_redacts_canary_urls_and_local_paths_http(
     monkeypatch: pytest.MonkeyPatch,
     endpoint: str,
     status: int,
-    body: Dict[str, Any],
+    body: Any,
     expected_abort: str,
 ) -> None:
     _install_no_socket_guard(monkeypatch)
@@ -1958,7 +1972,7 @@ def test_error_path_evidence_redacts_canary_urls_and_local_paths_http(
     with pytest.raises(AssertionError, match="forbidden"):
         http.client.HTTPConnection("127.0.0.1", 8080)
 
-    data = json.dumps(body).encode("utf-8")
+    data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "X-Error-Detail": _SYNTHETIC_CANARIES[0],
